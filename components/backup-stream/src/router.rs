@@ -168,7 +168,15 @@ impl ApplyEvents {
     /// those keys.
     /// Note: the resolved ts cannot be advanced if there is no command, maybe
     /// we also need to update resolved_ts when flushing?
-    pub fn from_cmd_batch(cmd: CmdBatch, resolver: &mut TwoPhaseResolver) -> Result<Self> {
+    ///
+    /// When `resolver` is `None`, only the data events are converted: locks
+    /// are not tracked and the batch reports no resolved ts. This is for
+    /// batches of a superseded observe handle, whose data must still be kept
+    /// but whose locks must not leak into the current resolver.
+    pub fn from_cmd_batch(
+        cmd: CmdBatch,
+        mut resolver: Option<&mut TwoPhaseResolver>,
+    ) -> Result<Self> {
         let region_id = cmd.region_id;
         let mut result = vec![];
         for req in cmd
@@ -211,7 +219,9 @@ impl ApplyEvents {
                             )
                         }) {
                             Ok(lock_or_shared_locks) => {
-                                if let Either::Left(lock) = lock_or_shared_locks {
+                                if let (Some(resolver), Either::Left(lock)) =
+                                    (resolver.as_deref_mut(), lock_or_shared_locks)
+                                {
                                     if utils::should_track_lock(&lock) {
                                         resolver
                                             .track_lock(lock.ts, key, lock.generation)
@@ -222,7 +232,11 @@ impl ApplyEvents {
                             Err(err) => err.report(format!("region id = {}", region_id)),
                         }
                     }
-                    CmdType::Delete => resolver.untrack_lock(&key),
+                    CmdType::Delete => {
+                        if let Some(resolver) = resolver.as_deref_mut() {
+                            resolver.untrack_lock(&key)
+                        }
+                    }
                     _ => {}
                 }
                 continue;
@@ -242,7 +256,7 @@ impl ApplyEvents {
         Ok(Self {
             events: result,
             region_id,
-            region_resolved_ts: resolver.resolved_ts().into_inner(),
+            region_resolved_ts: resolver.map_or(0, |r| r.resolved_ts().into_inner()),
         })
     }
 
