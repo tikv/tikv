@@ -92,6 +92,11 @@ use crate::storage::{
 // the upgrader abandons the retry.
 const DEFAULT_UPGRADE_RESERVATION_DURATION_MS: u64 = 200;
 
+// Bound per-key wait records as well as the fan-out to shared holders. A
+// shrinking wrapper cannot gain members while these requests wait for it.
+const MAX_SHARED_LOCK_WAITERS: usize = 1024;
+const MAX_SHARED_LOCK_WAIT_EDGES: usize = 16 * 1024;
+
 // A resumed entry can be requeued without new lock information. API V1 also
 // permits an empty raw key, with the holder identified by its timestamp.
 fn has_lock_info(info: &kvrpcpb::LockInfo) -> bool {
@@ -399,9 +404,6 @@ impl<L: LockManager> LockWaitQueues<L> {
                         kvrpcpb::LockUpgradeConflictReason::SecondUpgrader,
                     ))
                 } else {
-                    // Either the reservation belongs to this upgrader re-entering
-                    // the queue or the previous reservation has already expired.
-                    self.clear_upgrade_reservation(&mut key_state);
                     None
                 }
             } else {
@@ -432,6 +434,33 @@ impl<L: LockManager> LockWaitQueues<L> {
                 cb(Err(err.into()), true);
                 return false;
             }
+        }
+
+        let holders = key_state.current_lock.get_shared_lock_infos().len();
+        if holders != 0
+            || lock_wait_entry.is_shared_lock
+            || lock_wait_entry.parameters.is_shared_lock_upgrade
+        {
+            let capacity = MAX_SHARED_LOCK_WAITERS.min(MAX_SHARED_LOCK_WAIT_EDGES / holders.max(1));
+            if key_state.queue.len() >= capacity {
+                drop(key_state);
+                if new_key {
+                    self.inner
+                        .queue_map
+                        .remove_if(&lock_wait_entry.key, |_, state| state.is_idle());
+                }
+                let cb = lock_wait_entry.key_cb.unwrap().into_inner();
+                cb(
+                    Err(StorageError::from(StorageErrorInner::SharedLockWaitQueueFull).into()),
+                    true,
+                );
+                return false;
+            }
+        }
+        if lock_wait_entry.parameters.is_shared_lock_upgrade {
+            // Either the reservation belongs to this upgrader re-entering the queue
+            // or the previous reservation has already expired.
+            self.clear_upgrade_reservation(&mut key_state);
             debug_assert!(key_state.upgrade_reservation.is_none());
             self.set_pending_upgrader(
                 &mut key_state,
@@ -2000,6 +2029,66 @@ pub(crate) mod tests {
         b.iter(|| {
             let _ = queues.update_lock_wait(lock_info.clone());
         });
+    }
+
+    #[test]
+    fn test_shared_readers_waiting_on_an_exclusive_holder_are_bounded() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let key = b"writer";
+        let blocker = queues.make_lock_info_pb(key, 1);
+        let mut handles = Vec::with_capacity(MAX_SHARED_LOCK_WAITERS);
+        for i in 0..MAX_SHARED_LOCK_WAITERS {
+            let (mut entry, handle) =
+                queues.make_mock_lock_wait_entry(key, (i + 2) as u64, blocker.clone());
+            entry.is_shared_lock = true;
+            assert!(queues.push_lock_wait(entry, blocker.clone()));
+            handles.push(handle);
+        }
+        let (mut entry, rejected) =
+            queues.make_mock_lock_wait_entry(key, u32::MAX as u64, blocker.clone());
+        entry.is_shared_lock = true;
+        assert!(!queues.push_lock_wait(entry, blocker));
+        assert!(matches!(
+            *rejected.wait_for_result().unwrap_err().0.0,
+            StorageErrorInner::SharedLockWaitQueueFull
+        ));
+        assert_eq!(queues.get_queue_length_of_key(key), MAX_SHARED_LOCK_WAITERS);
+    }
+
+    #[test]
+    fn test_shared_wait_capacity_rejects_only_new_waiters() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let key = b"hot";
+        let mut wrapper = queues.make_lock_info_pb(key, 0);
+        wrapper.set_lock_type(kvrpcpb::Op::SharedLock);
+        wrapper.set_shared_lock_infos(
+            (1..=1024)
+                .map(|ts| queues.make_lock_info_pb(key, ts))
+                .collect(),
+        );
+        let limit = MAX_SHARED_LOCK_WAIT_EDGES / wrapper.get_shared_lock_infos().len();
+        let mut handles = Vec::new();
+        for i in 0..limit {
+            let (entry, handle) =
+                queues.make_mock_lock_wait_entry(key, (2000 + i) as u64, wrapper.clone());
+            assert!(queues.push_lock_wait(entry, wrapper.clone()));
+            handles.push(handle);
+        }
+        let (entry, rejected) = queues.make_mock_lock_wait_entry(key, 5000, wrapper.clone());
+        assert!(!queues.push_lock_wait(entry, wrapper.clone()));
+        let err = rejected.wait_for_result().unwrap_err();
+        let region_error = crate::storage::errors::extract_region_error_from_error(&err.0).unwrap();
+        assert_eq!(
+            region_error.get_server_is_busy().get_reason(),
+            "shared lock wait queue is full"
+        );
+        assert_eq!(queues.get_queue_length_of_key(key), limit);
+        queues
+            .remove_by_token(&Key::from_raw(key), handles.pop().unwrap().token)
+            .unwrap();
+        let (entry, _handle) = queues.make_mock_lock_wait_entry(key, 6000, wrapper.clone());
+        assert!(queues.push_lock_wait(entry, wrapper));
+        assert_eq!(queues.get_queue_length_of_key(key), limit);
     }
 
     fn make_shared_lock_info_pb(
