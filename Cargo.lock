@@ -4461,7 +4461,7 @@ dependencies = [
 [[package]]
 name = "librocksdb_sys"
 version = "0.1.0"
-source = "git+https://github.com/hbisheng/rust-rocksdb.git?rev=32de97420774f1fbca275d2239d18e04380fb147#32de97420774f1fbca275d2239d18e04380fb147"
+source = "git+https://github.com/hbisheng/rust-rocksdb.git?rev=db0b591771c0fe88b024d87591f0bf2a242b4a5a#db0b591771c0fe88b024d87591f0bf2a242b4a5a"
 dependencies = [
  "bindgen 0.65.1",
  "bzip2-sys",
@@ -4480,7 +4480,7 @@ dependencies = [
 [[package]]
 name = "libtitan_sys"
 version = "0.0.1"
-source = "git+https://github.com/hbisheng/rust-rocksdb.git?rev=32de97420774f1fbca275d2239d18e04380fb147#32de97420774f1fbca275d2239d18e04380fb147"
+source = "git+https://github.com/hbisheng/rust-rocksdb.git?rev=db0b591771c0fe88b024d87591f0bf2a242b4a5a#db0b591771c0fe88b024d87591f0bf2a242b4a5a"
 dependencies = [
  "bzip2-sys",
  "cc",
@@ -6671,7 +6671,7 @@ dependencies = [
 [[package]]
 name = "rocksdb"
 version = "0.3.0"
-source = "git+https://github.com/hbisheng/rust-rocksdb.git?rev=32de97420774f1fbca275d2239d18e04380fb147#32de97420774f1fbca275d2239d18e04380fb147"
+source = "git+https://github.com/hbisheng/rust-rocksdb.git?rev=db0b591771c0fe88b024d87591f0bf2a242b4a5a#db0b591771c0fe88b024d87591f0bf2a242b4a5a"
 dependencies = [
  "libc 0.2.186",
  "librocksdb_sys",

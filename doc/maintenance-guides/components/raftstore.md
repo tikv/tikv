@@ -65,8 +65,8 @@ uses per-entry raw lengths for `tikv.range_index`; its encoding stays unchanged.
 Legacy SSTs need a rewrite to backfill those lengths. Missing obsolete blobs
 keep an unknown array slot and count only key/index bytes; a later compaction
 retries them. Recovery flush reads durable blob files directly. SST builders retain
-their CF blob storage until completion, including concurrent CF drop. Existing
-in-memory Region estimates still follow the usual split-check refresh lifecycle.
+their CF blob storage until completion, including concurrent CF drop. A normal
+builder whose CF has already disappeared is cancelled. Existing in-memory Region estimates still follow the usual split-check refresh lifecycle.
 
 The per-blob array `TitanDB.blob_raw_sizes.v1` follows physical BlobIndex order
 in each SST. Sparse internal-key anchors in `TitanDB.blob_raw_size_anchors.v1`
