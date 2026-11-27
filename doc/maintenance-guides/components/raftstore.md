@@ -60,6 +60,13 @@ Concrete startup anchors:
 - Read metadata:
   lease/read progress, read-index contexts, local reader delegates
 
+With `rocksdb.defaultcf.titan.enable-blob-raw-size-properties`, SST construction
+uses per-entry raw lengths for `tikv.range_index`; its encoding stays unchanged.
+Legacy SSTs need a rewrite to backfill those lengths. Missing obsolete blobs
+keep an unknown array slot and count only key/index bytes; a later compaction
+retries them. Recovery flush reads durable blob files directly. Existing
+in-memory Region estimates still follow the usual split-check refresh lifecycle.
+
 High-risk contracts:
 
 - `RaftCmdRequest` header validation against region epoch and peer identity
