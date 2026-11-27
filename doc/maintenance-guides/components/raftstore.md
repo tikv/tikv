@@ -67,6 +67,17 @@ keep an unknown array slot and count only key/index bytes; a later compaction
 retries them. Recovery flush reads durable blob files directly. Existing
 in-memory Region estimates still follow the usual split-check refresh lifecycle.
 
+The per-blob array `TitanDB.blob_raw_sizes.v1` follows physical BlobIndex order
+in each SST. Sparse internal-key anchors in `TitanDB.blob_raw_size_anchors.v1`
+let compaction input iterators locate an array slot after a seek, then advance
+the slot with the input entry. RocksDB carries the raw length through merging,
+filtering, and output building without encoding it in the BlobIndex or WAL.
+Compaction no longer pre-scans input SSTs or builds a BlobIndex-to-size map.
+Files without the array/anchors use the normal input iterator and backfill
+unknown lengths when needed. Inline-only SSTs write neither property.
+The array shares the table reader's property buffer; it still loads with the
+whole properties block, so large blob-heavy SSTs retain that metadata cost.
+
 High-risk contracts:
 
 - `RaftCmdRequest` header validation against region epoch and peer identity
