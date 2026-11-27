@@ -77,6 +77,8 @@ Files without the array/anchors use the normal input iterator and backfill
 unknown lengths when needed. Inline-only SSTs write neither property.
 The array shares the table reader's property buffer; it still loads with the
 whole properties block, so large blob-heavy SSTs retain that metadata cost.
+Blob read and output-write errors must abort the rewrite without replacing input
+SSTs; emitting buffered blob results must preserve any earlier error.
 
 High-risk contracts:
 
