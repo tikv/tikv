@@ -81,7 +81,8 @@ whole properties block, so large blob-heavy SSTs retain that metadata cost.
 Raw-size backfill read errors other than missing blob files must abort the rewrite,
 including missing required compression dictionaries. Output-write errors must
 survive buffered-result emission and level-merge fallback without replacing input
-SSTs.
+SSTs. Abandonment must capture builder-owned errors before destroying output
+objects.
 
 High-risk contracts:
 
