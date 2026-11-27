@@ -92,8 +92,7 @@ use crate::storage::{
 // the upgrader abandons the retry.
 const DEFAULT_UPGRADE_RESERVATION_DURATION_MS: u64 = 200;
 
-// Bound per-key wait records as well as the fan-out to shared holders. A
-// shrinking wrapper cannot gain members while these requests wait for it.
+// Bound per-key wait records as well as their fan-out to shared holders.
 const MAX_SHARED_LOCK_WAITERS: usize = 1024;
 const MAX_SHARED_LOCK_WAIT_EDGES: usize = 16 * 1024;
 
@@ -101,6 +100,10 @@ const MAX_SHARED_LOCK_WAIT_EDGES: usize = 16 * 1024;
 // permits an empty raw key, with the holder identified by its timestamp.
 fn has_lock_info(info: &kvrpcpb::LockInfo) -> bool {
     info.lock_version != 0 || !info.get_shared_lock_infos().is_empty() || !info.key.is_empty()
+}
+
+fn shared_wait_capacity(holders: usize) -> usize {
+    MAX_SHARED_LOCK_WAITERS.min(MAX_SHARED_LOCK_WAIT_EDGES / holders.max(1))
 }
 
 /// Represents an `AcquirePessimisticLock` request that's waiting for a lock,
@@ -441,7 +444,7 @@ impl<L: LockManager> LockWaitQueues<L> {
             || lock_wait_entry.is_shared_lock
             || lock_wait_entry.parameters.is_shared_lock_upgrade
         {
-            let capacity = MAX_SHARED_LOCK_WAITERS.min(MAX_SHARED_LOCK_WAIT_EDGES / holders.max(1));
+            let capacity = shared_wait_capacity(holders);
             if key_state.queue.len() >= capacity {
                 drop(key_state);
                 if new_key {
@@ -1011,6 +1014,7 @@ impl<L: LockManager> LockWaitQueues<L> {
         let mut retry_entries = Vec::new();
         let mut stale_entries = Vec::new();
         let mut expiry_futures: Vec<UpgradeReservationExpiryFuture> = Vec::new();
+        let mut evicted_entries = Vec::new();
         for lock_info in lock_info {
             let key = Key::from_raw(lock_info.get_key());
             if !self.inner.queue_map.contains_key(&key) {
@@ -1019,8 +1023,9 @@ impl<L: LockManager> LockWaitQueues<L> {
             let mut lock_info = Some(lock_info);
             let removed_key = self.inner.queue_map.remove_if_mut(&key, |_, key_state| {
                 key_state.current_lock = lock_info.take().unwrap();
-                let is_shared = !key_state.current_lock.get_shared_lock_infos().is_empty();
-                if is_shared {
+                let holders_len = key_state.current_lock.get_shared_lock_infos().len();
+                if holders_len != 0 {
+                    let capacity = shared_wait_capacity(holders_len);
                     let holder_present = |ts: TimeStamp| {
                         key_state
                             .current_lock
@@ -1036,7 +1041,7 @@ impl<L: LockManager> LockWaitQueues<L> {
                             {
                                 stale_entries.push(entry);
                             }
-                        } else if key_state.current_lock.get_shared_lock_infos().len() == 1 {
+                        } else if holders_len == 1 {
                             if let Some(entry) = key_state.queue.remove(&pending.token) {
                                 self.inner.entries_count.fetch_sub(1, Ordering::SeqCst);
                                 LOCK_WAIT_QUEUE_ENTRIES_GAUGE_VEC.waiters.dec();
@@ -1078,7 +1083,21 @@ impl<L: LockManager> LockWaitQueues<L> {
                             readers.extend(key_state.upgrader_blocked_readers.drain());
                         }
                     }
-                    self.pop_wait_entries(key_state, readers, &mut retry_entries);
+                    self.pop_wait_entries(key_state, readers.drain(..), &mut retry_entries);
+                    if key_state.queue.len() > capacity {
+                        // Keep the oldest registrations and discard excess waiters before
+                        // copying the expanded blocker set into update events.
+                        let mut tokens: Vec<_> =
+                            key_state.queue.iter().map(|(&token, _)| token).collect();
+                        tokens.sort_unstable_by_key(|t| t.0);
+                        for token in &tokens[capacity..] {
+                            evicted_entries.push(
+                                self.remove_wait_entry(key_state, *token, &mut readers)
+                                    .unwrap(),
+                            );
+                        }
+                        self.pop_wait_entries(key_state, readers, &mut retry_entries);
+                    }
                 } else {
                     self.clear_upgrade_reservation(key_state);
                     key_state.upgrader_blocked_readers.clear();
@@ -1128,6 +1147,15 @@ impl<L: LockManager> LockWaitQueues<L> {
         Self::finish_shared_wait_retries(retry_entries);
         for entry in stale_entries {
             Self::finish_shared_wait(entry, SharedWaitWakeupKind::SharedLockLost);
+        }
+        for entry in evicted_entries {
+            // This waiter was already registered. Its normal completion callback
+            // removes it from the waiter manager and cleans up detector edges.
+            let cb = entry.key_cb.unwrap().into_inner();
+            cb(
+                Err(StorageError::from(StorageErrorInner::SharedLockWaitQueueFull).into()),
+                false,
+            );
         }
         if !update_wait_for_events.is_empty() {
             self.inner.lock_mgr.update_wait_for(update_wait_for_events);
@@ -2053,6 +2081,44 @@ pub(crate) mod tests {
             StorageErrorInner::SharedLockWaitQueueFull
         ));
         assert_eq!(queues.get_queue_length_of_key(key), MAX_SHARED_LOCK_WAITERS);
+    }
+
+    #[test]
+    fn test_refresh_growing_shared_holder_set_evicts_excess_waiters() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let key = b"grow";
+        let mut handles = Vec::new();
+        for i in 0..17 {
+            handles.push(queues.mock_lock_wait(key, 2000 + i, 10, false));
+        }
+        let upgrade = queues.mock_upgrade_wait(key, 10, 20);
+        let mut info = queues.make_lock_info_pb(key, 0);
+        info.set_lock_type(kvrpcpb::Op::SharedLock);
+        info.set_shared_lock_infos(
+            (1..=1024)
+                .map(|ts| queues.make_lock_info_pb(key, ts))
+                .collect(),
+        );
+        let _ = queues.update_lock_wait(vec![info]);
+        let rejected = handles.pop().unwrap().wait_for_result().unwrap_err();
+        assert!(matches!(
+            *rejected.0.0,
+            StorageErrorInner::SharedLockWaitQueueFull
+        ));
+        assert!(matches!(
+            *upgrade.wait_for_result().unwrap_err().0.0,
+            StorageErrorInner::SharedLockWaitQueueFull
+        ));
+        assert_eq!(queues.entry_count(), 16);
+        assert!(queues.pending_upgrader(key).is_none());
+        for handle in handles {
+            assert!(
+                queues
+                    .remove_by_token(&Key::from_raw(key), handle.token)
+                    .is_some()
+            );
+        }
+        assert!(queues.is_empty());
     }
 
     #[test]
