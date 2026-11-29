@@ -194,6 +194,10 @@ Repository-wide metadata and state contracts include:
   resource-group definitions, request metadata, RU accounting
 - Store metadata:
   store id, addresses, labels, advertised endpoints, deployment info
+- Titan range-size statistics:
+  with raw-size properties enabled, a known blob raw length contributes to the
+  SST range index. An unknown length uses the encoded blob length without a
+  compression factor; its array entry remains unknown for later backfill.
 
 Cross-component rule:
 

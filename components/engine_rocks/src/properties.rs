@@ -64,11 +64,14 @@ fn get_entry_size(
         DBEntryType::BlobIndex => match TitanBlobIndex::decode(value) {
             Ok(index) => {
                 if let Some(raw_size) = TitanBlobIndex::current_raw_size() {
-                    // Missing obsolete blobs remain unknown in Titan's array. Count the index
-                    // itself, without amplifying it by a global compression
-                    // factor. Compaction retries backfill.
-                    let raw_size = if raw_size == u64::MAX { 0 } else { raw_size };
-                    return Ok(raw_size.saturating_add(value.len() as u64));
+                    // Keep unknown lengths in Titan's array for later backfill. Use the
+                    // encoded blob length for this estimate without applying a global factor.
+                    let blob_size = if raw_size == u64::MAX {
+                        index.blob_size
+                    } else {
+                        raw_size
+                    };
+                    return Ok(blob_size.saturating_add(value.len() as u64));
                 }
                 // Estimate the raw blob size using the Titan compression factor.
                 let estimation = (index.blob_size as f64 * titan_compression_factor) as u64;
@@ -660,8 +663,7 @@ mod tests {
         raw::{DBEntryType, TablePropertiesCollector},
     };
 
-    #[test]
-    fn test_titan_raw_size_properties_repair_estimates() {
+    fn check_titan_raw_size_properties(missing_blob: bool) {
         use rocksdb::{
             ColumnFamilyOptions, CompactOptions, DB, DBBottommostLevelCompaction,
             DBCompressionType, DBOptions, FlushOptions, TitanDBOptions, Writable,
@@ -684,6 +686,17 @@ mod tests {
             .unwrap();
         let total_raw_size: u64 = (0..32).map(|i| 4096 + i).sum();
         for enabled in [false, true] {
+            if enabled && missing_blob {
+                let mut removed = 0;
+                for entry in std::fs::read_dir(path.path().join("titandb")).unwrap() {
+                    let file = entry.unwrap().path();
+                    if file.extension().is_some_and(|ext| ext == "blob") {
+                        std::fs::remove_file(file).unwrap();
+                        removed += 1;
+                    }
+                }
+                assert!(removed > 0);
+            }
             let mut titan = TitanDBOptions::new();
             titan.set_min_blob_size(32);
             titan.set_blob_raw_size_properties(enabled);
@@ -723,22 +736,44 @@ mod tests {
                 db.compact_range_cf_opt(cf, &compact, None, None);
                 let tables = db.get_properties_of_all_tables().unwrap();
                 let mut size = 0;
+                let mut compressed_size = 0;
                 for (_, table) in tables.iter() {
                     let properties = table.user_collected_properties();
                     let range = RangeProperties::decode(properties).unwrap();
                     size += range.offsets.last().unwrap().1.size;
+                    if enabled && missing_blob {
+                        // Independently sum encoded blob lengths from Titan's file-size property.
+                        let mut blob_sizes =
+                            properties.get(b"TitanDB.blob_discardable_size").unwrap();
+                        let files = number::decode_var_u64(&mut blob_sizes).unwrap();
+                        for _ in 0..files {
+                            let _file_number = number::decode_var_u64(&mut blob_sizes).unwrap();
+                            compressed_size += number::decode_var_u64(&mut blob_sizes).unwrap();
+                        }
+                        assert!(blob_sizes.is_empty());
+                    }
                     if enabled {
                         let array = properties.get(b"TitanDB.blob_raw_sizes.v1").unwrap();
                         assert_eq!(array.len(), 32 * 8);
                         for (i, bytes) in array.chunks_exact(8).enumerate() {
                             assert_eq!(
                                 u64::from_le_bytes(bytes.try_into().unwrap()),
-                                4096 + i as u64
+                                if missing_blob {
+                                    u64::MAX
+                                } else {
+                                    4096 + i as u64
+                                }
                             );
                         }
                     }
                 }
-                if enabled {
+                if enabled && missing_blob {
+                    // Include key/index overhead, without multiplying the blob lengths.
+                    assert!(
+                        size >= compressed_size && size < compressed_size + 2048,
+                        "{size}"
+                    );
+                } else if enabled {
                     assert!(
                         size >= total_raw_size && size < total_raw_size + 2048,
                         "{size}"
@@ -749,6 +784,16 @@ mod tests {
             }
         }
         assert_eq!(TitanBlobIndex::current_raw_size(), None);
+    }
+
+    #[test]
+    fn test_titan_raw_size_properties_repair_estimates() {
+        check_titan_raw_size_properties(false);
+    }
+
+    #[test]
+    fn test_titan_raw_size_properties_missing_blob_uses_compressed_size() {
+        check_titan_raw_size_properties(true);
     }
 
     #[allow(clippy::many_single_char_names)]
