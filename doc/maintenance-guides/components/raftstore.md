@@ -63,8 +63,11 @@ Concrete startup anchors:
 With `rocksdb.defaultcf.titan.enable-blob-raw-size-properties`, SST construction
 uses per-entry raw lengths for `tikv.range_index`; its encoding stays unchanged.
 Legacy SSTs need a rewrite to backfill those lengths. Missing obsolete blobs
-keep an unknown array slot and count only key/index bytes; a later compaction
-retries them. Recovery flush reads durable blob files directly. SST builders retain
+keep an unknown array slot and count the encoded blob length plus key/index
+bytes, without a compression factor; a later compaction retries them. Recovery
+flush reads durable blob files directly. If these auxiliary reads fail, recovery
+preserves the original index with an unknown size and continues; unexpected read
+errors produce at most one warning per output SST. SST builders retain
 their CF blob storage until completion, including concurrent CF drop. A normal
 builder whose CF has already disappeared is cancelled. Existing in-memory Region estimates still follow the usual split-check refresh lifecycle.
 
@@ -78,10 +81,10 @@ Files without the array/anchors use the normal input iterator and backfill
 unknown lengths when needed. Inline-only SSTs write neither property.
 The array shares the table reader's property buffer; it still loads with the
 whole properties block, so large blob-heavy SSTs retain that metadata cost.
-Raw-size backfill read errors other than missing blob files must abort the rewrite,
-including missing required compression dictionaries. Output-write errors must
-survive buffered-result emission and level-merge fallback without replacing input
-SSTs. Abandonment must capture builder-owned errors before destroying output
+Outside recovery, raw-size backfill read errors other than missing blob files
+must abort the rewrite, including missing required compression dictionaries.
+Output-write errors must survive buffered-result emission and level-merge fallback
+without replacing input SSTs. Abandonment must capture builder-owned errors before destroying output
 objects.
 
 High-risk contracts:

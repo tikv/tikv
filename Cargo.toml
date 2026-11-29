@@ -235,7 +235,7 @@ sysinfo = { git = "https://github.com/tikv/sysinfo", branch = "0.26-fix-cpu" }
 # rocksdb = { git = "https://github.com/your_github_id/rust-rocksdb", branch = "your_branch" }
 
 [patch."https://github.com/tikv/rust-rocksdb.git"]
-rocksdb = { git = "https://github.com/hbisheng/rust-rocksdb.git", rev = "f619a74401049f9bec0ff5d021a9db114d290831" }
+rocksdb = { git = "https://github.com/hbisheng/rust-rocksdb.git", rev = "5df544eab9fafe78c8245f91155d1823ad225994" }
 
 [workspace]
 # See https://github.com/rust-lang/rfcs/blob/master/text/2957-cargo-features2.md
