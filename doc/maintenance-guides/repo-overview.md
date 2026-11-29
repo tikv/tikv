@@ -197,7 +197,7 @@ Repository-wide metadata and state contracts include:
 - Titan range-size statistics:
   with raw-size properties enabled, a known blob raw length contributes to the
   SST range index. An unknown length uses the encoded blob length without a
-  compression factor; its array entry remains unknown for later backfill.
+  compression factor; its map entry remains unknown for later backfill.
 
 Cross-component rule:
 

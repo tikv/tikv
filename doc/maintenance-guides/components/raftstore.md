@@ -63,7 +63,7 @@ Concrete startup anchors:
 With `rocksdb.defaultcf.titan.enable-blob-raw-size-properties`, SST construction
 uses per-entry raw lengths for `tikv.range_index`; its encoding stays unchanged.
 Legacy SSTs need a rewrite to backfill those lengths. Missing obsolete blobs
-keep an unknown array slot and count the encoded blob length plus key/index
+keep an unknown map entry and count the encoded blob length plus key/index
 bytes, without a compression factor; a later compaction retries them. Recovery
 flush reads durable blob files directly. If these auxiliary reads fail, recovery
 preserves the original index with an unknown size and continues; unexpected read
@@ -71,16 +71,20 @@ errors produce at most one warning per output SST. SST builders retain
 their CF blob storage until completion, including concurrent CF drop. A normal
 builder whose CF has already disappeared is cancelled. Existing in-memory Region estimates still follow the usual split-check refresh lifecycle.
 
-The per-blob array `TitanDB.blob_raw_sizes.v1` follows physical BlobIndex order
-in each SST. Sparse internal-key anchors in `TitanDB.blob_raw_size_anchors.v1`
-let compaction input iterators locate an array slot after a seek, then advance
-the slot with the input entry. RocksDB carries the raw length through merging,
-filtering, and output building without encoding it in the BlobIndex or WAL.
-Compaction no longer pre-scans input SSTs or builds a BlobIndex-to-size map.
-Files without the array/anchors use the normal input iterator and backfill
-unknown lengths when needed. Inline-only SSTs write neither property.
-The array shares the table reader's property buffer; it still loads with the
-whole properties block, so large blob-heavy SSTs retain that metadata cost.
+The property `TitanDB.blob_raw_size_map.v1` stores sorted fixed-width triples
+(file number, blob offset, raw length), 24 bytes per unique blob address.
+Compaction input iterators look up the current BlobIndex in the table reader's
+shared property buffer. Seek needs no positional anchors or extra SST walks.
+The map replaces the experimental per-entry array and anchor properties; old
+SSTs without the map backfill raw lengths from their blobs during rewriting.
+Inline-only SSTs omit the map. Properties still load as a whole, so blob-heavy
+SSTs retain that metadata cost. The collector sorts and deduplicates its
+temporary entry vector when finishing each SST.
+
+Raw lengths travel explicitly with key/value through compaction and table
+building, including the C++/Rust property-collector callback. No thread-local
+context is used. Unaware collectors keep their existing callback behavior.
+BlobIndex and WAL encodings remain unchanged.
 Outside recovery, raw-size backfill read errors other than missing blob files
 must abort the rewrite, including missing required compression dictionaries.
 Output-write errors must survive buffered-result emission and level-merge fallback
