@@ -53,7 +53,7 @@ use raftstore::{
     },
 };
 use thiserror::Error;
-use tikv_kv::{ExtraRegionOverride, OnAppliedCb, WriteEvent, write_modifies};
+use tikv_kv::{ExtraRegionOverride, OnAppliedCb, UnversionedRead, WriteEvent, write_modifies};
 use tikv_util::{
     callback::must_call,
     future::{paired_future_callback, paired_must_called_future_callback},
@@ -748,7 +748,7 @@ where
 fn needs_tso_read_quorum(ctx: &SnapContext<'_>, enable_tso_lease: bool) -> bool {
     enable_tso_lease
         && (ctx.pb_ctx.get_isolation_level() == IsolationLevel::RcCheckTs
-            || (!ctx.allow_unversioned_local
+            || (ctx.unversioned_read == UnversionedRead::ReadIndex
                 && ctx.start_ts.is_none_or(|ts| ts.is_zero() || ts.is_max())))
 }
 
@@ -785,16 +785,16 @@ where
     let need_encoded_start_ts = ctx.start_ts.is_none_or(|ts| !ts.is_zero());
     let needs_quorum = needs_tso_read_quorum(&ctx, enable_tso_lease);
     header.set_read_quorum(needs_quorum);
+    let local_leader = ctx.unversioned_read.allows_local_leader();
     if enable_tso_lease
-        && (ctx.allow_unversioned_local
-            || ctx.pb_ctx.get_isolation_level() == IsolationLevel::RcCheckTs)
+        && (local_leader || ctx.pb_ctx.get_isolation_level() == IsolationLevel::RcCheckTs)
     {
         // The replica lock checker implements SI. Route RCCheckTS to the
         // leader so its latest-version check and lock semantics agree.
         header.set_replica_read(false);
     }
     if !needs_quorum
-        && !(enable_tso_lease && ctx.allow_unversioned_local)
+        && !(enable_tso_lease && local_leader)
         && ctx.pb_ctx.get_stale_read()
         && need_encoded_start_ts
     {
@@ -846,7 +846,7 @@ where
     }));
 
     let mut read_ctx = ReadContext::new(ctx.read_id, ctx.start_ts.map(|ts| ts.into_inner()));
-    read_ctx.allow_unversioned_local = ctx.allow_unversioned_local;
+    read_ctx.unversioned_read = ctx.unversioned_read;
     if res.is_ok() {
         res = router
             .read(read_ctx, cmd, store_cb)
@@ -1008,23 +1008,24 @@ mod tests {
 
     use super::*;
 
-    // This test ensures `ReplicaReadLockChecker` won't change UUID context of read
-    // index.
     #[test]
     fn test_tso_lease_snapshot_read_quorum() {
         let mut context = Context::default();
-        for (ts, allow_local, expected) in [
-            (None, false, true),
-            (Some(0), false, true),
-            (Some(u64::MAX), false, true),
-            (Some(7), false, false),
-            (None, true, false),
-            (Some(u64::MAX), true, false),
+        use UnversionedRead::{LocalLeader, LocalPeer, ReadIndex};
+        // Only internal callers can opt into the local GC snapshot.
+        context.set_stale_read(true);
+        for (ts, unversioned_read, expected) in [
+            (None, ReadIndex, true),
+            (Some(0), ReadIndex, true),
+            (Some(u64::MAX), ReadIndex, true),
+            (Some(7), ReadIndex, false),
+            (None, LocalPeer, false),
+            (Some(u64::MAX), LocalLeader, false),
         ] {
             let req = SnapContext {
                 pb_ctx: &context,
                 start_ts: ts.map(Into::into),
-                allow_unversioned_local: allow_local,
+                unversioned_read,
                 ..Default::default()
             };
             assert_eq!(needs_tso_read_quorum(&req, true), expected);
@@ -1034,12 +1035,13 @@ mod tests {
         let req = SnapContext {
             pb_ctx: &context,
             start_ts: Some(7.into()),
-            allow_unversioned_local: true,
+            unversioned_read: LocalLeader,
             ..Default::default()
         };
         assert!(needs_tso_read_quorum(&req, true));
     }
 
+    // The replica lock checker must preserve the ReadIndex UUID.
     #[test]
     fn test_replica_read_lock_checker_for_single_uuid() {
         let cm = ConcurrencyManager::new_for_test(1.into());

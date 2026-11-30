@@ -835,20 +835,9 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             let tag = task.cmd().tag();
             SCHED_STAGE_COUNTER_VEC.get(tag).snapshot.inc();
 
-            if sched.inner.tso_lease_enabled
-                && matches!(
-                    task.cmd(),
-                    Command::CheckTxnStatus(_) | Command::ResolveLockReadPhase(_)
-                )
-            {
-                // A status lookup or a full resolve can complete without a write.
-                // Decide it once on a fresh leader snapshot, including on retries.
-                task.cmd_mut().ctx_mut().set_replica_read(false);
-                task.cmd_mut().ctx_mut().set_stale_read(false);
-            }
             let mut snap_ctx = SnapContext {
                 pb_ctx: task.cmd().ctx(),
-                allow_unversioned_local: task.cmd().allows_unversioned_local_snapshot(),
+                unversioned_read: task.cmd().unversioned_read(),
                 ..Default::default()
             };
             if matches!(
@@ -1441,8 +1430,12 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
 
         let tag = task.cmd().tag();
 
+        let confirm_empty = snapshot
+            .ext()
+            .unconfirmed_local_read()
+            .then(|| task.cmd().ctx().clone());
         let begin_instant = Instant::now();
-        let pr = unsafe {
+        let mut pr = unsafe {
             with_perf_context::<E, _, _>(tag, || {
                 task.process_read(snapshot, &mut sched_details.stat)
                     .unwrap_or_else(|e| ProcessResult::Failed { err: e.into() })
@@ -1462,6 +1455,13 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             SCHED_BLOCK_READ_HISTOGRAM_VEC_STATIC
                 .get(tag)
                 .observe((sched_details.block_read_nanos as f64) / 1_000_000_000f64);
+        }
+        // GC can advance its safe point on an empty resolve. A different peer
+        // may have served the preceding ScanLock.
+        if let (ProcessResult::Res, Some(ctx)) = (&pr, confirm_empty) {
+            if let Err(err) = Self::confirm_preparation(ctx).await {
+                pr = ProcessResult::Failed { err: err.into() };
+            }
         }
         self.on_read_finished(cid, pr, tag);
     }
@@ -2633,7 +2633,8 @@ mod tests {
         let mut temp_map = HashMap::default();
         temp_map.insert(10.into(), 20.into());
         let readonly_cmds: Vec<Command> = vec![
-            commands::ResolveLockReadPhase::new(temp_map.clone(), None, Context::default()).into(),
+            commands::ResolveLockReadPhase::new(temp_map.clone(), None, false, Context::default())
+                .into(),
             commands::MvccByKey::new(Key::from_raw(b"k"), Context::default()).into(),
             commands::MvccByStartTs::new(25.into(), Context::default()).into(),
         ];
@@ -2958,34 +2959,32 @@ mod tests {
 
     #[test]
     fn test_tso_lease_scheduler_snapshot_paths() {
-        for (command, local) in [
+        use tikv_kv::UnversionedRead::{ConfirmWithoutWrite, LocalLeader, ReadIndex};
+        let mut status = kvrpcpb::CheckTxnStatusRequest::default();
+        assert_eq!(
+            TypedCommand::from(status.clone()).cmd.unversioned_read(),
+            LocalLeader
+        );
+        status.set_caller_start_ts(u64::MAX);
+        assert_eq!(
+            TypedCommand::from(status).cmd.unversioned_read(),
+            ConfirmWithoutWrite
+        );
+        for (command, expected) in [
             (
                 TypedCommand::from(kvrpcpb::ResolveLockRequest::default()).cmd,
-                false,
-            ),
-            (
-                TypedCommand::from(kvrpcpb::CheckTxnStatusRequest::default()).cmd,
-                false,
-            ),
-            (
-                TypedCommand::from(kvrpcpb::MvccGetByKeyRequest::default()).cmd,
-                true,
+                LocalLeader,
             ),
             (
                 TypedCommand::from(kvrpcpb::FlashbackToVersionRequest::default()).cmd,
-                false,
+                LocalLeader,
             ),
             (
                 TypedCommand::from(kvrpcpb::CheckSecondaryLocksRequest::default()).cmd,
-                false,
+                ReadIndex,
             ),
         ] {
-            assert_eq!(
-                command.allows_unversioned_local_snapshot(),
-                local,
-                "{}",
-                command
-            );
+            assert_eq!(command.unversioned_read(), expected, "{}", command);
         }
     }
 

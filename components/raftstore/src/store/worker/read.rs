@@ -36,7 +36,7 @@ use crate::{
     Error, Result,
     coprocessor::CoprocessorHost,
     errors::RAFTSTORE_IS_BUSY,
-    router::ReadContext,
+    router::{ReadContext, UnversionedRead},
     store::{
         Callback, CasualMessage, CasualRouter, Peer, ProposalRouter, RaftCommand, ReadCallback,
         ReadResponse, RegionSnapshot, RequestInspector, RequestPolicy, TxnExt, cmd_resp,
@@ -1057,7 +1057,7 @@ where
         });
         if let Some(lease) = lease {
             if lease.bound == 0
-                || !(ctx.allow_unversioned_local
+                || !(ctx.unversioned_read.allows_local_leader()
                     || ctx
                         .read_ts
                         .is_some_and(|ts| ts != 0 && ts != u64::MAX && ts <= lease.bound))
@@ -1067,8 +1067,8 @@ where
         }
         // Fix the required log prefix BEFORE opening the snapshot. Commits concurrent
         // with this request can then advance the Region without invalidating its read.
-        let speculative = lease.is_some() && ctx.allow_unversioned_local;
-        let commit_index = if speculative {
+        let local_unversioned = lease.is_some() && ctx.unversioned_read.allows_local_leader();
+        let commit_index = if local_unversioned {
             delegate
                 .txn_ext
                 .unapplied_leader_commit
@@ -1076,7 +1076,7 @@ where
         } else {
             0
         };
-        let read_id = if speculative {
+        let read_id = if local_unversioned {
             None
         } else {
             ctx.read_id.clone()
@@ -1118,7 +1118,8 @@ where
                 // ReadIndex path before the scheduler observes any speculative result.
                 return None;
             }
-            snap.unconfirmed_local_read = speculative;
+            snap.unconfirmed_local_read =
+                lease.is_some() && ctx.unversioned_read == UnversionedRead::ConfirmWithoutWrite;
             snap.bucket_meta = delegate.bucket_meta.clone();
         }
         // Try renew lease in advance
@@ -2172,7 +2173,7 @@ mod tests {
             snap
         });
         let mut ctx = ReadContext::new(Some(ThreadReadId::new()), None);
-        ctx.allow_unversioned_local = true;
+        ctx.unversioned_read = UnversionedRead::ConfirmWithoutWrite;
         let mut prepare = || {
             let (tx, rx) = channel();
             reader.propose_raft_command(

@@ -50,6 +50,7 @@ use kvproto::{
     raft_cmdpb,
 };
 use pd_client::BucketMeta;
+pub use raftstore::router::UnversionedRead;
 use raftstore::{
     SeekRegionCallback,
     store::{PessimisticLockPair, TxnExt},
@@ -345,9 +346,7 @@ pub struct SnapContext<'a> {
     // `key_ranges` is used in replica read. It will send to
     // the leader via raft "read index" to check memory locks.
     pub key_ranges: Vec<KeyRange>,
-    /// Internal callers whose result is advisory or subsequently validated
-    /// against Raft may use a leader snapshot without a finite MVCC version.
-    pub allow_unversioned_local: bool,
+    pub unversioned_read: UnversionedRead,
     // Marks that this snapshot request is allowed in the flashback state.
     pub allowed_in_flashback: bool,
     // extra_region_override overrides some context fields in the `pb_ctx` for the secondary
