@@ -65,13 +65,11 @@ fn get_entry_size(
         DBEntryType::Put => Ok(value.len() as u64),
         DBEntryType::BlobIndex => match TitanBlobIndex::decode(value) {
             Ok(index) => {
-                // Titan passes the length with this exact BlobIndex. Rebuilding
-                // range properties from it avoids estimating historical blobs
-                // with a recent store-wide factor. This also repairs legacy
-                // properties once their SSTs are actually rewritten.
+                // Titan supplies the raw length for this BlobIndex. Include it
+                // when building this SST's range properties.
                 if let Some(raw_size) = raw_size {
-                    // Missing raw lengths use the encoded blob length without a global
-                    // factor. Titan retries backfill on subsequent rewrites.
+                    // Unknown lengths use the encoded blob length. Titan retries
+                    // backfill on subsequent rewrites.
                     let blob_size = if raw_size == u64::MAX {
                         index.blob_size
                     } else {

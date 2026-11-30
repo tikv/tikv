@@ -1061,7 +1061,7 @@
 
 ## Options for "Default" Column Family for `Titan`.
 [rocksdb.defaultcf.titan]
-## Persist per-blob raw sizes in SST properties to avoid compression-factor estimates.
+## Persist per-blob raw sizes in SST properties for range-size statistics.
 ## Requires restart. Existing SSTs are repaired when rewritten by compaction, which
 ## may read blob values. WAL and BlobIndex encodings remain compatible with old versions.
 # enable-blob-raw-size-properties = false

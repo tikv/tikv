@@ -63,8 +63,8 @@ Concrete startup anchors:
 With `rocksdb.defaultcf.titan.enable-blob-raw-size-properties`, SST construction
 uses per-entry raw lengths for `tikv.range_index`; its encoding stays unchanged.
 Legacy SSTs need a rewrite to backfill those lengths. Unknown lengths are omitted
-from the map and count the encoded blob length plus key/index bytes, without a
-compression factor; a later compaction retries missing size hints. Recovery flush
+from the map and count the encoded blob length plus key/index bytes;
+a later compaction retries missing size hints. Recovery flush
 reads durable blob files directly. Auxiliary size-read failures preserve the
 original index and allow flush/compaction to continue; unexpected read errors
 produce at most one warning per output SST. SST builders retain
@@ -74,16 +74,15 @@ builder whose CF has already disappeared is cancelled. Existing in-memory Region
 The property `TitanDB.blob_raw_size_map.v1` stores sorted fixed-width triples
 (file number, blob offset, raw length), 24 bytes per unique blob address.
 Compaction input iterators look up the current BlobIndex in the table reader's
-shared property buffer. Seek needs no positional anchors or extra SST walks.
-The map replaces the experimental per-entry array and anchor properties; old
-SSTs without the map backfill raw lengths from their blobs during rewriting.
+shared property buffer by address. SSTs without the map backfill raw lengths
+from their blobs during rewriting.
 SSTs with no known raw lengths omit the map. Properties still load as a whole, so blob-heavy
 SSTs retain that metadata cost. The collector sorts and deduplicates its
 temporary entry vector when finishing each SST.
 
 Raw lengths travel explicitly with key/value through compaction and table
-building, including the C++/Rust property-collector callback. No thread-local
-context is used. Unaware collectors keep their existing callback behavior.
+building, including the C++/Rust property-collector callback.
+Unaware collectors keep their existing callback behavior.
 BlobIndex and WAL encodings remain unchanged.
 Fallback mode retains the original index and its size hint when a blob read
 fails, without an additional size-read attempt. BlobIndex decoding and actual
