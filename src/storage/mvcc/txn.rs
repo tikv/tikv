@@ -17,7 +17,7 @@ pub const MAX_TXN_WRITE_SIZE: usize = 32 * 1024;
 // Limit *admission* independently of updates and removal: an existing holder
 // must always be able to renew, prepare, or release its lock.
 const MAX_SHARED_LOCK_HOLDERS: usize = 1024;
-const MAX_SHARED_LOCK_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_SHARED_LOCK_BYTES: usize = 1024 * 1024;
 
 #[derive(Default, Clone, Copy, Debug)]
 pub struct GcInfo {
@@ -215,6 +215,23 @@ impl MvccTxn {
 
     pub(crate) fn put_shared_locks(&mut self, key: Key, shared_locks: &SharedLocks, is_new: bool) {
         self.put_shared_lock_value(key, shared_locks, is_new, shared_locks.to_bytes());
+    }
+
+    pub(crate) fn update_shared_locks_checked(
+        &mut self,
+        key: Key,
+        shared_locks: &SharedLocks,
+        check_size: bool,
+    ) -> super::Result<()> {
+        let value = shared_locks.to_bytes();
+        if check_size && value.len() > MAX_SHARED_LOCK_BYTES {
+            return Err(box_err!(
+                "encoded shared lock exceeds {} bytes",
+                MAX_SHARED_LOCK_BYTES
+            ));
+        }
+        self.put_shared_lock_value(key, shared_locks, false, value);
+        Ok(())
     }
 
     fn put_shared_lock_value(

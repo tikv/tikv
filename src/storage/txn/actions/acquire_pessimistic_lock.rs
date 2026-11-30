@@ -675,13 +675,14 @@ fn handle_existing_shared_lock<S: Snapshot>(
     )?;
 
     if for_update_ts > sub_lock.for_update_ts {
+        let primary_grew = primary.len() > sub_lock.primary.len();
         let mut refreshed = sub_lock.clone();
         primary.clone_into(&mut refreshed.primary);
         refreshed.for_update_ts = for_update_ts;
         refreshed.ttl = lock_ttl.max(refreshed.ttl);
         refreshed.min_commit_ts = min_commit_ts.max(refreshed.min_commit_ts);
         shared_locks.update_lock(refreshed)?;
-        txn.put_shared_locks(key, &shared_locks, false);
+        txn.update_shared_locks_checked(key, &shared_locks, primary_grew)?;
     } else {
         MVCC_DUPLICATE_CMD_COUNTER_VEC
             .acquire_pessimistic_lock_shared
@@ -3660,5 +3661,42 @@ pub mod tests {
             }
             other => panic!("expected KeyIsLocked, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_shared_lock_renewal_primary_growth_respects_size_limit() {
+        use crate::storage::mvcc::txn::MAX_SHARED_LOCK_BYTES;
+
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"shared-renew-size";
+        let pk1 = vec![b'a'; 64];
+        let pk2 = vec![b'b'; MAX_SHARED_LOCK_BYTES - 200];
+
+        must_acquire_shared_pessimistic_lock(&mut engine, key, &pk1, 10, 15, 3000);
+        must_acquire_shared_pessimistic_lock(&mut engine, key, &pk2, 20, 25, 3000);
+
+        // Renewing with the same or a shorter primary must remain allowed near the cap.
+        must_acquire_shared_pessimistic_lock(&mut engine, key, &pk1, 10, 30, 3000);
+        let pk1_shorter = vec![b'a'; 32];
+        must_acquire_shared_pessimistic_lock(&mut engine, key, &pk1_shorter, 10, 35, 3000);
+
+        // Renewing with a longer primary that pushes encoded SharedLocks past 1 MiB
+        // must fail.
+        let before = load_shared_locks(&mut engine, key).to_bytes();
+        let pk1_longer = vec![b'c'; 512];
+        let err = must_err_shared_lock(&mut engine, key, &pk1_longer, 10, 40);
+        assert!(
+            matches!(err, MvccError(box ErrorInner::Other(_))),
+            "expected size limit error, got {:?}",
+            err
+        );
+        assert_eq!(load_shared_locks(&mut engine, key).to_bytes(), before);
+
+        // Unchanged primary renewal still succeeds after the rejected growth attempt.
+        must_acquire_shared_pessimistic_lock(&mut engine, key, &pk1_shorter, 10, 45, 3000);
+        let mut shared_locks = load_shared_locks(&mut engine, key);
+        let sub_lock = shared_locks.get_lock(&10.into()).unwrap().unwrap();
+        assert_eq!(sub_lock.primary, pk1_shorter);
+        assert_eq!(sub_lock.for_update_ts, 45.into());
     }
 }

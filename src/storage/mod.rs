@@ -1956,7 +1956,19 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 )?;
                 check_key_size!(keys, self.max_key_size, callback);
             }
-            Command::AcquirePessimisticLock(AcquirePessimisticLock { keys, .. }) => {
+            Command::AcquirePessimisticLock(AcquirePessimisticLock { keys, primary, .. }) => {
+                let primary_size = if primary.len() > self.max_key_size {
+                    primary.len()
+                } else {
+                    Key::from_raw(primary).as_encoded().len()
+                };
+                if primary_size > self.max_key_size {
+                    callback(Err(Error::from(ErrorInner::KeyTooLarge {
+                        size: primary_size,
+                        limit: self.max_key_size,
+                    })));
+                    return Ok(());
+                }
                 let keys = keys.iter().map(|k| k.0.as_encoded());
                 Self::check_api_version(
                     self.api_version,
@@ -13700,5 +13712,59 @@ mod tests {
             assert_eq!(shared_lock.get_lock_type(), op);
             assert_eq!(shared_lock.get_lock_for_update_ts(), for_update_ts);
         }
+    }
+
+    #[test]
+    fn test_acquire_pessimistic_lock_rejects_oversized_primary() {
+        let mut config = Config::default();
+        config.max_key_size = 64;
+        let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .config(config)
+            .build()
+            .unwrap();
+        let key = Key::from_raw(b"k");
+
+        // Both raw length > limit and encoded length > limit (60 raw bytes encodes to
+        // 72 bytes) must be rejected with KeyTooLarge before reaching MVCC
+        // execution.
+        for oversized_primary in [vec![b'p'; 65], vec![b'q'; 60]] {
+            let (tx, rx) = channel();
+            storage
+                .sched_txn_command(
+                    new_acquire_pessimistic_lock_command_with_pk_with_shared(
+                        vec![(key.clone(), false, true)],
+                        Some(oversized_primary.as_slice()),
+                        10,
+                        11,
+                        false,
+                        false,
+                    ),
+                    Box::new(move |res| tx.send(res).unwrap()),
+                )
+                .unwrap();
+            let err = rx.recv().unwrap().unwrap_err();
+            assert!(
+                matches!(err, Error(box ErrorInner::KeyTooLarge { limit: 64, .. })),
+                "expected KeyTooLarge, got {:?}",
+                err
+            );
+        }
+
+        // A primary within max_key_size still succeeds.
+        let (tx, rx) = channel();
+        storage
+            .sched_txn_command(
+                new_acquire_pessimistic_lock_command_with_pk_with_shared(
+                    vec![(key, false, true)],
+                    Some(b"k"),
+                    10,
+                    11,
+                    false,
+                    false,
+                ),
+                expect_ok_callback(tx, 0),
+            )
+            .unwrap();
+        rx.recv().unwrap();
     }
 }
