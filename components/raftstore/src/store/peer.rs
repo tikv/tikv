@@ -4037,7 +4037,8 @@ where
             let reader = meta.readers.get_mut(&self.region_id).unwrap();
             self.maybe_update_read_progress(reader, progress);
         }
-        has_ready
+        // Advancing apply can step down the leader and queue a TimeoutNow.
+        has_ready || !self.raft_group.raft.msgs.is_empty()
     }
 
     pub fn post_split(&mut self) {

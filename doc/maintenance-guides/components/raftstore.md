@@ -178,6 +178,8 @@ High-risk contracts:
   auto-compaction I/O bounds.
 - A `Peer` must preserve role, applied index, raft log, and lease/read-progress
   consistency across ticks and messages.
+- Apply completion can finish a TSO leader transfer. The peer FSM must collect
+  the resulting Ready in the same poll so the target receives `TimeoutNow`.
 - `EntryStorage` caches are performance hints, not an authority for unknown
   Raft-log state. `TermCache` may answer a lookup only within its explicitly
   known index interval; in particular, its final cached term must not be
