@@ -910,3 +910,76 @@ fn test_node_lease_restart_during_isolation() {
     must_read_on_peer(&mut cluster, peer1.clone(), region.clone(), key, b"v1");
     must_error_read_on_peer(&mut cluster, peer2.clone(), region.clone(), key, timeout);
 }
+
+#[test]
+fn test_tso_lease_renewal_and_transfer() {
+    let mut cluster = new_node_cluster(0, 3);
+    cluster.pd_client.disable_default_operator();
+    cluster.cfg.raft_store.enable_tso_lease = true;
+    cluster.cfg.raft_store.hibernate_regions = false;
+    cluster.cfg.raft_store.check_leader_lease_interval = ReadableDuration::millis(100);
+    cluster.run();
+    cluster.must_put(b"k", b"v");
+    let region = cluster.get_region(b"k");
+    let id = region.get_id();
+    let leader = cluster.leader_of_region(id).unwrap();
+
+    // The simulator has no server background refresher. Feed the same PD
+    // allocation that the production Store task passes to ConcurrencyManager.
+    let ts = get_tso(&cluster.pd_client);
+    let cm = cluster.sim.rl().get_concurrency_manager(leader.store_id);
+    cm.set_max_ts_limit(ts.into());
+    let expected = cm
+        .tso_lease_bound(
+            cluster
+                .cfg
+                .raft_store
+                .raft_store_max_leader_lease
+                .as_millis(),
+        )
+        .unwrap();
+    let active = cluster.store_metas[&leader.store_id]
+        .lock()
+        .unwrap()
+        .readers[&id]
+        .tso_read_bound
+        .clone()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while active.load(Ordering::Acquire) < expected {
+        assert!(
+            Instant::now() < deadline,
+            "bound did not obtain a durable quorum"
+        );
+        sleep_ms(20);
+    }
+    let durable: Vec<_> = region
+        .peers
+        .iter()
+        .filter(|p| {
+            cluster
+                .raft_local_state(id, p.store_id)
+                .get_hard_state()
+                .lease_bound
+                >= expected
+        })
+        .collect();
+    assert!(durable.len() >= 2);
+    assert!(durable.iter().any(|p| p.id == leader.id));
+
+    // A timestamp-less Get must obtain a fresh quorum even on the leader.
+    let detector = LeaseReadFilter::default();
+    cluster.add_send_filter(CloneFilterFactory(detector.clone()));
+    must_read_on_peer(&mut cluster, leader.clone(), region.clone(), b"k", b"v");
+    assert!(!detector.ctx.rl().is_empty());
+    let target = region
+        .peers
+        .iter()
+        .find(|p| p.id != leader.id)
+        .unwrap()
+        .clone();
+    cluster.pd_client.set_tso(expected.into());
+    cluster.must_transfer_leader(id, target.clone());
+    assert_eq!(active.load(Ordering::Acquire), 0);
+    must_read_on_peer(&mut cluster, target, region, b"k", b"v");
+}

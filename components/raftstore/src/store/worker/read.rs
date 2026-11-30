@@ -419,6 +419,7 @@ pub struct ReadDelegate {
     pub term: u64,
     pub applied_term: u64,
     pub leader_lease: Option<RemoteLease>,
+    pub tso_read_bound: Option<Arc<AtomicU64>>,
     pub last_valid_ts: Timespec,
 
     pub tag: String,
@@ -446,6 +447,7 @@ impl ReadDelegate {
             term: peer.term(),
             applied_term: peer.get_store().applied_term(),
             leader_lease: None,
+            tso_read_bound: peer.raft_group.raft.tso_read_bound(),
             last_valid_ts: Timespec::new(0, 0),
             tag: format!("[region {}] {}", region_id, peer_id),
             txn_extra_op: peer.txn_extra_op.clone(),
@@ -478,6 +480,7 @@ impl ReadDelegate {
             term,
             applied_term,
             leader_lease: None,
+            tso_read_bound: None,
             last_valid_ts: Timespec::new(0, 0),
             tag: format!("[region {}] {}", region_id, peer_id),
             txn_extra_op,
@@ -628,6 +631,7 @@ impl ReadDelegate {
             term: 1,
             applied_term: 1,
             leader_lease: None,
+            tso_read_bound: None,
             last_valid_ts: Timespec::new(0, 0),
             tag: format!("[region {}] {}", region_id, 1),
             txn_extra_op: Default::default(),
@@ -697,11 +701,24 @@ impl Progress {
     }
 }
 
+// The same ThreadReadId can visit several Regions. A bound only authorizes the
+// Region and leadership that captured this engine snapshot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SnapshotLease {
+    region_id: u64,
+    peer_id: u64,
+    term: u64,
+    version: u64,
+    conf_ver: u64,
+    bound: u64,
+}
+
 struct SnapCache<E>
 where
     E: KvEngine,
 {
     cached_read_id: Option<ThreadReadId>,
+    lease: Option<SnapshotLease>,
     snapshot: Option<Arc<E::Snapshot>>,
     cached_snapshot_ts: Timespec,
 }
@@ -713,12 +730,14 @@ where
     fn new() -> Self {
         SnapCache {
             cached_read_id: None,
+            lease: None,
             snapshot: None,
             cached_snapshot_ts: Timespec::new(0, 0),
         }
     }
 
     fn clear(&mut self) {
+        self.lease = None;
         self.cached_read_id.take();
         self.snapshot.take();
     }
@@ -731,6 +750,7 @@ where
     fn clone(&self) -> Self {
         Self {
             cached_read_id: self.cached_read_id.clone(),
+            lease: self.lease,
             snapshot: self.snapshot.clone(),
             cached_snapshot_ts: self.cached_snapshot_ts,
         }
@@ -829,7 +849,11 @@ where
         }
 
         // Check term.
-        if let Err(e) = util::check_term(req.get_header(), delegate.term) {
+        if let Err(e) = util::check_request_term(
+            req.get_header(),
+            delegate.term,
+            delegate.tso_read_bound.is_some(),
+        ) {
             debug!(
                 "check term";
                 "delegate_term" => delegate.term,
@@ -1020,13 +1044,68 @@ where
         snap_updated: &mut bool,
         last_valid_ts: Timespec,
     ) -> Option<ReadResponse<E::Snapshot>> {
-        let mut local_read_ctx = LocalReadContext::new(&mut self.snap_cache, ctx.read_id.clone());
-
-        (*snap_updated) =
-            local_read_ctx.maybe_update_snapshot(delegate.get_tablet(), last_valid_ts);
-
+        let lease = delegate.tso_read_bound.as_ref().map(|active| {
+            let epoch = delegate.region.get_region_epoch();
+            SnapshotLease {
+                region_id: delegate.region.id,
+                peer_id: delegate.peer_id,
+                term: delegate.term,
+                version: epoch.version,
+                conf_ver: epoch.conf_ver,
+                bound: active.load(Ordering::Acquire),
+            }
+        });
+        if let Some(lease) = lease {
+            if lease.bound == 0
+                || !(ctx.allow_unversioned_local
+                    || ctx
+                        .read_ts
+                        .is_some_and(|ts| ts != 0 && ts != u64::MAX && ts <= lease.bound))
+            {
+                return None;
+            }
+        }
+        // Fix the required log prefix BEFORE opening the snapshot. Commits concurrent
+        // with this request can then advance the Region without invalidating its read.
+        let speculative = lease.is_some() && ctx.allow_unversioned_local;
+        let commit_index = if speculative {
+            delegate
+                .txn_ext
+                .unapplied_leader_commit
+                .load(Ordering::Acquire)
+        } else {
+            0
+        };
+        let read_id = if speculative {
+            None
+        } else {
+            ctx.read_id.clone()
+        };
+        if read_id.is_some() && self.snap_cache.lease != lease {
+            self.snap_cache.clear();
+            self.snap_cache.lease = lease;
+        }
+        let mut local_read_ctx = LocalReadContext::new(&mut self.snap_cache, read_id);
+        *snap_updated = local_read_ctx.maybe_update_snapshot(delegate.get_tablet(), last_valid_ts);
         let snapshot_ts = local_read_ctx.snapshot_ts().unwrap();
-        if !delegate.is_in_leader_lease(snapshot_ts) {
+        if let Some(lease) = lease {
+            // Revocation clears X; a later round can only publish a larger
+            // value. Reject both changes during snapshot acquisition.
+            if delegate
+                .tso_read_bound
+                .as_ref()
+                .unwrap()
+                .load(Ordering::Acquire)
+                != lease.bound
+                || !delegate
+                    .leader_lease
+                    .as_ref()
+                    .is_some_and(|remote| remote.term() == delegate.term && !remote.is_revoked())
+                || delegate.track_ver.any_new()
+            {
+                return None;
+            }
+        } else if !delegate.is_in_leader_lease(snapshot_ts) {
             return None;
         }
 
@@ -1034,6 +1113,12 @@ where
         let mut response =
             delegate.execute(ctx, req, &region, None, Some(local_read_ctx), &self.host);
         if let Some(snap) = response.snapshot.as_mut() {
+            if commit_index > 0 && !snap.get_apply_index().is_ok_and(|idx| idx >= commit_index) {
+                // Apply was already behind before this request. Take the ordinary
+                // ReadIndex path before the scheduler observes any speculative result.
+                return None;
+            }
+            snap.unconfirmed_local_read = speculative;
             snap.bucket_meta = delegate.bucket_meta.clone();
         }
         // Try renew lease in advance
@@ -1084,6 +1169,9 @@ where
         snap_updated: &mut bool,
         last_valid_ts: Timespec,
     ) -> Option<ReadResponse<E::Snapshot>> {
+        if delegate.tso_read_bound.is_some() && req.get_header().get_read_quorum() {
+            return None;
+        }
         if let Ok(read_ts) = decode_u64(&mut req.get_header().get_flag_data()) {
             if read_ts != 0 {
                 if let Ok(read_resp) =
@@ -1537,6 +1625,7 @@ mod tests {
                 term: term6,
                 applied_term: term6 - 1,
                 leader_lease: Some(remote),
+                tso_read_bound: None,
                 last_valid_ts: Timespec::new(0, 0),
                 txn_extra_op: Arc::new(AtomicCell::new(TxnExtraOp::default())),
                 txn_ext: Arc::new(TxnExt::default()),
@@ -1830,6 +1919,7 @@ mod tests {
                 term: 1,
                 applied_term: 1,
                 leader_lease: None,
+                tso_read_bound: None,
                 last_valid_ts: Timespec::new(0, 0),
                 txn_extra_op: Arc::new(AtomicCell::new(TxnExtraOp::default())),
                 txn_ext: Arc::new(TxnExt::default()),
@@ -1958,6 +2048,7 @@ mod tests {
                 term,
                 applied_term: term,
                 leader_lease: Some(remote),
+                tso_read_bound: None,
                 last_valid_ts: Timespec::new(0, 0),
                 txn_extra_op: Arc::new(AtomicCell::new(TxnExtraOp::default())),
                 txn_ext: Arc::new(TxnExt::default()),
@@ -1988,6 +2079,126 @@ mod tests {
             store_meta,
             Duration::seconds(1),
         )
+    }
+
+    #[test]
+    fn test_tso_lease_cached_snapshot_bound() {
+        let meta = Arc::new(Mutex::new(StoreMeta::new(0)));
+        let (_tmp, mut reader, redirect) = new_reader("tso-lease-cache", 1, meta.clone());
+        prepare_read_delegate_with_lease(
+            1,
+            1,
+            6,
+            vec![2],
+            RegionEpoch::default(),
+            meta.clone(),
+            Duration::seconds(20),
+        );
+        let active = Arc::new(AtomicU64::new(100));
+        meta.lock()
+            .unwrap()
+            .readers
+            .get_mut(&1)
+            .unwrap()
+            .tso_read_bound = Some(active.clone());
+        let mut cmd = RaftCmdRequest::default();
+        cmd.mut_header()
+            .set_peer(new_peers(1, vec![2]).pop().unwrap());
+        cmd.mut_header().set_term(6);
+        cmd.mut_header().set_region_id(1);
+        cmd.mut_header().set_region_epoch(RegionEpoch::default());
+        let mut req = Request::default();
+        req.set_cmd_type(CmdType::Snap);
+        cmd.mut_requests().push(req);
+        let id = ThreadReadId::new();
+        let mut read = |ts| {
+            let ctx = ReadContext::new(Some(id.clone()), Some(ts));
+            let (tx, rx) = channel();
+            reader.propose_raft_command(
+                &ctx,
+                cmd.clone(),
+                Callback::read(Box::new(move |r: ReadResponse<KvTestSnapshot>| {
+                    tx.send(r.snapshot.unwrap()).unwrap();
+                })),
+            );
+            if redirect.try_recv().is_ok() {
+                return None;
+            }
+            Some(rx.try_recv().unwrap())
+        };
+        let first = read(100).unwrap();
+        assert!(std::ptr::eq(
+            first.get_snapshot(),
+            read(99).unwrap().get_snapshot()
+        ));
+        assert!(read(101).is_none());
+        active.store(150, Ordering::Release);
+        let newer = read(101).unwrap();
+        assert!(!std::ptr::eq(first.get_snapshot(), newer.get_snapshot()));
+        active.store(0, Ordering::Release);
+        assert!(read(99).is_none());
+    }
+
+    #[test]
+    fn test_tso_lease_preparation_covers_commits_before_snapshot() {
+        use engine_traits::CF_RAFT;
+        use kvproto::raft_serverpb::RaftApplyState;
+
+        let meta = Arc::new(Mutex::new(StoreMeta::new(0)));
+        let (_tmp, mut reader, redirect) = new_reader("txn-preparation", 1, meta.clone());
+        prepare_read_delegate(1, 1, 6, vec![2], RegionEpoch::default(), meta.clone());
+        let txn_ext = {
+            let mut meta = meta.lock().unwrap();
+            let delegate = meta.readers.get_mut(&1).unwrap();
+            delegate.tso_read_bound = Some(Arc::new(AtomicU64::new(100)));
+            delegate.txn_ext.clone()
+        };
+        let db = reader.kv_engine.clone();
+        let apply = |index| {
+            let mut state = RaftApplyState::default();
+            state.set_applied_index(index);
+            db.put_msg_cf(CF_RAFT, &keys::apply_state_key(1), &state)
+                .unwrap();
+        };
+        let mut cmd = RaftCmdRequest::default();
+        cmd.mut_header()
+            .set_peer(new_peers(1, vec![2]).pop().unwrap());
+        cmd.mut_header().set_region_id(1);
+        cmd.mut_header().set_term(6);
+        cmd.mut_header().set_region_epoch(RegionEpoch::default());
+        cmd.mut_requests().push({
+            let mut snap = Request::default();
+            snap.set_cmd_type(CmdType::Snap);
+            snap
+        });
+        let mut ctx = ReadContext::new(Some(ThreadReadId::new()), None);
+        ctx.allow_unversioned_local = true;
+        let mut prepare = || {
+            let (tx, rx) = channel();
+            reader.propose_raft_command(
+                &ctx,
+                cmd.clone(),
+                Callback::read(Box::new(move |r| {
+                    tx.send(r.snapshot.unwrap()).unwrap();
+                })),
+            );
+            if redirect.try_recv().is_ok() {
+                None
+            } else {
+                Some(rx.try_recv().unwrap())
+            }
+        };
+        apply(17);
+        txn_ext.unapplied_leader_commit.store(17, Ordering::Release);
+        let first = prepare().unwrap();
+        assert!(first.unconfirmed_local_read);
+        assert_eq!(first.get_apply_index().unwrap(), 17);
+        // A new request must catch up to 18, even when it reuses the read ID.
+        txn_ext.unapplied_leader_commit.store(18, Ordering::Release);
+        assert!(prepare().is_none());
+        apply(18);
+        assert_eq!(prepare().unwrap().get_apply_index().unwrap(), 18);
+        assert_eq!(first.get_apply_index().unwrap(), 17);
     }
 
     #[test]

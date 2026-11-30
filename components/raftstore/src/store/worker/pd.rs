@@ -210,8 +210,14 @@ where
         read_io_rates: RecordPairVec,
         write_io_rates: RecordPairVec,
     },
+    ElectionTimestamp {
+        region_id: u64,
+        peer_id: u64,
+        generation: u64,
+    },
     UpdateMaxTimestamp {
         region_id: u64,
+        tso_lease_floor: u64,
         initial_status: u64,
         txn_ext: Arc<TxnExt>,
     },
@@ -466,6 +472,9 @@ where
                 "get store's information: cpu_usages {:?}, read_io_rates {:?}, write_io_rates {:?}",
                 cpu_usages, read_io_rates, write_io_rates,
             ),
+            Task::ElectionTimestamp { region_id, .. } => {
+                write!(f, "election TSO for region {}", region_id)
+            }
             Task::UpdateMaxTimestamp { region_id, .. } => write!(
                 f,
                 "update the max timestamp for region {} in the concurrency manager",
@@ -2180,6 +2189,7 @@ where
     fn handle_update_max_timestamp(
         &mut self,
         region_id: u64,
+        tso_lease_floor: u64,
         initial_status: u64,
         txn_ext: Arc<TxnExt>,
     ) {
@@ -2200,7 +2210,7 @@ where
                 // And it won't break correctness of transaction commands, as
                 // causal_ts_provider.flush() is implemented as pd_client.get_tso() + renew TSO
                 // cached.
-                let res: crate::Result<()> =
+                let allocation: crate::Result<_> =
                     if let Some(causal_ts_provider) = &causal_ts_provider {
                         causal_ts_provider
                             .async_flush()
@@ -2208,12 +2218,26 @@ where
                             .map_err(|e| box_err!(e))
                     } else {
                         pd_client.get_tso().await.map_err(Into::into)
+                    };
+                if let Ok(ts) = &allocation {
+                    if ts.into_inner() <= tso_lease_floor && tso_lease_floor != 0 {
+                        // A merge can inherit a bound ahead of PD. Do not use an
+                        // artificially raised timestamp as proof of a PD allocation.
+                        let delay = (tso_lease_floor >> txn_types::TSO_PHYSICAL_SHIFT_BITS)
+                            .saturating_sub(ts.physical())
+                            .clamp(1, 1000);
+                        let _ = GLOBAL_TIMER_HANDLE
+                            .delay(std::time::Instant::now() + Duration::from_millis(delay))
+                            .compat()
+                            .await;
+                        continue;
                     }
-                    .and_then(|ts| {
-                        concurrency_manager
-                            .update_max_ts(ts, "raftstore")
-                            .map_err(|e| crate::Error::Other(box_err!(e)))
-                    });
+                }
+                let res = allocation.and_then(|ts| {
+                    concurrency_manager
+                        .update_max_ts(ts, "raftstore")
+                        .map_err(|e| crate::Error::Other(box_err!(e)))
+                });
 
                 match res {
                     Ok(()) => {
@@ -2804,11 +2828,36 @@ where
                 read_io_rates,
                 write_io_rates,
             } => self.handle_store_infos(cpu_usages, read_io_rates, write_io_rates),
+            Task::ElectionTimestamp {
+                region_id,
+                peer_id,
+                generation,
+            } => {
+                let pd = self.pd_client.clone();
+                let router = self.router.clone();
+                self.remote.spawn(async move {
+                    let ts = match pd.get_tso().await {
+                        Ok(ts) => ts.into_inner(),
+                        Err(err) => {
+                            warn!("failed to obtain election TSO"; "region_id" => region_id, "err" => ?err);
+                            0
+                        }
+                    };
+                    let msg = crate::store::SignificantMsg::ElectionTimestamp { peer_id, generation, ts };
+                    let _ = router.force_send(region_id, PeerMsg::SignificantMsg(Box::new(msg)));
+                });
+            }
             Task::UpdateMaxTimestamp {
                 region_id,
+                tso_lease_floor,
                 initial_status,
                 txn_ext,
-            } => self.handle_update_max_timestamp(region_id, initial_status, txn_ext),
+            } => self.handle_update_max_timestamp(
+                region_id,
+                tso_lease_floor,
+                initial_status,
+                txn_ext,
+            ),
             Task::QueryRegionLeader { region_id } => self.handle_query_region_leader(region_id),
             Task::UpdateSlowScore {
                 id,

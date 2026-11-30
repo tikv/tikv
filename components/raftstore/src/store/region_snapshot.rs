@@ -37,6 +37,9 @@ pub struct RegionSnapshot<S: Snapshot> {
     region: Arc<Region>,
     apply_index: Arc<AtomicU64>,
     from_v2: bool,
+    /// An unversioned TSO-mode local read may prepare writes. A result that
+    /// bypasses replication must validate this snapshot before returning.
+    pub unconfirmed_local_read: bool,
     pub term: Option<NonZeroU64>,
     pub txn_extra_op: TxnExtraOp,
     // `None` means the snapshot does not provide peer related transaction extensions.
@@ -87,6 +90,7 @@ where
             // since apply index must be >= RAFT_INIT_LOG_INDEX.
             apply_index: Arc::new(AtomicU64::new(0)),
             from_v2: false,
+            unconfirmed_local_read: false,
             term: None,
             txn_extra_op: TxnExtraOp::Noop,
             txn_ext: None,
@@ -123,6 +127,7 @@ where
             region: self.region,
             apply_index: self.apply_index,
             from_v2: self.from_v2,
+            unconfirmed_local_read: self.unconfirmed_local_read,
             term: self.term,
             txn_extra_op: self.txn_extra_op,
             txn_ext: self.txn_ext,
@@ -241,6 +246,7 @@ where
             region: Arc::clone(&self.region),
             apply_index: Arc::clone(&self.apply_index),
             from_v2: self.from_v2,
+            unconfirmed_local_read: self.unconfirmed_local_read,
             term: self.term,
             txn_extra_op: self.txn_extra_op,
             txn_ext: self.txn_ext.clone(),

@@ -273,6 +273,7 @@ struct TxnSchedulerInner<L: LockManager> {
     pipelined_pessimistic_lock: Arc<AtomicBool>,
 
     in_memory_pessimistic_lock: Arc<AtomicBool>,
+    tso_lease_enabled: bool,
 
     enable_async_apply_prewrite: bool,
 
@@ -462,6 +463,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             latches: Latches::new(config.scheduler_concurrency),
             running_write_bytes: AtomicUsize::new(0).into(),
             sched_pending_write_threshold: config.scheduler_pending_write_threshold.0 as usize,
+            tso_lease_enabled: engine.tso_lease_enabled(),
             sched_worker_pool: SchedPool::new(
                 engine,
                 config.scheduler_worker_pool_size,
@@ -833,8 +835,20 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             let tag = task.cmd().tag();
             SCHED_STAGE_COUNTER_VEC.get(tag).snapshot.inc();
 
+            if sched.inner.tso_lease_enabled
+                && matches!(
+                    task.cmd(),
+                    Command::CheckTxnStatus(_) | Command::ResolveLockReadPhase(_)
+                )
+            {
+                // A status lookup or a full resolve can complete without a write.
+                // Decide it once on a fresh leader snapshot, including on retries.
+                task.cmd_mut().ctx_mut().set_replica_read(false);
+                task.cmd_mut().ctx_mut().set_stale_read(false);
+            }
             let mut snap_ctx = SnapContext {
                 pb_ctx: task.cmd().ctx(),
+                allow_unversioned_local: task.cmd().allows_unversioned_local_snapshot(),
                 ..Default::default()
             };
             if matches!(
@@ -1391,7 +1405,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             });
 
             if task.cmd().readonly() {
-                self.process_read(snapshot, task, &mut sched_details);
+                self.process_read(snapshot, task, &mut sched_details).await;
                 record_logical_read_bytes(sched_details.stat.processed_size as u64);
             } else {
                 record_logical_write_bytes(task.cmd().write_bytes() as u64);
@@ -1415,7 +1429,12 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
 
     /// Processes a read command within a worker thread, then posts
     /// `ReadFinished` message back to the `TxnScheduler`.
-    fn process_read(self, snapshot: E::Snap, task: Task, sched_details: &mut SchedulerDetails) {
+    async fn process_read(
+        self,
+        snapshot: E::Snap,
+        task: Task,
+        sched_details: &mut SchedulerDetails,
+    ) {
         fail_point!("txn_before_process_read");
         let cid = task.cid();
         debug!("process read cmd in worker pool"; "cid" => cid);
@@ -2020,7 +2039,22 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         let txn_ext = snapshot.ext().get_txn_ext().cloned();
         let deadline = task.cmd().deadline();
         let write_bytes = task.cmd().write_bytes() as u64;
-        let write_result = Self::handle_task(self.clone(), snapshot, task, sched_details).await;
+        let preparation = snapshot
+            .ext()
+            .unconfirmed_local_read()
+            .then(|| task.cmd().ctx().clone());
+        let mut write_result = Self::handle_task(self.clone(), snapshot, task, sched_details).await;
+        if let Some(ctx) = preparation {
+            if write_result.as_ref().map_or(true, |r| {
+                r.to_be_write.modifies.is_empty() || !r.lock_info.is_empty()
+            }) {
+                // No replicated write will validate this decision. Keep the key
+                // latches until a fresh quorum confirms the original leader.
+                if let Err(err) = Self::confirm_preparation(ctx).await {
+                    write_result = Err(err.into());
+                }
+            }
+        }
 
         // Feed MVCC scan stats into the per-request tracker before any callback/early
         // response can be triggered, so the gRPC layer can include them in
@@ -2162,6 +2196,31 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         .await;
     }
 
+    async fn confirm_preparation(mut ctx: Context) -> EngineResult<()> {
+        ctx.set_replica_read(false);
+        ctx.set_stale_read(false);
+        let request = SnapContext {
+            pb_ctx: &ctx,
+            ..Default::default()
+        };
+        // The scheduler pool owns the TLS engine; no reference crosses await.
+        let confirmed =
+            unsafe { with_tls_engine(|engine: &mut E| kv::snapshot(engine, request)) }.await?;
+        // The original uncached snapshot covered all commits published before
+        // it was opened. A fresh quorum in that same term establishes that the
+        // issuing peer was still leader then. Later commits may change other keys.
+        if confirmed
+            .ext()
+            .get_term()
+            .is_some_and(|term| term.get() == ctx.get_term())
+        {
+            return Ok(());
+        }
+        let mut error = kvproto::errorpb::Error::default();
+        error.set_stale_command(Default::default());
+        Err(kv::ErrorInner::Request(error).into())
+    }
+
     /// Returns whether it succeeds to write pessimistic locks to the in-memory
     /// lock table.
     fn try_write_in_memory_pessimistic_locks(
@@ -2222,6 +2281,11 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
     }
 
     fn pessimistic_lock_mode(&self) -> PessimisticLockMode {
+        // Both the in-memory insert and the OnProposed callback can acknowledge
+        // before a quorum sees the lock. In TSO mode wait for Raft apply.
+        if self.inner.tso_lease_enabled {
+            return PessimisticLockMode::Sync;
+        }
         let pipelined = self
             .inner
             .pipelined_pessimistic_lock
@@ -2875,6 +2939,54 @@ mod tests {
         let (cb, f) = paired_future_callback();
         scheduler.run_cmd(cmd.cmd, StorageCallback::Boolean(cb));
         block_on(f).unwrap().unwrap();
+    }
+
+    #[test]
+    fn test_tso_lease_pessimistic_lock_response() {
+        let (mut scheduler, _engine) = new_test_scheduler();
+        Arc::get_mut(&mut scheduler.inner)
+            .unwrap()
+            .tso_lease_enabled = true;
+        for in_memory in [false, true] {
+            scheduler
+                .inner
+                .in_memory_pessimistic_lock
+                .store(in_memory, Ordering::SeqCst);
+            assert_eq!(scheduler.pessimistic_lock_mode(), PessimisticLockMode::Sync);
+        }
+    }
+
+    #[test]
+    fn test_tso_lease_scheduler_snapshot_paths() {
+        for (command, local) in [
+            (
+                TypedCommand::from(kvrpcpb::ResolveLockRequest::default()).cmd,
+                false,
+            ),
+            (
+                TypedCommand::from(kvrpcpb::CheckTxnStatusRequest::default()).cmd,
+                false,
+            ),
+            (
+                TypedCommand::from(kvrpcpb::MvccGetByKeyRequest::default()).cmd,
+                true,
+            ),
+            (
+                TypedCommand::from(kvrpcpb::FlashbackToVersionRequest::default()).cmd,
+                false,
+            ),
+            (
+                TypedCommand::from(kvrpcpb::CheckSecondaryLocksRequest::default()).cmd,
+                false,
+            ),
+        ] {
+            assert_eq!(
+                command.allows_unversioned_local_snapshot(),
+                local,
+                "{}",
+                command
+            );
+        }
     }
 
     #[test]

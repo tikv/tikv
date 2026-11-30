@@ -67,6 +67,77 @@ fn test_raft_storage() {
 }
 
 #[test]
+fn test_tso_lease_empty_commit_with_unrelated_apply() {
+    use std::{sync::atomic::Ordering, time::Instant};
+
+    use raftstore::store::{CasualMessage, transport::CasualRouter};
+    use tikv_util::config::ReadableDuration;
+
+    let mut cluster = new_server_cluster(0, 3);
+    cluster.cfg.raft_store.enable_tso_lease = true;
+    cluster.cfg.raft_store.hibernate_regions = false;
+    // Drive renewal explicitly so that only the retried Commit requests a
+    // ReadIndex.
+    cluster.cfg.raft_store.check_leader_lease_interval = ReadableDuration::hours(1);
+    cluster.pd_client.disable_default_operator();
+    let (engine, ctx) = prepare_raft_engine!(cluster, "k");
+    let store_id = ctx.get_peer().store_id;
+    let region_id = ctx.region_id;
+    let storage = SyncTestStorageBuilderApiV1::from_engine(engine)
+        .build(store_id)
+        .unwrap();
+    let key = Key::from_raw(b"k");
+    storage
+        .prewrite(
+            ctx.clone(),
+            vec![Mutation::make_put(key.clone(), b"v".to_vec())],
+            b"k".to_vec(),
+            10,
+        )
+        .unwrap();
+    let committed = storage
+        .commit(ctx.clone(), vec![key.clone()], 10, 15)
+        .unwrap();
+
+    let cm = cluster.sim.rl().get_concurrency_manager(store_id);
+    cm.set_max_ts_limit(get_tso(&cluster.pd_client).into());
+    let active = cluster.store_metas[&store_id].lock().unwrap().readers[&region_id]
+        .tso_read_bound
+        .clone()
+        .unwrap();
+    CasualRouter::send(
+        &cluster.get_router(store_id).unwrap(),
+        region_id,
+        CasualMessage::RenewLease,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while active.load(Ordering::Acquire) == 0 {
+        assert!(Instant::now() < deadline, "no active TSO lease");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // Hold the fresh quorum confirmation after the scheduler found that this
+    // already committed key requires no MVCC modifications.
+    let filter = LeaseReadFilter {
+        take: true,
+        ..Default::default()
+    };
+    cluster.add_send_filter_on_node(store_id, Box::new(filter.clone()));
+    let retry = thread::spawn(move || storage.commit(ctx, vec![key], 10, 15));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while filter.ctx.rl().is_empty() {
+        assert!(Instant::now() < deadline, "no quorum confirmation");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let before = cluster.apply_state(region_id, store_id).applied_index;
+    cluster.must_put(b"other", b"x");
+    assert!(cluster.apply_state(region_id, store_id).applied_index > before);
+    cluster.clear_send_filter_on_node(store_id);
+    assert_eq!(retry.join().unwrap().unwrap(), committed);
+}
+
+#[test]
 fn test_raft_storage_get_after_lease() {
     let (cluster, storage, ctx) = new_raft_storage();
     let key = b"key";

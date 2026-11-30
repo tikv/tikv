@@ -4382,7 +4382,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git?rev=f8ad079c8e9812ed5900b0c12b5f1d97171464c4#f8ad079c8e9812ed5900b0c12b5f1d97171464c4"
+source = "git+https://github.com/exit-code-1/kvproto.git?rev=527a90776e22cc13364fa1de32ce8347d97faa26#527a90776e22cc13364fa1de32ce8347d97faa26"
 dependencies = [
  "bytes",
  "futures 0.3.32",
@@ -5944,7 +5944,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 [[package]]
 name = "raft"
 version = "0.7.0"
-source = "git+https://github.com/tikv/raft-rs?branch=master#ad13f3d90780f53aea2488c6a4b76c0d334bf136"
+source = "git+https://github.com/exit-code-1/raft-rs.git?rev=b2934892b46f9f82b24bd547bd1b8800b77154ce#b2934892b46f9f82b24bd547bd1b8800b77154ce"
 dependencies = [
  "bytes",
  "fxhash",
@@ -6002,7 +6002,7 @@ dependencies = [
 [[package]]
 name = "raft-proto"
 version = "0.7.0"
-source = "git+https://github.com/tikv/raft-rs?branch=master#ad13f3d90780f53aea2488c6a4b76c0d334bf136"
+source = "git+https://github.com/exit-code-1/raft-rs.git?rev=b2934892b46f9f82b24bd547bd1b8800b77154ce#b2934892b46f9f82b24bd547bd1b8800b77154ce"
 dependencies = [
  "bytes",
  "protobuf 2.8.0",

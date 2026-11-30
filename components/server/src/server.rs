@@ -542,7 +542,8 @@ where
             engines.kv.clone(),
             self.region_info_accessor.clone(),
             self.region_info_accessor.as_ref().unwrap().region_leaders(),
-        );
+        )
+        .with_tso_lease(self.core.config.raft_store.enable_tso_lease);
 
         self.engines = Some(TikvEngines {
             engines,
@@ -1245,7 +1246,12 @@ where
         let cm = self.concurrency_manager.clone();
         let pd_client = self.pd_client.clone();
 
-        let max_ts_sync_interval = self.core.config.storage.max_ts.cache_sync_interval.into();
+        let config = &self.core.config;
+        let mut max_ts_sync_interval = config.storage.max_ts.cache_sync_interval.0;
+        if config.raft_store.enable_tso_lease {
+            max_ts_sync_interval =
+                max_ts_sync_interval.min(config.raft_store.check_leader_lease_interval.0);
+        }
         self.core
             .background_worker
             .spawn_interval_async_task(max_ts_sync_interval, move || {

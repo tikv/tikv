@@ -655,6 +655,32 @@ impl<S: Snapshot> Drop for ReaderWithStats<'_, S> {
 }
 
 impl Command {
+    /// These writes normally complete through Raft commit/apply. Results
+    /// without a write must validate the snapshot before reaching the client.
+    pub(super) fn can_prepare_on_local_snapshot(&self) -> bool {
+        matches!(
+            self,
+            Self::Prewrite(_)
+                | Self::PrewritePessimistic(_)
+                | Self::AcquirePessimisticLock(_)
+                | Self::AcquirePessimisticLockResumed(_)
+                | Self::Cleanup(_)
+                | Self::Rollback(_)
+                | Self::ResolveLockLite(_)
+                | Self::Commit(_)
+                | Self::PessimisticRollback(_)
+                | Self::ResolveLock(_)
+        )
+    }
+
+    pub(super) fn allows_unversioned_local_snapshot(&self) -> bool {
+        self.can_prepare_on_local_snapshot()
+            || matches!(
+                self,
+                Self::MvccByKey(_) | Self::MvccByStartTs(_) | Self::PessimisticRollbackReadPhase(_)
+            )
+    }
+
     // These two are for backward compatibility, after some other refactors are done
     // we can remove Command totally and use `&dyn CommandExt` instead
     fn command_ext(&self) -> &dyn CommandExt {

@@ -345,6 +345,9 @@ pub struct SnapContext<'a> {
     // `key_ranges` is used in replica read. It will send to
     // the leader via raft "read index" to check memory locks.
     pub key_ranges: Vec<KeyRange>,
+    /// Internal callers whose result is advisory or subsequently validated
+    /// against Raft may use a leader snapshot without a finite MVCC version.
+    pub allow_unversioned_local: bool,
     // Marks that this snapshot request is allowed in the flashback state.
     pub allowed_in_flashback: bool,
     // extra_region_override overrides some context fields in the `pb_ctx` for the secondary
@@ -369,6 +372,11 @@ pub struct SnapContext<'a> {
 pub trait Engine: Send + Clone + 'static {
     type Snap: Snapshot;
     type Local: LocalEngine;
+
+    /// Whether the underlying Region leaders use TSO-bounded reads.
+    fn tso_lease_enabled(&self) -> bool {
+        false
+    }
 
     /// Local storage engine.
     ///
@@ -542,6 +550,10 @@ pub trait Snapshot: Sync + Send + Clone {
 }
 
 pub trait SnapshotExt {
+    fn unconfirmed_local_read(&self) -> bool {
+        false
+    }
+
     /// Retrieves a version that represents the modification status of the
     /// underlying data. Version should be changed when underlying data is
     /// changed.

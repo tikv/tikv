@@ -320,13 +320,21 @@ where
             "path" => ?engines.kv.path(),
         );
         let start = Instant::now();
-        let raft_state = init_raft_state(&engines, region)?;
+        let mut raft_state = init_raft_state(&engines, region)?;
         raft_metrics
             .io_write_init_raft_state
             .observe(start.saturating_elapsed().as_secs_f64());
 
         let start = Instant::now();
         let apply_state = init_apply_state(&engines, region)?;
+        // A split child can inherit a durable apply-state floor before it has
+        // its own Raft Engine record. RawNode and Ready handling must start
+        // with the same recovered HardState, including on a commit-only Ready.
+        if raft_state.last_index != 0
+            && apply_state.tso_lease_floor > raft_state.get_hard_state().lease_bound
+        {
+            raft_state.mut_hard_state().lease_bound = apply_state.tso_lease_floor;
+        }
         raft_metrics
             .io_write_init_apply_state
             .observe(start.saturating_elapsed().as_secs_f64());
@@ -724,6 +732,11 @@ where
 
         self.raft_state_mut().set_last_index(snap_index);
         self.set_last_term(snap_term);
+        let floor = self
+            .apply_state()
+            .tso_lease_floor
+            .max(snap.get_metadata().lease_bound);
+        self.apply_state_mut().tso_lease_floor = floor;
         self.apply_state_mut().set_applied_index(snap_index);
         self.set_applied_term(snap_term);
 
@@ -1326,6 +1339,7 @@ where
 
     let mut snapshot = Snapshot::default();
     // Set snapshot metadata.
+    snapshot.mut_metadata().lease_bound = apply_state.tso_lease_floor;
     snapshot.mut_metadata().set_index(key.idx);
     snapshot.mut_metadata().set_term(key.term);
     snapshot
@@ -1362,7 +1376,16 @@ pub fn write_initial_raft_state<W: RaftLogBatch>(raft_wb: &mut W, region_id: u64
 // When we bootstrap the region or handling split new region, we must
 // call this to initialize region apply state first.
 pub fn write_initial_apply_state<T: Mutable>(kv_wb: &mut T, region_id: u64) -> Result<()> {
+    write_initial_apply_state_with_floor(kv_wb, region_id, 0)
+}
+
+pub(super) fn write_initial_apply_state_with_floor<T: Mutable>(
+    kv_wb: &mut T,
+    region_id: u64,
+    floor: u64,
+) -> Result<()> {
     let mut apply_state = RaftApplyState::default();
+    apply_state.tso_lease_floor = floor;
     apply_state.set_applied_index(RAFT_INIT_LOG_INDEX);
     apply_state
         .mut_truncated_state()
@@ -2316,6 +2339,44 @@ pub mod tests {
         ))));
         assert!(s.cancel_applying_snap());
         assert_eq!(*s.snap_state.borrow(), SnapState::ApplyAborted);
+    }
+
+    #[test]
+    fn test_tso_lease_restores_same_floor_for_raw_node_and_storage() {
+        let dir = Builder::new().prefix("tso-floor").tempdir().unwrap();
+        let worker = LazyWorker::new("snap-manager");
+        let fetcher = LazyWorker::new(RAFTLOG_FETCH_WORKER_THREAD);
+        let original = new_storage(worker.scheduler(), fetcher.scheduler(), &dir);
+        let engines = original.engines.clone();
+        let region = original.region().clone();
+        let mut apply = original.apply_state().clone();
+        apply.tso_lease_floor = 119;
+        engines
+            .kv
+            .put_msg_cf(CF_RAFT, &keys::apply_state_key(region.id), &apply)
+            .unwrap();
+        for bound in [0, 151] {
+            let mut raft = original.raft_state().clone();
+            raft.mut_hard_state().lease_bound = bound;
+            let mut batch = engines.raft.log_batch(4096);
+            batch.put_raft_state(region.id, &raft).unwrap();
+            engines.raft.consume(&mut batch, true).unwrap();
+            let recovered = PeerStorage::new(
+                engines.clone(),
+                &region,
+                worker.scheduler(),
+                fetcher.scheduler(),
+                1,
+                String::new(),
+                &RaftMetrics::new(false),
+            )
+            .unwrap();
+            assert_eq!(recovered.hard_state().lease_bound, bound.max(119));
+            assert_eq!(
+                &recovered.initial_state().unwrap().hard_state,
+                recovered.hard_state()
+            );
+        }
     }
 
     #[test]

@@ -121,11 +121,16 @@ where
 pub struct ReadContext {
     pub(crate) read_id: Option<ThreadReadId>,
     pub(crate) read_ts: Option<u64>,
+    pub allow_unversioned_local: bool,
 }
 
 impl ReadContext {
     pub fn new(read_id: Option<ThreadReadId>, read_ts: Option<u64>) -> Self {
-        ReadContext { read_id, read_ts }
+        ReadContext {
+            read_id,
+            read_ts,
+            allow_unversioned_local: false,
+        }
     }
 }
 

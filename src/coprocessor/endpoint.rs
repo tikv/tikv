@@ -394,7 +394,8 @@ impl<E: Engine> Endpoint<E> {
                     cache_match_version,
                     self.perf_level,
                     false,
-                );
+                )
+                .for_statistics();
                 with_tls_tracker(|tracker| {
                     tracker.req_info.request_type = RequestType::CoprocessorAnalyze;
                     tracker.req_info.start_ts = start_ts;
@@ -489,6 +490,7 @@ impl<E: Engine> Endpoint<E> {
     ) -> impl std::future::Future<Output = Result<E::IMSnap>> {
         let mut snap_ctx = SnapContext {
             pb_ctx: &ctx.context,
+            allow_unversioned_local: ctx.statistics && ctx.txn_start_ts.is_max(),
             start_ts: Some(ctx.txn_start_ts),
             allowed_in_flashback: ctx.allowed_in_flashback,
             ..Default::default()
@@ -1615,6 +1617,7 @@ impl<E: Engine> RegionStorageAccessor for ExtraSnapStoreAccessor<E> {
             // TODO: check the locks for the input key_ranges for replica-read if
             // it is supported in the future.
             key_ranges: Vec::default(),
+            allow_unversioned_local: false,
             extra_region_override: Some(ExtraRegionOverride {
                 region_id: region.get_id(),
                 region_epoch: region.get_region_epoch().clone(),
