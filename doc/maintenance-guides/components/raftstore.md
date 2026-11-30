@@ -102,6 +102,18 @@ global metric update. Existing `tikv_engine_blob_gc_flow_bytes` series expose
 GC keys relocated, encoded blob bytes relocated/read, and raw record bytes
 written (key plus value); these are distinct byte measures.
 
+`tikv_engine_titan_blob_raw_size_backfill_reads_total{db="kv"}` counts logical
+blob-read attempts in `ResolveRawSize`, including recovery flush. Its subset
+`tikv_engine_titan_blob_raw_size_backfill_read_failures_total{db="kv"}` counts
+all failed attempts, including NotFound, I/O and corruption errors. Known
+property entries and GC size-cache hits do not increment either counter;
+ordinary value reads, level merge and GC relocation reads are also excluded.
+These use Titan tickers exported by the existing engine-statistics reporter,
+so they include attempts even if the output build later fails. The exported
+Prometheus counters accumulate across reporting intervals and reset on process
+restart; `rate()` gives attempt frequency and failures/attempts gives the failure
+ratio over the same interval. Auxiliary read failures still preserve the index.
+
 High-risk contracts:
 
 - `RaftCmdRequest` header validation against region epoch and peer identity

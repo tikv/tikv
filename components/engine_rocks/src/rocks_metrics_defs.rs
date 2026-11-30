@@ -150,6 +150,8 @@ pub const TITAN_ENGINE_TICKER_TYPES: &[TickerType] = &[
     TickerType::TitanGcFailure,
     TickerType::TitanGcSuccess,
     TickerType::TitanGcTriggerNext,
+    TickerType::TitanBlobRawSizeReads,
+    TickerType::TitanBlobRawSizeReadFailures,
 ];
 
 pub const ENGINE_HIST_TYPES: &[HistType] = &[

@@ -65,6 +65,10 @@ fn get_entry_size(
         DBEntryType::Put => Ok(value.len() as u64),
         DBEntryType::BlobIndex => match TitanBlobIndex::decode(value) {
             Ok(index) => {
+                // Titan passes the length with this exact BlobIndex. Rebuilding
+                // range properties from it avoids estimating historical blobs
+                // with a recent store-wide factor. This also repairs legacy
+                // properties once their SSTs are actually rewritten.
                 if let Some(raw_size) = raw_size {
                     // Missing raw lengths use the encoded blob length without a global
                     // factor. Titan retries backfill on subsequent rewrites.
@@ -431,6 +435,9 @@ impl TablePropertiesCollector for RangePropertiesCollector {
 
     fn finish(&mut self) -> HashMap<Vec<u8>, Vec<u8>> {
         self.should_reload_titan_stats = true;
+        // Count construction activity once per collector, without a global
+        // metric update per entry. Later compactions count the records again;
+        // a failure after collector finish does not roll these counters back.
         for (state, count) in [
             ("known", &mut self.known_blob_sizes),
             ("unknown", &mut self.unknown_blob_sizes),
@@ -702,7 +709,8 @@ mod tests {
     fn check_titan_raw_size_properties(missing_blob: bool) {
         use rocksdb::{
             ColumnFamilyOptions, CompactOptions, DB, DBBottommostLevelCompaction,
-            DBCompressionType, DBOptions, FlushOptions, TitanDBOptions, Writable,
+            DBCompressionType, DBOptions, DBStatisticsTickerType as TickerType, FlushOptions,
+            Statistics, TitanDBOptions, Writable,
         };
 
         // Force the old estimator to be wrong without changing process globals.
@@ -741,7 +749,9 @@ mod tests {
             titan.set_blob_file_compression(DBCompressionType::Zstd);
             titan.set_level_merge(false);
             titan.set_range_merge(false);
+            let statistics = Statistics::new_titan();
             let mut options = DBOptions::new();
+            options.set_statistics(&statistics);
             options.create_if_missing(true);
             options.set_titandb_options(&titan);
             let mut cf_options = ColumnFamilyOptions::new();
@@ -769,8 +779,33 @@ mod tests {
             compact.set_target_level(6);
             compact.set_bottommost_level_compaction(DBBottommostLevelCompaction::Force);
             // Repeat after backfill to verify the sizes survive further compaction.
-            for _ in 0..2 {
+            for round in 0..2 {
                 db.compact_range_cf_opt(cf, &compact, None, None);
+                let expected_reads = if enabled && (missing_blob || round == 0) {
+                    32
+                } else {
+                    0
+                };
+                for (ticker, metric, expected) in [
+                    (
+                        TickerType::TitanBlobRawSizeReads,
+                        &*crate::rocks_metrics::TITAN_BLOB_RAW_SIZE_READS,
+                        expected_reads,
+                    ),
+                    (
+                        TickerType::TitanBlobRawSizeReadFailures,
+                        &*crate::rocks_metrics::TITAN_BLOB_RAW_SIZE_READ_FAILURES,
+                        if missing_blob { expected_reads } else { 0 },
+                    ),
+                ] {
+                    let count = statistics.get_and_reset_ticker_count(ticker);
+                    assert_eq!(count, expected);
+                    let counter = metric.with_label_values(&["kv"]);
+                    let before = counter.get();
+                    crate::rocks_metrics::flush_engine_ticker_metrics(ticker, count, "kv");
+                    assert!(counter.get() >= before + count);
+                    assert_eq!(statistics.get_ticker_count(ticker), 0);
+                }
                 let tables = db.get_properties_of_all_tables().unwrap();
                 let mut size = 0;
                 let mut compressed_size = 0;
