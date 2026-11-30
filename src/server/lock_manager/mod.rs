@@ -68,6 +68,8 @@ pub struct LockManager {
 
     wake_up_delay_duration_ms: Arc<AtomicU64>,
 
+    wait_for_lock_timeout_ms: Arc<AtomicU64>,
+
     in_memory_peer_size_limit: Arc<AtomicU64>,
     in_memory_instance_size_limit: Arc<AtomicU64>,
 }
@@ -84,6 +86,7 @@ impl Clone for LockManager {
             pipelined: self.pipelined.clone(),
             in_memory: self.in_memory.clone(),
             wake_up_delay_duration_ms: self.wake_up_delay_duration_ms.clone(),
+            wait_for_lock_timeout_ms: self.wait_for_lock_timeout_ms.clone(),
             in_memory_peer_size_limit: self.in_memory_peer_size_limit.clone(),
             in_memory_instance_size_limit: self.in_memory_instance_size_limit.clone(),
         }
@@ -106,6 +109,9 @@ impl LockManager {
             in_memory: Arc::new(AtomicBool::new(cfg.in_memory)),
             wake_up_delay_duration_ms: Arc::new(AtomicU64::new(
                 cfg.wake_up_delay_duration.as_millis(),
+            )),
+            wait_for_lock_timeout_ms: Arc::new(AtomicU64::new(
+                cfg.wait_for_lock_timeout.as_millis(),
             )),
             in_memory_peer_size_limit: Arc::new(AtomicU64::new(cfg.in_memory_peer_size_limit.0)),
             in_memory_instance_size_limit: Arc::new(AtomicU64::new(
@@ -233,6 +239,7 @@ impl LockManager {
             self.pipelined.clone(),
             self.in_memory.clone(),
             self.wake_up_delay_duration_ms.clone(),
+            self.wait_for_lock_timeout_ms.clone(),
             self.in_memory_peer_size_limit.clone(),
             self.in_memory_instance_size_limit.clone(),
         )
@@ -318,6 +325,10 @@ impl LockManagerTrait for LockManager {
 
     fn dump_wait_for_entries(&self, cb: waiter_manager::Callback) {
         self.waiter_mgr_scheduler.dump_wait_table(cb);
+    }
+
+    fn wait_for_lock_timeout_ms(&self) -> Option<u64> {
+        Some(self.wait_for_lock_timeout_ms.load(Ordering::Relaxed))
     }
 }
 

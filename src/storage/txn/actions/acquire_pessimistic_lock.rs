@@ -49,7 +49,7 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
     primary: &[u8],
     should_not_exist: bool,
     lock_ttl: u64,
-    mut for_update_ts: TimeStamp,
+    for_update_ts: TimeStamp,
     need_value: bool,
     need_check_existence: bool,
     min_commit_ts: TimeStamp,
@@ -60,6 +60,48 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
     is_shared_lock_upgrade: bool,
     has_pending_upgrader: bool,
 ) -> MvccResult<(PessimisticLockKeyResult, OldValue)> {
+    acquire_pessimistic_lock_with_lock_state(
+        txn,
+        reader,
+        key,
+        primary,
+        should_not_exist,
+        lock_ttl,
+        for_update_ts,
+        need_value,
+        need_check_existence,
+        min_commit_ts,
+        need_old_value,
+        lock_only_if_exists,
+        allow_lock_with_conflict,
+        is_shared_lock_req,
+        is_shared_lock_upgrade,
+        has_pending_upgrader,
+    )
+    .map(|(res, old_value, _)| (res, old_value))
+}
+
+/// Same as [`acquire_pessimistic_lock`], additionally returning whether `key`
+/// holds a lock after a successful result (`false` only when
+/// `lock_only_if_exists` succeeds on an absent, unlocked row).
+pub(crate) fn acquire_pessimistic_lock_with_lock_state<S: Snapshot>(
+    txn: &mut MvccTxn,
+    reader: &mut SnapshotReader<S>,
+    key: Key,
+    primary: &[u8],
+    should_not_exist: bool,
+    lock_ttl: u64,
+    mut for_update_ts: TimeStamp,
+    need_value: bool,
+    need_check_existence: bool,
+    min_commit_ts: TimeStamp,
+    need_old_value: bool,
+    lock_only_if_exists: bool,
+    allow_lock_with_conflict: bool,
+    is_shared_lock_req: bool,
+    is_shared_lock_upgrade: bool,
+    has_pending_upgrader: bool,
+) -> MvccResult<(PessimisticLockKeyResult, OldValue, bool)> {
     fail_point!("acquire_pessimistic_lock", |err| Err(
         crate::storage::mvcc::txn::make_txn_error(err, &key, reader.start_ts).into()
     ));
@@ -140,6 +182,7 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
                             value,
                         ),
                         old_value,
+                        true,
                     ));
                 }
             }
@@ -199,7 +242,8 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
                         } else {
                             ExistingLockRequest::Exclusive
                         },
-                    );
+                    )
+                    .map(|(res, old_value)| (res, old_value, true));
                 } else {
                     // Shared lock request blocked by exclusive lock
                     return Err(
@@ -235,7 +279,8 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
                             ExistingLockRequest::Upgrade {
                                 only_if_exists: lock_only_if_exists,
                             },
-                        );
+                        )
+                        .map(|(res, old_value)| (res, old_value, true));
                     }
                     if !is_shared_lock_upgrade && !shared_locks.is_shrink_only() {
                         return Err(ErrorInner::NotInShrinkMode(shared_locks).into());
@@ -259,7 +304,8 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
                             need_old_value,
                             allow_lock_with_conflict,
                             shared_locks,
-                        );
+                        )
+                        .map(|(res, old_value)| (res, old_value, true));
                     }
                     if has_pending_upgrader || shared_locks.is_shrink_only() {
                         let lock_info = shared_locks.into_lock_info(key.into_raw()?);
@@ -420,7 +466,7 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
 
     // When lock_only_if_exists is false, always acquire pessimistic lock, otherwise
     // do it when val exists
-    if !lock_only_if_exists || val.is_some() {
+    let key_locked = if !lock_only_if_exists || val.is_some() {
         if is_shared_lock_req {
             let (mut shared_locks, is_new) = match current_shared_locks {
                 Some(l) => (l, false),
@@ -433,13 +479,16 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
         } else {
             txn.put_pessimistic_lock(key, lock, true);
         }
+        true
     } else if let Some(conflict_info) = conflict_info {
         return Err(conflict_info.into_write_conflict_error(
             reader.start_ts,
             primary.to_vec(),
             key.into_raw()?,
         ));
-    }
+    } else {
+        current_shared_locks.is_some()
+    };
     // TODO don't we need to commit the modifies in txn?
 
     Ok((
@@ -450,6 +499,7 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
             val,
         ),
         old_value,
+        key_locked,
     ))
 }
 

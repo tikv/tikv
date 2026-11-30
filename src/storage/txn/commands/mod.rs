@@ -516,6 +516,10 @@ pub struct WriteResultLockInfo {
     pub blocked_by_upgrader: bool,
     /// The exclusive waiter actually holds a shared member while waiting.
     pub is_lock_upgrade: bool,
+    /// Active `(key, reservation_id)` upgrade reservations owned by this
+    /// transaction at admission that must be released if the wait is rejected
+    /// or terminates without retrying.
+    pub upgrade_reservations: Vec<(Key, u64)>,
     /// If a request is woken up after waiting for some lock, and it encounters
     /// another lock again after resuming, this field will carry the token
     /// that was already allocated before.
@@ -554,6 +558,7 @@ impl WriteResultLockInfo {
             is_shared_lock_request,
             blocked_by_upgrader: false,
             is_lock_upgrade,
+            upgrade_reservations: Vec::new(),
             lock_wait_token: LockWaitToken(None),
             req_states: None,
         }
@@ -584,6 +589,10 @@ impl ReleasedLocks {
 
     pub fn into_iter(self) -> impl Iterator<Item = ReleasedLock> {
         self.0.into_iter()
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &Key> {
+        self.0.iter().map(|lock| &lock.key)
     }
 }
 

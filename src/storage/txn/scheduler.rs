@@ -34,7 +34,7 @@ use std::{
 };
 
 use causal_ts::CausalTsProviderImpl;
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use concurrency_manager::{ConcurrencyManager, KeyHandleGuard};
 use crossbeam::utils::CachePadded;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
@@ -57,7 +57,7 @@ use tikv_util::{
     memory::MemoryQuota, quota_limiter::QuotaLimiter, time::Instant, timer::GLOBAL_TIMER_HANDLE,
 };
 use tracker::{GLOBAL_TRACKERS, TrackerToken, TrackerTokenArray, set_tls_tracker_token, track};
-use txn_types::{LockInfoExt, TimeStamp};
+use txn_types::{Key, LockInfoExt, TimeStamp};
 
 use super::task::Task;
 use crate::{
@@ -75,7 +75,10 @@ use crate::{
         lock_manager::{
             self, DiagnosticContext, LockManager, LockWaitToken,
             lock_wait_context::{LockWaitContext, PessimisticLockKeyCallback},
-            lock_waiting_queue::{DelayedNotifyAllFuture, LockWaitEntry, LockWaitQueues},
+            lock_waiting_queue::{
+                DelayedNotifyAllFuture, LockWaitEntry, LockWaitQueues,
+                UpgradeReservationExpiryFuture,
+            },
         },
         metrics::*,
         mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, ReleasedLock},
@@ -984,6 +987,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         async_apply_prewrite: bool,
         new_acquired_locks: Vec<kvrpcpb::LockInfo>,
         shared_lock_upgrade_hints: Vec<crate::storage::mvcc::SharedLockUpgradeHint>,
+        released_lock_keys: Vec<(Key, bool)>,
         known_txn_status: Vec<(TimeStamp, TimeStamp)>,
         tag: CommandKind,
         request_source: &str,
@@ -1029,11 +1033,20 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         // one-holder transition only after the corresponding write has succeeded
         // and while this command still owns the key latch.
         if result.is_ok() && !shared_lock_upgrade_hints.is_empty() {
-            self.inner
+            let expiry_futures = self
+                .inner
                 .lock_wait_queues
                 .consume_shared_lock_upgrade_hints(shared_lock_upgrade_hints);
+            if !expiry_futures.is_empty() {
+                self.spawn_upgrade_reservation_expiries(request_source, metadata, expiry_futures);
+            }
         }
         let write_succeeded = result.is_ok();
+        if write_succeeded && !released_lock_keys.is_empty() {
+            self.inner
+                .lock_wait_queues
+                .clear_upgrade_reservations_for_released_keys(&released_lock_keys);
+        }
         let tctx = self.inner.dequeue_task_context(cid);
 
         let mut do_wake_up = !tctx.woken_up_resumable_lock_requests.is_empty();
@@ -1079,7 +1092,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         }
 
         if write_succeeded {
-            self.on_acquired_locks_finished(request_source, metadata, new_acquired_locks);
+            self.on_acquired_locks_finished(new_acquired_locks);
         }
 
         if do_wake_up {
@@ -1251,36 +1264,31 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         resumable_wake_up_list
     }
 
-    fn on_acquired_locks_finished(
-        &self,
-        request_source: &str,
-        metadata: TaskMetadata<'_>,
-        new_acquired_locks: Vec<kvrpcpb::LockInfo>,
-    ) {
-        if new_acquired_locks.is_empty() || self.inner.lock_wait_queues.is_empty() {
+    fn on_acquired_locks_finished(&self, new_acquired_locks: Vec<kvrpcpb::LockInfo>) {
+        if new_acquired_locks.is_empty()
+            || (self.inner.lock_wait_queues.is_empty()
+                && !self.inner.lock_wait_queues.has_reservations())
+        {
             return;
         }
 
-        // If there are not too many new locks, do not spawn the task to the high
-        // priority pool since it may consume more CPU.
-        if new_acquired_locks.len() < 30
-            || new_acquired_locks.iter().any(LockInfoExt::is_shared_lock)
-        {
-            self.inner
-                .lock_wait_queues
-                .update_lock_wait(new_acquired_locks);
-        } else {
-            let lock_wait_queues = self.inner.lock_wait_queues.clone();
+        // Run synchronously while key latches are still held so lock refreshes
+        // and waiter-manager updates stay strictly ordered with subsequent
+        // releases, lock renewals, and upgrade reservations on the same keys.
+        self.inner
+            .lock_wait_queues
+            .update_lock_wait(new_acquired_locks);
+    }
+
+    fn spawn_upgrade_reservation_expiries(
+        &self,
+        request_source: &str,
+        metadata: TaskMetadata<'_>,
+        expiry_futures: Vec<UpgradeReservationExpiryFuture>,
+    ) {
+        for f in expiry_futures {
             self.get_sched_pool()
-                .spawn(
-                    request_source,
-                    metadata,
-                    CommandPri::High,
-                    async move {
-                        lock_wait_queues.update_lock_wait(new_acquired_locks);
-                    },
-                    0,
-                )
+                .spawn(request_source, metadata.clone(), CommandPri::High, f, 0)
                 .unwrap();
         }
     }
@@ -1583,7 +1591,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         sched_details: &mut SchedulerDetails,
         txn_ext: Option<Arc<TxnExt>>,
         is_shared_lock_cmd: bool,
-    ) -> Option<(WriteResult, TaskMetadata<'a>)> {
+    ) -> Option<(WriteResult, TaskMetadata<'a>, Vec<(Key, bool)>)> {
         let WriteResult {
             ctx,
             mut to_be_write,
@@ -1639,6 +1647,26 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             }
         }
 
+        // Only physical CF_LOCK deletions actually unlock a persisted shared lock.
+        // Synthetic `ReleasedLock` entries (for example from a failed resumed wait)
+        // must not clear an active upgrade reservation. When a physical deletion has
+        // no matching `ReleasedLock` entry (e.g. FlashbackToVersion), remember to
+        // wake any blocked readers when clearing the reservation.
+        let released_lock_keys = if txn_scheduler.inner.lock_wait_queues.has_reservations() {
+            let notified_keys: HashSet<&Key> = released_locks.keys().collect();
+            to_be_write
+                .modifies
+                .iter()
+                .filter_map(|m| match m {
+                    Modify::Delete(CF_LOCK, key) => {
+                        Some((key.clone(), !notified_keys.contains(key)))
+                    }
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let woken_up_resumable_entries = if !released_locks.is_empty() {
             txn_scheduler.on_release_locks(&ctx.request_source, &task_meta_data, released_locks)
         } else {
@@ -1661,6 +1689,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                 false,
                 new_acquired_locks,
                 shared_lock_upgrade_hints,
+                released_lock_keys,
                 known_txn_status,
                 tag,
                 &ctx.request_source,
@@ -1709,6 +1738,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                 false,
                 new_acquired_locks,
                 shared_lock_upgrade_hints,
+                released_lock_keys,
                 known_txn_status,
                 tag,
                 &ctx.request_source,
@@ -1732,6 +1762,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                 known_txn_status,
             ),
             task_meta_data,
+            released_lock_keys,
         ))
     }
 
@@ -1809,6 +1840,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         sched_details: &mut SchedulerDetails,
         task_meta_data: TaskMetadata<'_>,
         mut write_result: WriteResult,
+        released_lock_keys: Vec<(Key, bool)>,
     ) {
         let region_id = write_result.ctx.region_id;
         let write_size = write_result.to_be_write.size();
@@ -1974,6 +2006,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                         is_async_apply_prewrite,
                         new_acquired_locks,
                         shared_lock_upgrade_hints,
+                        released_lock_keys,
                         known_txn_status,
                         tag,
                         &ctx.request_source,
@@ -2151,9 +2184,10 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             "process_result" => ?&write_result.pr
         );
 
+        let released_lock_keys;
         // Continue to process if there is data to be persisted in the `WriteResult`, or
         // return.
-        if let Some((write_result_res, task_meta_data_res)) =
+        if let Some((write_result_res, task_meta_data_res, released_lock_keys_res)) =
             Self::handle_non_persistent_write_result(
                 self.clone(),
                 cid,
@@ -2168,6 +2202,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         {
             write_result = write_result_res;
             task_meta_data = task_meta_data_res;
+            released_lock_keys = released_lock_keys_res;
         } else {
             return;
         }
@@ -2187,6 +2222,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             sched_details,
             task_meta_data,
             write_result,
+            released_lock_keys,
         )
         .await;
     }
@@ -2304,6 +2340,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             should_not_exist: lock_info.should_not_exist,
             is_shared_lock,
             is_lock_upgrade,
+            upgrade_reservations: lock_info.upgrade_reservations,
             lock_wait_token,
             req_states: ctx.get_shared_states().clone(),
             legacy_wake_up_index: None,
@@ -2329,6 +2366,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             should_not_exist: lock_info.should_not_exist,
             is_shared_lock: false,
             is_lock_upgrade: false,
+            upgrade_reservations: Vec::new(),
             lock_wait_token: lock_info.lock_wait_token,
             // This must be called after an execution of AcquirePessimisticLockResumed, in which
             // case there must be a valid req_state.

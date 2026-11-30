@@ -184,12 +184,19 @@ pub trait LockManager: Clone + Send + Sync + 'static {
     }
 
     fn dump_wait_for_entries(&self, cb: waiter_manager::Callback);
+
+    /// Returns the server's configured `wait-for-lock-timeout` ceiling in
+    /// milliseconds, if known.
+    fn wait_for_lock_timeout_ms(&self) -> Option<u64> {
+        None
+    }
 }
 
 // For test
 #[derive(Clone)]
 pub struct MockLockManager {
     allocated_token: Arc<AtomicU64>,
+    wait_for_lock_timeout_ms: Arc<AtomicU64>,
     waiters: Arc<Mutex<HashMap<LockWaitToken, (KeyLockWaitInfo, CancellationCallback)>>>,
 }
 
@@ -197,8 +204,14 @@ impl MockLockManager {
     pub fn new() -> Self {
         Self {
             allocated_token: Arc::new(AtomicU64::new(1)),
+            wait_for_lock_timeout_ms: Arc::new(AtomicU64::new(0)),
             waiters: Arc::new(Mutex::new(HashMap::default())),
         }
+    }
+
+    pub fn set_wait_for_lock_timeout_ms(&self, timeout_ms: u64) {
+        self.wait_for_lock_timeout_ms
+            .store(timeout_ms, Ordering::Relaxed);
     }
 }
 
@@ -238,6 +251,11 @@ impl LockManager for MockLockManager {
 
     fn dump_wait_for_entries(&self, cb: Callback) {
         cb(vec![])
+    }
+
+    fn wait_for_lock_timeout_ms(&self) -> Option<u64> {
+        let ms = self.wait_for_lock_timeout_ms.load(Ordering::Relaxed);
+        (ms != 0).then_some(ms)
     }
 }
 
