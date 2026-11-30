@@ -557,13 +557,13 @@ pub fn flush_engine_ticker_metrics(t: TickerType, value: u64, name: &str) {
                 .bytes_written
                 .inc_by(value);
         }
-        TickerType::TitanBlobRawSizeReads => {
-            TITAN_BLOB_RAW_SIZE_READS
+        TickerType::TitanBlobRawSizeBackfillReads => {
+            TITAN_BLOB_RAW_SIZE_BACKFILL_READS
                 .with_label_values(&[name])
                 .inc_by(value);
         }
-        TickerType::TitanBlobRawSizeReadFailures => {
-            TITAN_BLOB_RAW_SIZE_READ_FAILURES
+        TickerType::TitanBlobRawSizeBackfillReadFailures => {
+            TITAN_BLOB_RAW_SIZE_BACKFILL_READ_FAILURES
                 .with_label_values(&[name])
                 .inc_by(value);
         }
@@ -1547,14 +1547,14 @@ lazy_static! {
         &["state"]
     ).unwrap();
 
-    // Titan tickers count logical auxiliary reads, including recovery flush.
+    // Titan tickers count raw-size backfill reads during normal flush/compaction.
     // Metadata/cache hits, ordinary reads and GC relocation reads are excluded.
-    pub static ref TITAN_BLOB_RAW_SIZE_READS: IntCounterVec = register_int_counter_vec!(
+    pub static ref TITAN_BLOB_RAW_SIZE_BACKFILL_READS: IntCounterVec = register_int_counter_vec!(
         "tikv_engine_titan_blob_raw_size_backfill_reads_total",
         "Blob read attempts to backfill raw size while building SSTs",
         &["db"]
     ).unwrap();
-    pub static ref TITAN_BLOB_RAW_SIZE_READ_FAILURES: IntCounterVec = register_int_counter_vec!(
+    pub static ref TITAN_BLOB_RAW_SIZE_BACKFILL_READ_FAILURES: IntCounterVec = register_int_counter_vec!(
         "tikv_engine_titan_blob_raw_size_backfill_read_failures_total",
         "Failed raw size backfill reads, including missing blobs, IO errors and corruption",
         &["db"]

@@ -786,13 +786,13 @@ mod tests {
                 };
                 for (ticker, metric, expected) in [
                     (
-                        TickerType::TitanBlobRawSizeReads,
-                        &*crate::rocks_metrics::TITAN_BLOB_RAW_SIZE_READS,
+                        TickerType::TitanBlobRawSizeBackfillReads,
+                        &*crate::rocks_metrics::TITAN_BLOB_RAW_SIZE_BACKFILL_READS,
                         expected_reads,
                     ),
                     (
-                        TickerType::TitanBlobRawSizeReadFailures,
-                        &*crate::rocks_metrics::TITAN_BLOB_RAW_SIZE_READ_FAILURES,
+                        TickerType::TitanBlobRawSizeBackfillReadFailures,
+                        &*crate::rocks_metrics::TITAN_BLOB_RAW_SIZE_BACKFILL_READ_FAILURES,
                         if missing_blob { expected_reads } else { 0 },
                     ),
                 ] {
