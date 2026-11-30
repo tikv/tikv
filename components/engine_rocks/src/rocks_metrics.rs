@@ -1530,6 +1530,12 @@ lazy_static! {
     pub static ref STORE_ENGINE_BLOB_LOCATE: EngineTickerMetrics =
         auto_flush_from!(STORE_ENGINE_BLOB_LOCATE_VEC, EngineTickerMetrics);
 
+    pub static ref TITAN_BLOB_RAW_SIZE_ENTRIES: IntCounterVec = register_int_counter_vec!(
+        "tikv_engine_titan_blob_raw_size_entries_total",
+        "Blob entries with known or unknown raw size observed while building SST range properties",
+        &["state"]
+    ).unwrap();
+
     pub static ref STORE_ENGINE_BLOB_FLOW_VEC: IntCounterVec = register_int_counter_vec!(
         "tikv_engine_blob_flow_bytes",
         "Bytes and keys of titan blob read/written",

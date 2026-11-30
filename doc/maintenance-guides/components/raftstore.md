@@ -62,12 +62,12 @@ Concrete startup anchors:
 
 With `rocksdb.defaultcf.titan.enable-blob-raw-size-properties`, SST construction
 uses per-entry raw lengths for `tikv.range_index`; its encoding stays unchanged.
-Legacy SSTs need a rewrite to backfill those lengths. Missing obsolete blobs
-keep an unknown map entry and count the encoded blob length plus key/index
-bytes, without a compression factor; a later compaction retries them. Recovery
-flush reads durable blob files directly. If these auxiliary reads fail, recovery
-preserves the original index with an unknown size and continues; unexpected read
-errors produce at most one warning per output SST. SST builders retain
+Legacy SSTs need a rewrite to backfill those lengths. Unknown lengths are omitted
+from the map and count the encoded blob length plus key/index bytes, without a
+compression factor; a later compaction retries missing size hints. Recovery flush
+reads durable blob files directly. Auxiliary size-read failures preserve the
+original index and allow flush/compaction to continue; unexpected read errors
+produce at most one warning per output SST. SST builders retain
 their CF blob storage until completion, including concurrent CF drop. A normal
 builder whose CF has already disappeared is cancelled. Existing in-memory Region estimates still follow the usual split-check refresh lifecycle.
 
@@ -77,7 +77,7 @@ Compaction input iterators look up the current BlobIndex in the table reader's
 shared property buffer. Seek needs no positional anchors or extra SST walks.
 The map replaces the experimental per-entry array and anchor properties; old
 SSTs without the map backfill raw lengths from their blobs during rewriting.
-Inline-only SSTs omit the map. Properties still load as a whole, so blob-heavy
+SSTs with no known raw lengths omit the map. Properties still load as a whole, so blob-heavy
 SSTs retain that metadata cost. The collector sorts and deduplicates its
 temporary entry vector when finishing each SST.
 
@@ -85,11 +85,22 @@ Raw lengths travel explicitly with key/value through compaction and table
 building, including the C++/Rust property-collector callback. No thread-local
 context is used. Unaware collectors keep their existing callback behavior.
 BlobIndex and WAL encodings remain unchanged.
-Outside recovery, raw-size backfill read errors other than missing blob files
-must abort the rewrite, including missing required compression dictionaries.
+Fallback mode retains the original index and its size hint when a blob read
+fails, without an additional size-read attempt. BlobIndex decoding and actual
+output writes still propagate errors.
 Output-write errors must survive buffered-result emission and level-merge fallback
 without replacing input SSTs. Abandonment must capture builder-owned errors before destroying output
 objects.
+
+`tikv_engine_titan_blob_raw_size_entries_total{state="known|unknown"}` counts
+valid BlobIndex entries observed while building range properties. Counts are
+reported at collector finish; repeated compactions count entries again, and a
+later build/install failure does not roll them back. This measures construction
+activity, not the current live-data inventory. `unknown` includes the legacy
+callback without a raw-size hint. Counts accumulate locally, with no per-entry
+global metric update. Existing `tikv_engine_blob_gc_flow_bytes` series expose
+GC keys relocated, encoded blob bytes relocated/read, and raw record bytes
+written (key plus value); these are distinct byte measures.
 
 High-risk contracts:
 
