@@ -15,6 +15,7 @@ use tikv_util::{
 };
 use tipb::ResourceGroupTag;
 use txn_types::Key;
+use yatp::task::future::{TaskWaitSnapshot, TaskWaitTrace};
 
 use super::metrics::*;
 use crate::{coprocessor::*, storage::Statistics};
@@ -48,6 +49,30 @@ enum TrackerState {
     Tracked,
 }
 
+// Sampling is per unary request, independent of its group and SQL start
+// timestamp.
+const SUSPEND_SAMPLE_RATE: u32 = 128;
+
+#[derive(Debug)]
+struct SuspendSample {
+    trace: Arc<TaskWaitTrace>,
+    first_poll: TaskWaitSnapshot,
+    gaps: u64,
+}
+
+impl SuspendSample {
+    fn report(&self, group: &str, total: Duration) {
+        let last = self.trace.snapshot();
+        let waits = TaskWaitSnapshot {
+            idle: last.idle - self.first_poll.idle,
+            queued: last.queued - self.first_poll.queued,
+            enqueues: last.enqueues - self.first_poll.enqueues,
+            inline_repolls: last.inline_repolls - self.first_poll.inline_repolls,
+        };
+        tls_collect_suspend(group, total, waits, self.gaps);
+    }
+}
+
 /// Track coprocessor requests to update statistics and provide slow logs.
 #[derive(Debug)]
 pub struct Tracker<E: Engine> {
@@ -69,6 +94,7 @@ pub struct Tracker<E: Engine> {
     // and be resumed by the runtime later. That will raise a considerable suspend time.
     item_suspend_time: Duration,
     total_suspend_time: Duration,
+    suspend_sample: Option<Box<SuspendSample>>,
 
     item_process_time: Duration,
     total_process_time: Duration,
@@ -112,6 +138,7 @@ impl<E: Engine> Tracker<E> {
             item_process_time: Duration::default(),
             item_suspend_time: Duration::default(),
             total_suspend_time: Duration::default(),
+            suspend_sample: None,
             total_process_time: Duration::default(),
             total_storage_stats: Statistics::default(),
             scan_process_time_ns: 0,
@@ -121,6 +148,31 @@ impl<E: Engine> Tracker<E> {
             resource_group,
             buckets: None,
             _phantom: PhantomData,
+        }
+    }
+
+    pub(super) fn sample_unary_suspend(&mut self) -> Option<Arc<TaskWaitTrace>> {
+        if !rand::random::<u32>().is_multiple_of(SUSPEND_SAMPLE_RATE) {
+            return None;
+        }
+        Some(self.start_suspend_sample())
+    }
+
+    fn start_suspend_sample(&mut self) -> Arc<TaskWaitTrace> {
+        let trace = Arc::new(TaskWaitTrace::default());
+        self.suspend_sample = Some(Box::new(SuspendSample {
+            trace: trace.clone(),
+            first_poll: TaskWaitSnapshot::default(),
+            gaps: 0,
+        }));
+        trace
+    }
+
+    // Called synchronously when the tracked handler returns Ready. Dropping a
+    // cancelled handler or failing before its first poll does not report a sample.
+    pub(super) fn report_unary_suspend(&mut self) {
+        if let Some(sample) = self.suspend_sample.take() {
+            sample.report(&self.resource_group, self.total_suspend_time);
         }
     }
 
@@ -169,8 +221,19 @@ impl<E: Engine> Tracker<E> {
     pub fn on_begin_item(&mut self) {
         let now = Instant::now();
         match self.current_stage {
-            TrackerState::AllItemsBegan => {}
+            TrackerState::AllItemsBegan => {
+                if let Some(sample) = &mut self.suspend_sample {
+                    // Between the first and final handler polls, the task can
+                    // only wait for a wake or a worker during a handler gap.
+                    // Subtract the first snapshot to exclude initial dispatch
+                    // and any waits for the snapshot or permit before this poll.
+                    sample.first_poll = sample.trace.snapshot();
+                }
+            }
             TrackerState::ItemFinished(at) => {
+                if let Some(sample) = &mut self.suspend_sample {
+                    sample.gaps += 1;
+                }
                 self.item_suspend_time = now - at;
                 self.total_suspend_time += self.item_suspend_time;
                 self.wait_time += self.item_suspend_time;
@@ -580,12 +643,18 @@ impl<E: Engine> Drop for Tracker<E> {
 impl<E: Engine> HeapSize for Tracker<E> {
     fn approximate_heap_size(&self) -> usize {
         self.req_ctx.approximate_heap_size()
+            + self.suspend_sample.as_ref().map_or(0, |_| {
+                size_of::<SuspendSample>() + size_of::<TaskWaitTrace>() + 2 * size_of::<usize>()
+            })
             + self
                 .buckets
                 .as_ref()
                 .map_or(0, |b| b.approximate_heap_size())
     }
 }
+
+#[cfg(test)]
+mod suspend_trace_tests;
 
 #[cfg(test)]
 mod tests {
@@ -629,6 +698,28 @@ mod tests {
                 Poll::Ready(())
             }
         }
+    }
+
+    #[test]
+    fn test_dropped_handler_does_not_report_suspend_sample() {
+        let group = "cop_suspend_trace_cancelled";
+        let requests = super::COPR_SAMPLED_SUSPEND_EVENTS.with_label_values(&[group, "request"]);
+        let before = requests.get();
+        let mut tracker = Tracker::<RocksEngine>::new(
+            ReqContextInner::default_for_test().into(),
+            ReqTag::test,
+            Duration::from_secs(60),
+            group.to_owned(),
+        );
+        let _trace = tracker.start_suspend_sample();
+        tracker.on_scheduled();
+        tracker.on_snapshot_finished();
+        tracker.on_begin_all_items();
+        tracker.on_begin_item();
+        tracker.on_finish_item(None);
+        drop(tracker);
+        super::tls_flush_suspend();
+        assert_eq!(requests.get(), before);
     }
 
     #[test]

@@ -637,6 +637,7 @@ impl<E: Engine> Endpoint<E> {
         } else {
             process_future.await
         };
+        tracker.report_unary_suspend();
         let result = deadline_res.map_err(Error::from).and_then(|res| res);
 
         // There might be errors when handling requests. In this case, we still need its
@@ -734,12 +735,17 @@ impl<E: Engine> Endpoint<E> {
                 .get_resource_group_name(),
         )
         .to_owned();
-        let tracker = Box::new(Tracker::new(
+        let mut tracker = Box::new(Tracker::new(
             req_ctx,
             req_tag,
             self.slow_log_threshold,
             resource_group,
         ));
+        let suspend_trace = if self.read_pool.supports_task_wait_trace() {
+            tracker.sample_unary_suspend()
+        } else {
+            None
+        };
         allocated_bytes += tracker.approximate_mem_size();
 
         let (tx, rx) = oneshot::channel();
@@ -766,6 +772,7 @@ impl<E: Engine> Endpoint<E> {
             task_id,
             metadata,
             resource_limiter,
+            suspend_trace,
         );
         async move {
             let (spawn_fut, _cancel_guard) = spawn_fut_result?;
@@ -1284,6 +1291,7 @@ impl<E: Engine> Endpoint<E> {
             task_id,
             metadata,
             resource_limiter,
+            None,
         )?;
         // Transparent to caller: embed admission delay into the stream itself.
         // On first poll, drives spawn_fut (sleep if delayed, then submit to
@@ -1343,6 +1351,7 @@ impl<E: Engine> Endpoint<E> {
         task_id: u64,
         metadata: TaskMetadata<'_>,
         resource_limiter: Option<Arc<ResourceLimiter>>,
+        wait_trace: Option<Arc<yatp::task::future::TaskWaitTrace>>,
     ) -> Result<(BoxFuture<'static, Result<()>>, ReadPoolCancellationGuard)>
     where
         F: Future<Output = ()> + Send + 'static,
@@ -1354,12 +1363,13 @@ impl<E: Engine> Endpoint<E> {
             // Release quota after handle completed.
             drop(owned_quota);
         });
-        let (spawn, cancellation) = self.read_pool.spawn_with_cancellation(
+        let (spawn, cancellation) = self.read_pool.spawn_with_cancellation_and_trace(
             fut,
             priority,
             task_id,
             metadata,
             resource_limiter,
+            wait_trace,
         );
         Ok((
             spawn

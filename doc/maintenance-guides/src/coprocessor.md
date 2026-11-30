@@ -301,6 +301,22 @@ collection and finalization are in `src/coprocessor/batch.rs`.
   `tikv_coprocessor_response_bytes`,
   `tikv_coprocessor_waiting_for_semaphore`, and
   `tikv_coprocessor_semaphore_wait_time_duration_seconds`.
+- Unary requests on the instrumented resource-control pool sample scheduler
+  waits with probability 1/128. A request that resumes its tracked handler
+  contributes to both the handler's suspend timer and the sample. The initial
+  dispatch and snapshot are outside this interval. The sample is reported
+  when the tracked handler returns, including zero-gap requests. Each worker
+  batches per-group counter updates until a metrics tick, park, or shutdown.
+  `tikv_coprocessor_sampled_suspend_seconds_total` has stages `idle`
+  (waiting for a wake), `queued` (waiting to be dequeued), `other`
+  (handoffs and outer-wrapper work) and `total` (the original Tracker timer
+  for the same requests). For a phase average, sum counter increases over
+  the selected groups and stores and divide by the increase in
+  `tikv_coprocessor_sampled_suspend_events_total{event="request"}`.
+  Compare `gap`, `requeue`, and `inline_repoll` with the same denominator.
+  `over_accounted` counts requests where `idle + queued` exceeded the
+  independent timer. The three stages should add up to `total` and this
+  error count should stay zero.
 - The semaphore wait metrics use `group=shared|background_limited` to
   distinguish ordinary Cop request pressure from Analyze background-limited
   throttling. Dashboard queries should preserve this label when diagnosing an

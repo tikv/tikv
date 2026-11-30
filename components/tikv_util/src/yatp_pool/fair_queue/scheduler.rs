@@ -457,6 +457,9 @@ impl Scheduler {
             policy.id(),
         );
         s.get_or_create_group_state(policy);
+        if let Some(trace) = entry.task_cell.wait_trace() {
+            trace.enqueued();
+        }
         s.enqueue(queue_key, level, entry, continuation);
         self.publish_added(&s);
         Ok(())
@@ -500,6 +503,9 @@ impl Scheduler {
             s.enqueue(target, level, entry, false);
             // Migration keeps the queue nonempty; publish no intermediate state.
             return Selection::Retry;
+        }
+        if let Some(trace) = entry.task_cell.wait_trace() {
+            trace.dequeued();
         }
         let policy = s.group_states[&group].policy.clone();
         let weight = policy.weight();

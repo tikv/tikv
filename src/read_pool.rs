@@ -39,7 +39,10 @@ use tikv_util::{
 };
 use tracker::{TlsTrackedFuture, get_tls_tracker_token, set_tls_tracker_token};
 use yatp::{
-    metrics::MULTILEVEL_LEVEL_ELAPSED, pool::Remote, queue::Extras, task::future::TaskCell,
+    metrics::MULTILEVEL_LEVEL_ELAPSED,
+    pool::Remote,
+    queue::Extras,
+    task::future::{TaskCell, TaskWaitTrace},
 };
 
 use self::metrics::*;
@@ -233,7 +236,7 @@ impl ReadPoolHandle {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        self.spawn_impl(f, priority, task_id, metadata, resource_limiter, None)
+        self.spawn_impl(f, priority, task_id, metadata, resource_limiter, None, None)
     }
 
     /// Submits a task and returns a separate guard for the response lifetime.
@@ -246,6 +249,41 @@ impl ReadPoolHandle {
         task_id: u64,
         metadata: TaskMetadata<'_>,
         resource_limiter: Option<Arc<ResourceLimiter>>,
+    ) -> (
+        BoxFuture<'static, Result<(), ReadPoolError>>,
+        ReadPoolCancellationGuard,
+    )
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.spawn_with_cancellation_and_trace(
+            f,
+            priority,
+            task_id,
+            metadata,
+            resource_limiter,
+            None,
+        )
+    }
+
+    pub(crate) fn supports_task_wait_trace(&self) -> bool {
+        matches!(
+            self,
+            Self::Yatp {
+                fair_queue: Some(_),
+                ..
+            }
+        )
+    }
+
+    pub(crate) fn spawn_with_cancellation_and_trace<F>(
+        &self,
+        f: F,
+        priority: CommandPri,
+        task_id: u64,
+        metadata: TaskMetadata<'_>,
+        resource_limiter: Option<Arc<ResourceLimiter>>,
+        wait_trace: Option<Arc<TaskWaitTrace>>,
     ) -> (
         BoxFuture<'static, Result<(), ReadPoolError>>,
         ReadPoolCancellationGuard,
@@ -269,6 +307,7 @@ impl ReadPoolHandle {
                 metadata,
                 resource_limiter,
                 cancellation,
+                wait_trace,
             ),
             guard,
         )
@@ -282,6 +321,7 @@ impl ReadPoolHandle {
         metadata: TaskMetadata<'_>,
         resource_limiter: Option<Arc<ResourceLimiter>>,
         cancellation: Option<CancellationSlot>,
+        wait_trace: Option<Arc<TaskWaitTrace>>,
     ) -> BoxFuture<'static, Result<(), ReadPoolError>>
     where
         F: Future<Output = ()> + Send + 'static,
@@ -397,7 +437,7 @@ impl ReadPoolHandle {
                         };
                         // The permit owns the only new read-pool scheduling charge;
                         // ControlledFuture must not charge the legacy controller too.
-                        TaskCell::new(permit.wrap(future), extras)
+                        TaskCell::new_with_wait_trace(permit.wrap(future), extras, wait_trace)
                     } else {
                         // Preserve the non-RC pool's per-priority capacity semantics.
                         if gauge.get() as usize >= max_tasks {
@@ -812,7 +852,9 @@ pub fn build_yatp_read_pool_with_name<E: Engine, R: FlowStatsReporter>(
         queue
     });
     let pool = if let Some(queue) = fair_queue.as_ref() {
-        builder.build_fair_pool(queue.clone())
+        builder
+            .before_pause(crate::coprocessor::metrics::tls_flush_suspend)
+            .build_fair_pool(queue.clone())
     } else {
         builder.build_multi_level_pool()
     };
