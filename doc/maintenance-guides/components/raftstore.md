@@ -64,10 +64,11 @@ With `rocksdb.defaultcf.titan.enable-blob-raw-size-properties`, SST construction
 uses per-entry raw lengths for `tikv.range_index`; its encoding stays unchanged.
 Legacy SSTs need a rewrite to backfill those lengths. Unknown lengths are omitted
 from the map and count the encoded blob length plus key/index bytes;
-a later compaction retries missing size hints. Recovery flush
-reads durable blob files directly. Auxiliary size-read failures preserve the
-original index and allow flush/compaction to continue; unexpected read errors
-produce at most one warning per output SST. SST builders retain
+a later compaction retries missing size hints. WAL recovery flush before Titan's
+blob metadata opens leaves raw sizes unknown and skips blob reads; those SSTs
+retain the encoded-length estimate until rewritten. Auxiliary size-read failures
+preserve the original index and allow flush/compaction to continue; unexpected
+read errors produce at most one warning per output SST. SST builders retain
 their CF blob storage until completion, including concurrent CF drop. A normal
 builder whose CF has already disappeared is cancelled. Existing in-memory Region estimates still follow the usual split-check refresh lifecycle.
 
@@ -102,7 +103,8 @@ GC keys relocated, encoded blob bytes relocated/read, and raw record bytes
 written (key plus value); these are distinct byte measures.
 
 `tikv_engine_titan_blob_raw_size_backfill_reads_total{db="kv"}` counts logical
-blob-read attempts in `ResolveRawSize`, including recovery flush. Its subset
+blob-read attempts in `ResolveRawSize` during normal flush/compaction. Early
+recovery flush makes no attempts. Its subset
 `tikv_engine_titan_blob_raw_size_backfill_read_failures_total{db="kv"}` counts
 all failed attempts, including NotFound, I/O and corruption errors. Known
 property entries and GC size-cache hits do not increment either counter;
