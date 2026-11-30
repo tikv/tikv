@@ -5944,7 +5944,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 [[package]]
 name = "raft"
 version = "0.7.0"
-source = "git+https://github.com/exit-code-1/raft-rs.git?rev=b2934892b46f9f82b24bd547bd1b8800b77154ce#b2934892b46f9f82b24bd547bd1b8800b77154ce"
+source = "git+https://github.com/exit-code-1/raft-rs.git?rev=046c42b50eda82d35c50e9b09ab42a1ba3146479#046c42b50eda82d35c50e9b09ab42a1ba3146479"
 dependencies = [
  "bytes",
  "fxhash",
@@ -6002,7 +6002,7 @@ dependencies = [
 [[package]]
 name = "raft-proto"
 version = "0.7.0"
-source = "git+https://github.com/exit-code-1/raft-rs.git?rev=b2934892b46f9f82b24bd547bd1b8800b77154ce#b2934892b46f9f82b24bd547bd1b8800b77154ce"
+source = "git+https://github.com/exit-code-1/raft-rs.git?rev=046c42b50eda82d35c50e9b09ab42a1ba3146479#046c42b50eda82d35c50e9b09ab42a1ba3146479"
 dependencies = [
  "bytes",
  "protobuf 2.8.0",

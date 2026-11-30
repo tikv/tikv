@@ -209,8 +209,8 @@ kvproto = { git = "https://github.com/exit-code-1/kvproto.git", rev = "527a90776
 
 [patch.crates-io]
 # TODO: remove this when new raft-rs is published.
-raft = { git = "https://github.com/exit-code-1/raft-rs.git", rev = "b2934892b46f9f82b24bd547bd1b8800b77154ce" }
-raft-proto = { git = "https://github.com/exit-code-1/raft-rs.git", rev = "b2934892b46f9f82b24bd547bd1b8800b77154ce" }
+raft = { git = "https://github.com/exit-code-1/raft-rs.git", rev = "046c42b50eda82d35c50e9b09ab42a1ba3146479" }
+raft-proto = { git = "https://github.com/exit-code-1/raft-rs.git", rev = "046c42b50eda82d35c50e9b09ab42a1ba3146479" }
 protobuf = { git = "https://github.com/pingcap/rust-protobuf", branch = "v2.8" }
 protobuf-codegen = { git = "https://github.com/pingcap/rust-protobuf", branch = "v2.8" }
 
