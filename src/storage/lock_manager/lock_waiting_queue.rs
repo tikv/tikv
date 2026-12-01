@@ -171,7 +171,7 @@ struct UpgradeReservation {
 
 pub struct KeyLockWaitState {
     #[allow(dead_code)]
-    current_lock: kvrpcpb::LockInfo,
+    current_lock: Arc<kvrpcpb::LockInfo>,
 
     /// The counter of wake up events of legacy pessimistic lock requests
     /// (`allow_lock_with_conflict == false`). When an lock wait entry is
@@ -247,7 +247,7 @@ pub struct KeyLockWaitState {
 impl KeyLockWaitState {
     fn new() -> Self {
         Self {
-            current_lock: kvrpcpb::LockInfo::default(),
+            current_lock: Arc::new(kvrpcpb::LockInfo::default()),
             legacy_wake_up_index: 0,
             queue: KeyedPriorityQueue::default(),
             last_conflict_start_ts: TimeStamp::zero(),
@@ -353,9 +353,13 @@ impl<L: LockManager> LockWaitQueues<L> {
     pub fn push_lock_wait(
         &self,
         mut lock_wait_entry: Box<LockWaitEntry>,
-        current_lock: kvrpcpb::LockInfo,
+        current_lock: impl Into<Arc<kvrpcpb::LockInfo>>,
     ) -> bool {
         let mut new_key = false;
+        let current_lock = current_lock.into();
+        // Declared before the DashMap guard so any replaced snapshot is always
+        // dropped after releasing the shard lock on every return path.
+        let mut replaced_lock = None;
 
         let map_entry = self.inner.queue_map.entry(lock_wait_entry.key.clone());
 
@@ -374,7 +378,7 @@ impl<L: LockManager> LockWaitQueues<L> {
             KeyLockWaitState::new()
         });
         if has_lock_info(&current_lock) {
-            key_state.current_lock = current_lock;
+            replaced_lock = Some(std::mem::replace(&mut key_state.current_lock, current_lock));
         }
 
         if lock_wait_entry.legacy_wake_up_index.is_none() {
@@ -475,6 +479,7 @@ impl<L: LockManager> LockWaitQueues<L> {
 
         let len = key_state.value_mut().queue.len();
         drop(key_state);
+        drop(replaced_lock);
         LOCK_WAIT_QUEUE_ENTRIES_GAUGE_VEC.waiters.inc();
         LOCK_WAIT_QUEUE_LENGTH_HISTOGRAM.observe(len as f64);
         if new_key {
@@ -601,7 +606,7 @@ impl<L: LockManager> LockWaitQueues<L> {
         let latest_lock_info = match &key_state {
             DashMapEntry::Occupied(entry) => {
                 let info = &entry.get().current_lock;
-                has_lock_info(info).then(|| info.clone())
+                has_lock_info(info).then(|| Arc::clone(info))
             }
             DashMapEntry::Vacant(_) => None,
         };
@@ -620,7 +625,7 @@ impl<L: LockManager> LockWaitQueues<L> {
         {
             // Update the error with the lock info observed before releasing the shard.
             if let Some(latest_lock_info) = latest_lock_info {
-                *lock_info = latest_lock_info;
+                *lock_info = Arc::unwrap_or_clone(latest_lock_info);
             }
         }
 
@@ -1046,9 +1051,13 @@ impl<L: LockManager> LockWaitQueues<L> {
             if !self.inner.queue_map.contains_key(&key) {
                 continue;
             }
-            let mut lock_info = Some(lock_info);
+            let mut lock_info = Some(Arc::new(lock_info));
+            let mut replaced_lock = None;
             let removed_key = self.inner.queue_map.remove_if_mut(&key, |_, key_state| {
-                key_state.current_lock = lock_info.take().unwrap();
+                replaced_lock = Some(std::mem::replace(
+                    &mut key_state.current_lock,
+                    lock_info.take().unwrap(),
+                ));
                 let holders = key_state.current_lock.get_shared_lock_infos();
                 if !holders.is_empty() {
                     let capacity = shared_wait_capacity(holders.len());
@@ -1113,7 +1122,7 @@ impl<L: LockManager> LockWaitQueues<L> {
                                 ts: key_state.current_lock.lock_version.into(),
                                 hash: entry.lock_hash,
                             },
-                            lock_info: key_state.current_lock.clone(),
+                            lock_info: Arc::clone(&key_state.current_lock),
                             allow_lock_with_conflict: entry.parameters.allow_lock_with_conflict,
                         },
                     };
@@ -1121,6 +1130,7 @@ impl<L: LockManager> LockWaitQueues<L> {
                 }
                 false
             });
+            drop(replaced_lock);
             if removed_key.is_some() {
                 LOCK_WAIT_QUEUE_ENTRIES_GAUGE_VEC.keys.dec();
             }
@@ -2234,6 +2244,55 @@ mod tests {
         b.iter(|| {
             queues.update_lock_wait(lock_info.clone());
         });
+    }
+
+    fn bench_update_lock_wait_shared_impl(
+        b: &mut test::Bencher,
+        holders: usize,
+        waiters: usize,
+        primary_len: usize,
+    ) {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let raw_key = b"t\x00\x00\x00\x00\x00\x00\x00\x01_r\x00\x00\x00\x00\x00\x00\x00\x01";
+        let primary = vec![b'p'; primary_len];
+        let mut lock_info = kvrpcpb::LockInfo::default();
+        lock_info.set_lock_type(kvrpcpb::Op::SharedLock);
+        lock_info.set_key(raw_key.to_vec());
+        let shared: Vec<kvrpcpb::LockInfo> = (1..=(holders as u64))
+            .map(|ts| {
+                let mut child = kvrpcpb::LockInfo::default();
+                child.set_key(raw_key.to_vec());
+                child.set_primary_lock(primary.clone());
+                child.set_lock_version(ts);
+                child.set_lock_for_update_ts(ts);
+                child.set_lock_ttl(3000);
+                child.set_lock_type(kvrpcpb::Op::PessimisticLock);
+                child
+            })
+            .collect();
+        lock_info.set_shared_lock_infos(shared.into());
+
+        let mut _handles = Vec::with_capacity(waiters);
+        for i in 0..waiters {
+            let (entry, handle) =
+                queues.make_mock_lock_wait_entry(raw_key, 100_000 + i as u64, lock_info.clone());
+            assert!(queues.push_lock_wait(entry, lock_info.clone()));
+            _handles.push(handle);
+        }
+
+        b.iter(|| {
+            queues.update_lock_wait(vec![lock_info.clone()]);
+        });
+    }
+
+    #[bench]
+    fn bench_update_lock_wait_shared_1024x16_32b(b: &mut test::Bencher) {
+        bench_update_lock_wait_shared_impl(b, 1024, 16, 32);
+    }
+
+    #[bench]
+    fn bench_update_lock_wait_shared_1024x16_900b(b: &mut test::Bencher) {
+        bench_update_lock_wait_shared_impl(b, 1024, 16, 900);
     }
 
     #[test]

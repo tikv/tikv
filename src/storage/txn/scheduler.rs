@@ -1165,10 +1165,11 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         // therefore will woken up, thus the canceling operation will be
         // skipped. So pushing the entry to the queue must be done before any
         // possible cancellation.
+        let lock_info_pb = Arc::new(lock_info_pb);
         if !self
             .inner
             .lock_wait_queues
-            .push_lock_wait(lock_wait_entry, lock_info_pb.clone())
+            .push_lock_wait(lock_wait_entry, Arc::clone(&lock_info_pb))
         {
             return;
         }
@@ -2464,7 +2465,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             // additionally checks if the lock wait entry is already canceled.
             self.inner
                 .lock_wait_queues
-                .push_lock_wait(entry, Default::default());
+                .push_lock_wait(entry, kvproto::kvrpcpb::LockInfo::default());
         }
     }
 

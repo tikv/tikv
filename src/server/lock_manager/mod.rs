@@ -20,6 +20,7 @@ use pd_client::PdClient;
 use raftstore::coprocessor::CoprocessorHost;
 use security::SecurityManager;
 use tikv_util::{
+    config::ReadableDuration,
     thread_name_prefix::{DEADLOCK_DETECTOR_THREAD, WAITER_MANAGER_THREAD},
     worker::FutureWorker,
 };
@@ -69,6 +70,7 @@ pub struct LockManager {
     wake_up_delay_duration_ms: Arc<AtomicU64>,
 
     wait_for_lock_timeout_ms: Arc<AtomicU64>,
+    wait_for_lock_timeout: ReadableDuration,
 
     in_memory_peer_size_limit: Arc<AtomicU64>,
     in_memory_instance_size_limit: Arc<AtomicU64>,
@@ -87,6 +89,7 @@ impl Clone for LockManager {
             in_memory: self.in_memory.clone(),
             wake_up_delay_duration_ms: self.wake_up_delay_duration_ms.clone(),
             wait_for_lock_timeout_ms: self.wait_for_lock_timeout_ms.clone(),
+            wait_for_lock_timeout: self.wait_for_lock_timeout,
             in_memory_peer_size_limit: self.in_memory_peer_size_limit.clone(),
             in_memory_instance_size_limit: self.in_memory_instance_size_limit.clone(),
         }
@@ -113,6 +116,7 @@ impl LockManager {
             wait_for_lock_timeout_ms: Arc::new(AtomicU64::new(
                 cfg.wait_for_lock_timeout.as_millis(),
             )),
+            wait_for_lock_timeout: cfg.wait_for_lock_timeout,
             in_memory_peer_size_limit: Arc::new(AtomicU64::new(cfg.in_memory_peer_size_limit.0)),
             in_memory_instance_size_limit: Arc::new(AtomicU64::new(
                 cfg.in_memory_instance_size_limit.0,
@@ -240,6 +244,7 @@ impl LockManager {
             self.in_memory.clone(),
             self.wake_up_delay_duration_ms.clone(),
             self.wait_for_lock_timeout_ms.clone(),
+            self.wait_for_lock_timeout,
             self.in_memory_peer_size_limit.clone(),
             self.in_memory_instance_size_limit.clone(),
         )
@@ -286,27 +291,21 @@ impl LockManagerTrait for LockManager {
         // but the waiter_mgr haven't processed it, subsequent WakeUp msgs may be lost.
         self.waiter_count.fetch_add(1, Ordering::SeqCst);
 
+        // Initial Detect is emitted by `WaiterManager::handle_wait_for` under
+        // its edge refcount table so all Detect / CleanUpWaitFor mutations are
+        // strictly ordered and deduplicated in one place.
         self.waiter_mgr_scheduler.wait_for(
             token,
             region_id,
             region_epoch,
             term,
             start_ts,
-            wait_info.clone(),
+            wait_info,
             timeout,
             cancel_callback,
-            diag_ctx.clone(),
+            diag_ctx,
             is_first_lock,
         );
-
-        // If it is the first lock the transaction tries to lock, it won't cause
-        // deadlock.
-        // When wait_info is caused by a shared-locked key, it must be shrink-only, so
-        // it's ok to do deadlock detection.
-        if !is_first_lock {
-            self.detector_scheduler
-                .detect(start_ts, wait_info, diag_ctx);
-        }
     }
 
     fn update_wait_for(&self, updated_items: Vec<UpdateWaitForEvent>) {
@@ -617,7 +616,9 @@ mod tests {
     ) -> KeyLockWaitInfo {
         wait_info.allow_lock_with_conflict = true;
         wait_info.lock_digest.ts = new_owner;
-        wait_info.lock_info.lock_version = new_owner.into_inner();
+        let mut lock_info = (*wait_info.lock_info).clone();
+        lock_info.lock_version = new_owner.into_inner();
+        wait_info.lock_info = Arc::new(lock_info);
         wait_info
     }
 
@@ -781,7 +782,7 @@ mod tests {
             false,
             Some(WaitTimeout::Millis(3000)),
             w2.cancel_callback,
-            diag_ctx(b"k1", b"tag2", INVALID_TRACKER_TOKEN),
+            diag_ctx(b"k1", b"tag1", INVALID_TRACKER_TOKEN),
         );
         // Removing the duplicate token must keep 10 -> 20 alive in DetectTable
         // while token1 is still waiting.
@@ -809,7 +810,7 @@ mod tests {
                     20.into(),
                     lock_info_b,
                     Key::from_raw(b"k1").gen_hash(),
-                    &[(10, 20, b"k1", b"tag2"), (20, 10, b"k2", b"tag-b")],
+                    &[(10, 20, b"k1", b"tag1"), (20, 10, b"k2", b"tag-b")],
                 )
             },
             0,
@@ -845,6 +846,699 @@ mod tests {
         block_on(f_b2).unwrap_err();
     }
 
+    #[test]
+    fn test_shared_lock_delta_update_deadlock_detection() {
+        use kvproto::kvrpcpb::{LockInfo, Op};
+        use tikv_util::future::paired_future_callback;
+
+        let mut lock_mgr = start_lock_manager();
+        let flush_all = |lm: &LockManager| {
+            let (tx1, rx1) = std::sync::mpsc::channel();
+            lm.waiter_mgr_scheduler.validate(Box::new(move |_| {
+                tx1.send(()).unwrap();
+            }));
+            rx1.recv().unwrap();
+            let (tx2, rx2) = std::sync::mpsc::channel();
+            lm.detector_scheduler.validate(Box::new(move |_| {
+                tx2.send(()).unwrap();
+            }));
+            rx2.recv().unwrap();
+        };
+        let make_shared_wi = |raw_key: &[u8], holders: &[u64]| {
+            let key = Key::from_raw(raw_key);
+            let hash = key.gen_hash();
+            let mut info = LockInfo::default();
+            info.set_lock_type(Op::SharedLock);
+            info.set_key(raw_key.to_vec());
+            let shared: Vec<LockInfo> = holders
+                .iter()
+                .map(|&ts| {
+                    let mut child = LockInfo::default();
+                    child.set_key(raw_key.to_vec());
+                    child.set_lock_version(ts);
+                    child.set_lock_type(Op::PessimisticLock);
+                    child
+                })
+                .collect();
+            info.set_shared_lock_infos(shared.into());
+            KeyLockWaitInfo {
+                key,
+                lock_digest: LockDigest {
+                    ts: TimeStamp::zero(),
+                    hash,
+                },
+                lock_info: Arc::new(info),
+                allow_lock_with_conflict: false,
+            }
+        };
+
+        // Txn 10 waits on shared lock `hot` held by [20, 30].
+        let token_10 = lock_mgr.allocate_token();
+        let (cb_10, f_10) = paired_future_callback();
+        lock_mgr.wait_for(
+            token_10,
+            1,
+            RegionEpoch::default(),
+            1,
+            10.into(),
+            make_shared_wi(b"hot", &[20, 30]),
+            false,
+            Some(WaitTimeout::Millis(3000)),
+            cb_10,
+            diag_ctx(b"hot", b"tag-10", INVALID_TRACKER_TOKEN),
+        );
+        flush_all(&lock_mgr);
+
+        // Reader 20 leaves -> delta cleans up 10 -> 20 while keeping 10 -> 30.
+        lock_mgr.update_wait_for(vec![UpdateWaitForEvent {
+            token: token_10,
+            start_ts: 10.into(),
+            is_first_lock: false,
+            wait_info: make_shared_wi(b"hot", &[30]),
+        }]);
+        flush_all(&lock_mgr);
+
+        // 20 waiting on 10 must NOT false-deadlock after 20 left.
+        let (w20, _, mut f_20) = new_test_waiter_with_key(20.into(), 10.into(), b"k20");
+        let token_20 = lock_mgr.allocate_token();
+        lock_mgr.wait_for(
+            token_20,
+            1,
+            RegionEpoch::default(),
+            1,
+            w20.start_ts,
+            w20.wait_info,
+            false,
+            Some(WaitTimeout::Millis(3000)),
+            w20.cancel_callback,
+            diag_ctx(b"k20", b"tag-20", INVALID_TRACKER_TOKEN),
+        );
+        flush_all(&lock_mgr);
+        assert_pending(&mut f_20, "10 -> 20 was cleaned up via delta");
+        lock_mgr.remove_lock_wait(token_20);
+        block_on(f_20).unwrap_err();
+        flush_all(&lock_mgr);
+
+        // Txn 40 waits on 10, then 40 joins shared lock [30, 40].
+        // Delta Detect(10 -> 40) must detect the cycle and cancel waiter 10.
+        let (w40, _, f_40) = new_test_waiter_with_key(40.into(), 10.into(), b"k40");
+        let token_40 = lock_mgr.allocate_token();
+        lock_mgr.wait_for(
+            token_40,
+            1,
+            RegionEpoch::default(),
+            1,
+            w40.start_ts,
+            w40.wait_info,
+            false,
+            Some(WaitTimeout::Millis(3000)),
+            w40.cancel_callback,
+            diag_ctx(b"k40", b"tag-40", INVALID_TRACKER_TOKEN),
+        );
+        flush_all(&lock_mgr);
+
+        lock_mgr.update_wait_for(vec![UpdateWaitForEvent {
+            token: token_10,
+            start_ts: 10.into(),
+            is_first_lock: false,
+            wait_info: make_shared_wi(b"hot", &[30, 40]),
+        }]);
+        let mut expected_lock_info = kvproto::kvrpcpb::LockInfo::default();
+        expected_lock_info.set_key(b"hot".to_vec());
+        expected_lock_info.set_lock_version(40);
+        assert_elapsed(
+            || {
+                expect_deadlock(
+                    block_on(f_10).unwrap(),
+                    10.into(),
+                    expected_lock_info,
+                    Key::from_raw(b"k40").gen_hash(),
+                    &[(40, 10, b"k40", b"tag-40"), (10, 40, b"hot", b"tag-10")],
+                )
+            },
+            0,
+            500,
+        );
+        flush_all(&lock_mgr);
+
+        // After waiter 10 was cancelled for deadlock, its surviving edge 10 -> 30
+        // must also have been cleaned up so 30 waiting on 10 does not false-deadlock.
+        let (w30, _, mut f_30) = new_test_waiter_with_key(30.into(), 10.into(), b"k30");
+        let token_30 = lock_mgr.allocate_token();
+        lock_mgr.wait_for(
+            token_30,
+            1,
+            RegionEpoch::default(),
+            1,
+            w30.start_ts,
+            w30.wait_info,
+            false,
+            Some(WaitTimeout::Millis(3000)),
+            w30.cancel_callback,
+            diag_ctx(b"k30", b"tag-30", INVALID_TRACKER_TOKEN),
+        );
+        flush_all(&lock_mgr);
+        assert_pending(&mut f_30, "10 -> 30 must be cleaned up after 10 deadlocks");
+        lock_mgr.remove_lock_wait(token_30);
+        lock_mgr.remove_lock_wait(token_40);
+        block_on(f_30).unwrap_err();
+        block_on(f_40).unwrap_err();
+        lock_mgr.stop();
+    }
+
+    #[test]
+    fn test_local_detector_shared_deadlock_registers_remaining_blockers() {
+        use kvproto::kvrpcpb::{LockInfo, Op};
+        use tikv_util::future::paired_future_callback;
+
+        let mut lock_mgr = start_lock_manager();
+        let flush_wm = |lm: &LockManager| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            lm.waiter_mgr_scheduler.validate(Box::new(move |_| {
+                tx.send(()).unwrap();
+            }));
+            rx.recv().unwrap();
+        };
+        let flush_det = |lm: &LockManager| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            lm.detector_scheduler.validate(Box::new(move |_| {
+                tx.send(()).unwrap();
+            }));
+            rx.recv().unwrap();
+        };
+        let make_shared_wi = |raw_key: &[u8], holders: &[u64]| {
+            let key = Key::from_raw(raw_key);
+            let hash = key.gen_hash();
+            let mut info = LockInfo::default();
+            info.set_lock_type(Op::SharedLock);
+            info.set_key(raw_key.to_vec());
+            let shared: Vec<LockInfo> = holders
+                .iter()
+                .map(|&ts| {
+                    let mut child = LockInfo::default();
+                    child.set_key(raw_key.to_vec());
+                    child.set_lock_version(ts);
+                    child.set_lock_type(Op::PessimisticLock);
+                    child
+                })
+                .collect();
+            info.set_shared_lock_infos(shared.into());
+            KeyLockWaitInfo {
+                key,
+                lock_digest: LockDigest {
+                    ts: TimeStamp::zero(),
+                    hash,
+                },
+                lock_info: Arc::new(info),
+                allow_lock_with_conflict: false,
+            }
+        };
+
+        // Holder A (20) is already waiting on waiter W (10).
+        let (wa, _, fa) = new_test_waiter_with_key(20.into(), 10.into(), b"k_a");
+        let tok_a = lock_mgr.allocate_token();
+        lock_mgr.wait_for(
+            tok_a,
+            1,
+            RegionEpoch::default(),
+            1,
+            wa.start_ts,
+            wa.wait_info,
+            false,
+            Some(WaitTimeout::Millis(3000)),
+            wa.cancel_callback,
+            diag_ctx(b"k_a", b"tag-a", INVALID_TRACKER_TOKEN),
+        );
+        flush_wm(&lock_mgr);
+        flush_det(&lock_mgr);
+
+        // Pause Detector so WaiterManager processes both WaitFor([20, 30]) and
+        // the shrink UpdateWaitFor([30]) before Deadlock(20) can return.
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        lock_mgr.detector_scheduler.validate(Box::new(move |_| {
+            ready_tx.send(()).unwrap();
+            gate_rx.recv().unwrap();
+        }));
+        ready_rx.recv().unwrap();
+
+        let tok_w = lock_mgr.allocate_token();
+        let (cb_w, mut f_w) = paired_future_callback();
+        lock_mgr.wait_for(
+            tok_w,
+            1,
+            RegionEpoch::default(),
+            1,
+            10.into(),
+            make_shared_wi(b"k_sh", &[20, 30]),
+            false,
+            Some(WaitTimeout::Millis(3000)),
+            cb_w,
+            diag_ctx(b"k_sh", b"tag-w", INVALID_TRACKER_TOKEN),
+        );
+        lock_mgr.update_wait_for(vec![UpdateWaitForEvent {
+            token: tok_w,
+            start_ts: 10.into(),
+            is_first_lock: false,
+            wait_info: make_shared_wi(b"k_sh", &[30]),
+        }]);
+        flush_wm(&lock_mgr);
+
+        // Release Detector: Detect([20, 30]) reports Deadlock(20) AND must still
+        // register 10 -> 30 without breaking out of the blocker loop.
+        gate_tx.send(()).unwrap();
+        flush_det(&lock_mgr);
+        flush_wm(&lock_mgr);
+
+        // Stale Deadlock(20) must be ignored because W already shrank to [30].
+        assert_pending(&mut f_w, "stale Deadlock(20) after shrink must be ignored");
+
+        // Now B (30) waits on W (10): must detect deadlock via the registered 10 -> 30
+        // edge.
+        let (wb, lock_info_b, fb) = new_test_waiter_with_key(30.into(), 10.into(), b"k_b");
+        lock_mgr.wait_for(
+            lock_mgr.allocate_token(),
+            1,
+            RegionEpoch::default(),
+            1,
+            wb.start_ts,
+            wb.wait_info,
+            false,
+            Some(WaitTimeout::Millis(3000)),
+            wb.cancel_callback,
+            diag_ctx(b"k_b", b"tag-b", INVALID_TRACKER_TOKEN),
+        );
+        assert_elapsed(
+            || {
+                expect_deadlock(
+                    block_on(fb).unwrap(),
+                    30.into(),
+                    lock_info_b,
+                    Key::from_raw(b"k_sh").gen_hash(),
+                    &[(10, 30, b"k_sh", b"tag-w"), (30, 10, b"k_b", b"tag-b")],
+                )
+            },
+            0,
+            500,
+        );
+
+        lock_mgr.remove_lock_wait(tok_w);
+        lock_mgr.remove_lock_wait(tok_a);
+        block_on(f_w).unwrap_err();
+        block_on(fa).unwrap_err();
+        lock_mgr.stop();
+    }
+
+    #[test]
+    fn test_duplicate_waiter_deadlock_reissues_detect_for_survivor() {
+        let mut lock_mgr = start_lock_manager();
+        let flush_wm = |lm: &LockManager| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            lm.waiter_mgr_scheduler.validate(Box::new(move |_| {
+                tx.send(()).unwrap();
+            }));
+            rx.recv().unwrap();
+        };
+        let flush_det = |lm: &LockManager| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            lm.detector_scheduler.validate(Box::new(move |_| {
+                tx.send(()).unwrap();
+            }));
+            rx.recv().unwrap();
+        };
+
+        // Case 1: Cycle persists when token1's Detect deadlocks -> surviving
+        // duplicate token2 must also receive Deadlock via reissued Detect.
+        {
+            let (w_rev, _, f_rev) = new_test_waiter_with_key(20.into(), 10.into(), b"k_rev1");
+            let tok_rev = lock_mgr.allocate_token();
+            lock_mgr.wait_for(
+                tok_rev,
+                1,
+                RegionEpoch::default(),
+                1,
+                w_rev.start_ts,
+                w_rev.wait_info,
+                false,
+                Some(WaitTimeout::Millis(3000)),
+                w_rev.cancel_callback,
+                diag_ctx(b"k_rev1", b"tag-rev1", INVALID_TRACKER_TOKEN),
+            );
+            flush_wm(&lock_mgr);
+            flush_det(&lock_mgr);
+
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+            lock_mgr.detector_scheduler.validate(Box::new(move |_| {
+                ready_tx.send(()).unwrap();
+                gate_rx.recv().unwrap();
+            }));
+            ready_rx.recv().unwrap();
+
+            let (w1, lock_info_1, f1) = new_test_waiter_with_key(10.into(), 20.into(), b"k_dup1");
+            let (w2, lock_info_2, f2) = new_test_waiter_with_key(10.into(), 20.into(), b"k_dup1");
+            lock_mgr.wait_for(
+                lock_mgr.allocate_token(),
+                1,
+                RegionEpoch::default(),
+                1,
+                w1.start_ts,
+                w1.wait_info,
+                false,
+                Some(WaitTimeout::Millis(3000)),
+                w1.cancel_callback,
+                diag_ctx(b"k_dup1", b"tag-1", INVALID_TRACKER_TOKEN),
+            );
+            // Shorter timeout so token2 shares token1's Detect in edge_refs.
+            lock_mgr.wait_for(
+                lock_mgr.allocate_token(),
+                1,
+                RegionEpoch::default(),
+                1,
+                w2.start_ts,
+                w2.wait_info,
+                false,
+                Some(WaitTimeout::Millis(2000)),
+                w2.cancel_callback,
+                diag_ctx(b"k_dup1", b"tag-2", INVALID_TRACKER_TOKEN),
+            );
+            flush_wm(&lock_mgr);
+
+            gate_tx.send(()).unwrap();
+            assert_elapsed(
+                || {
+                    expect_deadlock(
+                        block_on(f2).unwrap(),
+                        10.into(),
+                        lock_info_2,
+                        Key::from_raw(b"k_rev1").gen_hash(),
+                        &[
+                            (20, 10, b"k_rev1", b"tag-rev1"),
+                            (10, 20, b"k_dup1", b"tag-1"),
+                        ],
+                    );
+                    expect_deadlock(
+                        block_on(f1).unwrap(),
+                        10.into(),
+                        lock_info_1,
+                        Key::from_raw(b"k_rev1").gen_hash(),
+                        &[
+                            (20, 10, b"k_rev1", b"tag-rev1"),
+                            (10, 20, b"k_dup1", b"tag-1"),
+                        ],
+                    );
+                },
+                0,
+                500,
+            );
+            lock_mgr.remove_lock_wait(tok_rev);
+            block_on(f_rev).unwrap_err();
+            flush_wm(&lock_mgr);
+            flush_det(&lock_mgr);
+        }
+
+        // Case 2: Reverse edge disappears before the reissued Detect runs ->
+        // surviving token re-establishes 10 -> 20 in DetectTable so a later
+        // reverse wait detects deadlock.
+        {
+            let (w_rev, _, f_rev) = new_test_waiter_with_key(20.into(), 10.into(), b"k_rev2");
+            let tok_rev = lock_mgr.allocate_token();
+            lock_mgr.wait_for(
+                tok_rev,
+                1,
+                RegionEpoch::default(),
+                1,
+                w_rev.start_ts,
+                w_rev.wait_info,
+                false,
+                Some(WaitTimeout::Millis(3000)),
+                w_rev.cancel_callback,
+                diag_ctx(b"k_rev2", b"tag-rev2", INVALID_TRACKER_TOKEN),
+            );
+            flush_wm(&lock_mgr);
+            flush_det(&lock_mgr);
+
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+            lock_mgr.detector_scheduler.validate(Box::new(move |_| {
+                ready_tx.send(()).unwrap();
+                gate_rx.recv().unwrap();
+            }));
+            ready_rx.recv().unwrap();
+
+            let (w1, _, mut f1) = new_test_waiter_with_key(10.into(), 20.into(), b"k_dup2");
+            let (w2, lock_info_2, f2) = new_test_waiter_with_key(10.into(), 20.into(), b"k_dup2");
+            let tok1 = lock_mgr.allocate_token();
+            lock_mgr.wait_for(
+                tok1,
+                1,
+                RegionEpoch::default(),
+                1,
+                w1.start_ts,
+                w1.wait_info,
+                false,
+                Some(WaitTimeout::Millis(3000)),
+                w1.cancel_callback,
+                diag_ctx(b"k_dup2", b"tag-w1", INVALID_TRACKER_TOKEN),
+            );
+            lock_mgr.wait_for(
+                lock_mgr.allocate_token(),
+                1,
+                RegionEpoch::default(),
+                1,
+                w2.start_ts,
+                w2.wait_info,
+                false,
+                Some(WaitTimeout::Millis(2000)),
+                w2.cancel_callback,
+                diag_ctx(b"k_dup2", b"tag-w2", INVALID_TRACKER_TOKEN),
+            );
+            // Queue removal of 20 -> 10 behind token1's Detect so the initial
+            // Detect hits the cycle, CleanUpWaitFor removes 20 -> 10, and the
+            // reissued Detect for surviving token1 inserts 10 -> 20 cleanly.
+            lock_mgr.remove_lock_wait(tok_rev);
+            flush_wm(&lock_mgr);
+
+            gate_tx.send(()).unwrap();
+            block_on(f_rev).unwrap_err();
+            assert_elapsed(
+                || {
+                    expect_deadlock(
+                        block_on(f2).unwrap(),
+                        10.into(),
+                        lock_info_2,
+                        Key::from_raw(b"k_rev2").gen_hash(),
+                        &[
+                            (20, 10, b"k_rev2", b"tag-rev2"),
+                            (10, 20, b"k_dup2", b"tag-w1"),
+                        ],
+                    )
+                },
+                0,
+                500,
+            );
+            // Drain WaiterManager -> Detector (reissued Detect) -> WaiterManager.
+            flush_wm(&lock_mgr);
+            flush_det(&lock_mgr);
+            flush_wm(&lock_mgr);
+            assert_pending(&mut f1, "surviving token1 should stay waiting");
+
+            // A subsequent reverse wait 20 -> 10 must now detect deadlock against
+            // the re-established 10 -> 20 edge.
+            let (w_rev_new, lock_info_rev_new, f_rev_new) =
+                new_test_waiter_with_key(20.into(), 10.into(), b"k_rev3");
+            lock_mgr.wait_for(
+                lock_mgr.allocate_token(),
+                1,
+                RegionEpoch::default(),
+                1,
+                w_rev_new.start_ts,
+                w_rev_new.wait_info,
+                false,
+                Some(WaitTimeout::Millis(3000)),
+                w_rev_new.cancel_callback,
+                diag_ctx(b"k_rev3", b"tag-rev3", INVALID_TRACKER_TOKEN),
+            );
+            assert_elapsed(
+                || {
+                    expect_deadlock(
+                        block_on(f_rev_new).unwrap(),
+                        20.into(),
+                        lock_info_rev_new,
+                        Key::from_raw(b"k_dup2").gen_hash(),
+                        &[
+                            (10, 20, b"k_dup2", b"tag-w1"),
+                            (20, 10, b"k_rev3", b"tag-rev3"),
+                        ],
+                    )
+                },
+                0,
+                500,
+            );
+
+            lock_mgr.remove_lock_wait(tok1);
+            block_on(f1).unwrap_err();
+        }
+
+        lock_mgr.stop();
+    }
+
+    #[test]
+    fn test_detector_reset_recovers_retained_shared_edge_on_update() {
+        use kvproto::kvrpcpb::{LockInfo, Op};
+        use raftstore::coprocessor::RegionChangeReason;
+        use tikv_util::future::paired_future_callback;
+
+        let mut coprocessor_host = CoprocessorHost::<KvTestEngine>::default();
+        let cfg = Config {
+            wait_for_lock_timeout: ReadableDuration::millis(3000),
+            wake_up_delay_duration: ReadableDuration::millis(100),
+            pipelined: false,
+            in_memory: false,
+            in_memory_peer_size_limit: ReadableSize::kb(512),
+            in_memory_instance_size_limit: ReadableSize::mb(100),
+        };
+        let mut lock_mgr = LockManager::new(&cfg);
+        lock_mgr.register_detector_role_change_observer(&mut coprocessor_host);
+        lock_mgr
+            .start(
+                1,
+                Arc::new(MockPdClient {}),
+                MockStoreAddrResolver::default(),
+                Arc::new(SecurityManager::new(&SecurityConfig::default()).unwrap()),
+                &cfg,
+            )
+            .unwrap();
+
+        let mut leader_region = Region::default();
+        leader_region.set_id(1);
+        leader_region.set_start_key(b"".to_vec());
+        leader_region.set_end_key(b"zzzzzzzz".to_vec());
+        leader_region.set_peers(vec![Peer::default()].into());
+        coprocessor_host.on_region_changed(
+            &leader_region,
+            RegionChangeEvent::Create,
+            StateRole::Leader,
+        );
+        let flush_wm = |lm: &LockManager| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            lm.waiter_mgr_scheduler.validate(Box::new(move |_| {
+                tx.send(()).unwrap();
+            }));
+            rx.recv().unwrap();
+        };
+        let flush_det = |lm: &LockManager| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            lm.detector_scheduler.validate(Box::new(move |_| {
+                tx.send(()).unwrap();
+            }));
+            rx.recv().unwrap();
+        };
+        flush_det(&lock_mgr);
+        flush_wm(&lock_mgr);
+
+        let make_shared_wi = |raw_key: &[u8], holders: &[u64]| {
+            let key = Key::from_raw(raw_key);
+            let hash = key.gen_hash();
+            let mut info = LockInfo::default();
+            info.set_lock_type(Op::SharedLock);
+            info.set_key(raw_key.to_vec());
+            let shared: Vec<LockInfo> = holders
+                .iter()
+                .map(|&ts| {
+                    let mut child = LockInfo::default();
+                    child.set_key(raw_key.to_vec());
+                    child.set_lock_version(ts);
+                    child.set_lock_type(Op::PessimisticLock);
+                    child
+                })
+                .collect();
+            info.set_shared_lock_infos(shared.into());
+            KeyLockWaitInfo {
+                key,
+                lock_digest: LockDigest {
+                    ts: TimeStamp::zero(),
+                    hash,
+                },
+                lock_info: Arc::new(info),
+                allow_lock_with_conflict: false,
+            }
+        };
+
+        // 1. Register waiter 10 on shared lock [20, 30].
+        let tok_10 = lock_mgr.allocate_token();
+        let (cb_10, f_10) = paired_future_callback();
+        lock_mgr.wait_for(
+            tok_10,
+            1,
+            RegionEpoch::default(),
+            1,
+            10.into(),
+            make_shared_wi(b"k_failover", &[20, 30]),
+            false,
+            Some(WaitTimeout::Millis(3000)),
+            cb_10,
+            diag_ctx(b"k_failover", b"tag-10", INVALID_TRACKER_TOKEN),
+        );
+        flush_wm(&lock_mgr);
+        flush_det(&lock_mgr);
+
+        // 2. Trigger detector reset (clears DetectTable and sends DetectorReset).
+        coprocessor_host.on_region_changed(
+            &leader_region,
+            RegionChangeEvent::Update(RegionChangeReason::ChangePeer),
+            StateRole::Leader,
+        );
+        flush_det(&lock_mgr);
+        flush_wm(&lock_mgr);
+
+        // 3. Apply shrink [20, 30] -> [30]: retained 30 must be re-registered on the
+        //    reset detector.
+        lock_mgr.update_wait_for(vec![UpdateWaitForEvent {
+            token: tok_10,
+            start_ts: 10.into(),
+            is_first_lock: false,
+            wait_info: make_shared_wi(b"k_failover", &[30]),
+        }]);
+        flush_wm(&lock_mgr);
+        flush_det(&lock_mgr);
+
+        // 4. Reverse wait 30 -> 10 must now detect deadlock.
+        let (w30, lock_info_30, f_30) = new_test_waiter_with_key(30.into(), 10.into(), b"k_rev");
+        lock_mgr.wait_for(
+            lock_mgr.allocate_token(),
+            1,
+            RegionEpoch::default(),
+            1,
+            w30.start_ts,
+            w30.wait_info,
+            false,
+            Some(WaitTimeout::Millis(3000)),
+            w30.cancel_callback,
+            diag_ctx(b"k_rev", b"tag-30", INVALID_TRACKER_TOKEN),
+        );
+        assert_elapsed(
+            || {
+                expect_deadlock(
+                    block_on(f_30).unwrap(),
+                    30.into(),
+                    lock_info_30,
+                    Key::from_raw(b"k_failover").gen_hash(),
+                    &[
+                        (10, 30, b"k_failover", b"tag-10"),
+                        (30, 10, b"k_rev", b"tag-30"),
+                    ],
+                )
+            },
+            0,
+            500,
+        );
+
+        lock_mgr.remove_lock_wait(tok_10);
+        block_on(f_10).unwrap_err();
+        lock_mgr.stop();
+    }
+
     #[bench]
     fn bench_lock_mgr_clone(b: &mut test::Bencher) {
         let lock_mgr = LockManager::new(&Config {
@@ -855,5 +1549,143 @@ mod tests {
         b.iter(|| {
             test::black_box(lock_mgr.clone());
         });
+    }
+
+    #[bench]
+    fn bench_shared_lock_single_reader_transition_1024x16(b: &mut test::Bencher) {
+        use kvproto::kvrpcpb::{LockInfo, Op};
+        use tikv_util::future::paired_future_callback;
+
+        let mut coprocessor_host = CoprocessorHost::<KvTestEngine>::default();
+        let cfg = Config {
+            wait_for_lock_timeout: ReadableDuration::millis(60_000),
+            wake_up_delay_duration: ReadableDuration::millis(100),
+            pipelined: false,
+            in_memory: false,
+            in_memory_peer_size_limit: ReadableSize::kb(512),
+            in_memory_instance_size_limit: ReadableSize::mb(100),
+        };
+        let mut lock_mgr = LockManager::new(&cfg);
+        lock_mgr.register_detector_role_change_observer(&mut coprocessor_host);
+        lock_mgr
+            .start(
+                1,
+                Arc::new(MockPdClient {}),
+                MockStoreAddrResolver::default(),
+                Arc::new(SecurityManager::new(&SecurityConfig::default()).unwrap()),
+                &cfg,
+            )
+            .unwrap();
+        let mut leader_region = Region::default();
+        leader_region.set_start_key(b"".to_vec());
+        leader_region.set_end_key(b"zzzzzzzz".to_vec());
+        leader_region.set_peers(vec![Peer::default()].into());
+        coprocessor_host.on_region_changed(
+            &leader_region,
+            RegionChangeEvent::Create,
+            StateRole::Leader,
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        lock_mgr.detector_scheduler.get_role(Box::new(move |role| {
+            tx.send(role).unwrap();
+        }));
+        assert_eq!(rx.recv().unwrap(), deadlock::Role::Leader);
+
+        let flush_all = |lm: &LockManager| {
+            let (tx1, rx1) = std::sync::mpsc::channel();
+            lm.waiter_mgr_scheduler.validate(Box::new(move |_| {
+                tx1.send(()).unwrap();
+            }));
+            rx1.recv().unwrap();
+            let (tx2, rx2) = std::sync::mpsc::channel();
+            lm.detector_scheduler.validate(Box::new(move |_| {
+                tx2.send(()).unwrap();
+            }));
+            rx2.recv().unwrap();
+        };
+
+        let make_wait_info = |raw_key: &[u8], holders: &[u64]| -> KeyLockWaitInfo {
+            let key = Key::from_raw(raw_key);
+            let hash = key.gen_hash();
+            let primary = vec![b'p'; 32];
+            let mut info = LockInfo::default();
+            info.set_lock_type(Op::SharedLock);
+            info.set_key(raw_key.to_vec());
+            let shared: Vec<LockInfo> = holders
+                .iter()
+                .map(|&ts| {
+                    let mut child = LockInfo::default();
+                    child.set_key(raw_key.to_vec());
+                    child.set_primary_lock(primary.clone());
+                    child.set_lock_version(ts);
+                    child.set_lock_for_update_ts(ts);
+                    child.set_lock_ttl(3000);
+                    child.set_lock_type(Op::PessimisticLock);
+                    child
+                })
+                .collect();
+            info.set_shared_lock_infos(shared.into());
+            KeyLockWaitInfo {
+                key,
+                lock_digest: LockDigest {
+                    ts: TimeStamp::zero(),
+                    hash,
+                },
+                lock_info: Arc::new(info),
+                allow_lock_with_conflict: false,
+            }
+        };
+
+        let raw_key = vec![b'k'; 32];
+        let holders_full: Vec<u64> = (1..=1024).collect();
+        let holders_minus_1: Vec<u64> = (1..=1023).collect();
+        let wi_full = make_wait_info(&raw_key, &holders_full);
+        let wi_minus_1 = make_wait_info(&raw_key, &holders_minus_1);
+
+        let mut tokens = Vec::with_capacity(16);
+        let mut _receivers = Vec::with_capacity(16);
+        for i in 0..16 {
+            let token = lock_mgr.allocate_token();
+            let start_ts = TimeStamp::new(100_000 + i as u64);
+            let (cb, rx) = paired_future_callback();
+            lock_mgr.wait_for(
+                token,
+                1,
+                RegionEpoch::default(),
+                1,
+                start_ts,
+                wi_full.clone(),
+                false,
+                Some(WaitTimeout::Millis(60_000)),
+                cb,
+                diag_ctx(&raw_key, b"tag", INVALID_TRACKER_TOKEN),
+            );
+            tokens.push((token, start_ts));
+            _receivers.push(rx);
+        }
+        flush_all(&lock_mgr);
+
+        let mut step = 0usize;
+        b.iter(|| {
+            let wi = if step.is_multiple_of(2) {
+                &wi_minus_1
+            } else {
+                &wi_full
+            };
+            step = step.wrapping_add(1);
+            let events: Vec<UpdateWaitForEvent> = tokens
+                .iter()
+                .map(|&(token, start_ts)| UpdateWaitForEvent {
+                    token,
+                    start_ts,
+                    is_first_lock: false,
+                    wait_info: wi.clone(),
+                })
+                .collect();
+            lock_mgr.update_wait_for(events);
+            flush_all(&lock_mgr);
+        });
+
+        lock_mgr.stop();
     }
 }

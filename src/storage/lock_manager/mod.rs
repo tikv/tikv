@@ -98,7 +98,7 @@ impl From<u64> for WaitTimeout {
 pub struct KeyLockWaitInfo {
     pub key: Key,
     pub lock_digest: LockDigest,
-    pub lock_info: LockInfo,
+    pub lock_info: Arc<LockInfo>,
     pub allow_lock_with_conflict: bool,
 }
 
@@ -264,14 +264,18 @@ impl MockLockManager {
     pub fn simulate_timeout_all(&self) {
         let mut map = self.waiters.lock();
         for (_, (wait_info, cancel_callback)) in map.drain() {
-            let error = MvccError::from(MvccErrorInner::KeyIsLocked(wait_info.lock_info));
+            let error = MvccError::from(MvccErrorInner::KeyIsLocked(Arc::unwrap_or_clone(
+                wait_info.lock_info,
+            )));
             cancel_callback(StorageError::from(TxnError::from(error)));
         }
     }
 
     pub fn simulate_timeout(&self, token: LockWaitToken) {
         if let Some((wait_info, cancel_callback)) = self.waiters.lock().remove(&token) {
-            let error = MvccError::from(MvccErrorInner::KeyIsLocked(wait_info.lock_info));
+            let error = MvccError::from(MvccErrorInner::KeyIsLocked(Arc::unwrap_or_clone(
+                wait_info.lock_info,
+            )));
             cancel_callback(StorageError::from(TxnError::from(error)));
         }
     }
