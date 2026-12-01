@@ -720,7 +720,6 @@ fn test_background_batch_egress_charged_once_returned() {
             &UnifiedReadPoolConfig::default(),
             NoopReporter,
             store.get_engine(),
-            None,
             Some(manager.clone()),
             CleanupMethod::InPlace,
             false,

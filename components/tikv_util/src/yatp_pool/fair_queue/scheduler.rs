@@ -65,6 +65,12 @@ impl GroupState {
         self.ready_priorities == 0 && self.active_dispatches == 0
     }
 
+    fn place_if_idle(&mut self, floor: u128) {
+        if self.is_idle() {
+            self.committed_vt = self.committed_vt.max(floor);
+        }
+    }
+
     fn can_retire(&self) -> bool {
         self.policy.is_retired() && self.live_tasks == 0 && self.is_idle()
     }
@@ -185,8 +191,8 @@ impl State {
         );
         let floor = self.reference_vt[id.0 as usize];
         self.update_group(id.1, |group| {
-            if group.is_idle() && !continuation {
-                group.committed_vt = group.committed_vt.max(floor);
+            if !continuation {
+                group.place_if_idle(floor);
             }
             group.edit_queue(id.0, |q| q.push(level, sequence, entry));
         });
@@ -342,6 +348,37 @@ impl Scheduler {
     }
     pub(super) fn record(&self, id: u64) -> Option<Arc<TaskRecord>> {
         self.state.lock().unwrap().records.get(&id).cloned()
+    }
+
+    pub(super) fn charge_remote_penalty(
+        &self,
+        policy: &Arc<GroupPolicy>,
+        default_policy: &Arc<GroupPolicy>,
+        override_priority: u32,
+        cost: Duration,
+    ) {
+        if cost.is_zero() {
+            return;
+        }
+        let mut s = self.state.lock().unwrap();
+        if s.closed {
+            return;
+        }
+        let policy = if policy.is_retired() {
+            default_policy
+        } else {
+            policy
+        };
+        let priority = effective_priority(policy, override_priority);
+        let floor = s.reference_vt[priority as usize];
+        let delta = weighted_vt(cost, policy.weight());
+        s.get_or_create_group_state(policy);
+        s.update_group(policy.id(), |group| {
+            // Arrival precedes admission. Place an idle group before adding
+            // fresh service so the subsequent enqueue cannot erase its charge.
+            group.place_if_idle(floor);
+            group.committed_vt = group.committed_vt.saturating_add(delta);
+        });
     }
 
     pub(super) fn try_acquire(
@@ -741,6 +778,69 @@ mod tests {
         for expected in [1, 1, 1, 0] {
             assert_eq!(dispatch(&q, ms, true).0, expected);
         }
+        q.drain();
+    }
+
+    #[test]
+    fn remote_charge_reorders_all_runnable_priorities_and_survives_local_settlement() {
+        let q = queue(&[20_000, 10_000]);
+        let a = q.shared.provider.group("g0");
+        let ms = Duration::from_millis(1);
+        q.push(task(&q, 0, 8, None).0);
+        let PopResult::Ready(running) = q.pop() else {
+            panic!("expected the first dispatch");
+        };
+        let guard = DispatchGuard::install();
+        for p in [1, 16] {
+            for id in 0..2 {
+                q.push(task(&q, id, p, None).0);
+            }
+        }
+        q.charge_remote_penalty(&a, 8, 6 * ms);
+        assert_eq!(settle_current_dispatch(2 * ms), (8, 0));
+        drop(running.task_cell);
+        drop(guard);
+        let balance = weighted_vt(8 * ms, a.weight());
+        {
+            let s = q.shared.scheduler.state.lock().unwrap();
+            assert_eq!(s.groups[&0].committed_vt, balance);
+            assert_eq!(s.groups[&0].reserved_vt, 0);
+            for p in [1, 16] {
+                assert!(s.ready.contains(&(std::cmp::Reverse(p), balance, 0)));
+                assert!(s.committed_index[p as usize].contains(&(balance, 0)));
+            }
+        }
+        // Each priority selects B before A. B runs 1 ms total at half A's
+        // weight, still less than A's 8 ms of local + remote service.
+        for expected in [1, 0, 1, 0] {
+            assert_eq!(dispatch(&q, ms, false).0, expected);
+        }
+    }
+
+    #[test]
+    fn penalty_before_first_admission_starts_at_the_arrival_priority_floor() {
+        let q = queue(&[10_000, 10_000]);
+        let a = q.shared.provider.group("g1");
+        let ms = Duration::from_millis(1);
+        q.push(task(&q, 0, 16, None).0);
+        dispatch(&q, 10 * ms, false);
+
+        q.charge_remote_penalty(&a, 16, Duration::ZERO);
+        assert!(
+            !q.shared
+                .scheduler
+                .state
+                .lock()
+                .unwrap()
+                .groups
+                .contains_key(&1)
+        );
+        q.charge_remote_penalty(&a, 16, 3 * ms);
+        q.push(task(&q, 1, 16, None).0);
+        assert_eq!(
+            q.shared.scheduler.state.lock().unwrap().groups[&1].committed_vt,
+            weighted_vt(13 * ms, a.weight())
+        );
         q.drain();
     }
 

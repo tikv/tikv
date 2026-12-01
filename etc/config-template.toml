@@ -204,6 +204,11 @@
 ## of the corresponding resource group.
 # enabled = true
 
+## Include CPU time and write bytes from other TiKV stores, reported by clients,
+## in the unified read pool's per-resource-group virtual time. Online changes
+## apply to new arrivals after the next control tick and preserve accumulated VT.
+# enable-read-pool-remote-penalty = true
+
 ## Configures the control strategy of low-priority tasks.
 ## Value options:
 ## - "aggressive". Prioritize the performance of high-priority tasks, low-priority tasks will run slower.

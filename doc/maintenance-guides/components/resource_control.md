@@ -207,8 +207,24 @@ Read admission and accounting:
   would be a separate behavior change.
 - Background requests still consult their background limiter. Removing
   historical read admission must not disable background CPU/IO control.
-- New read scheduling does not consume the legacy controller's VT or external
-  RPC CPU/write-byte penalties. Other pools keep their legacy controllers.
+- At RPC ingress, `ResourceGroupManager::consume_penalty` charges the
+  client-reported consumption on other TiKV stores to the unified read queue
+  once per incoming request (per subrequest in BatchCommands), before admission.
+  It uses the legacy conversion of whole CPU microseconds plus one microsecond
+  per whole write byte. For example, 1.5 ms and 200 bytes give 1,700 µs of
+  equivalent service. The fair queue applies the group's current weight to
+  this service and advances its shared committed VT. Subsequent yields,
+  wakeups and repolls account only for local service.
+- Clients normally send canonical RG names. The remote charge follows the
+  legacy byte-exact lookup, falling back to default for an unknown name.
+  If the group is idle, placement uses the RPC's effective priority before
+  adding the remote cost. A charge to an already runnable group immediately
+  updates its rank at every queued priority.
+- `resource-control.enable-read-pool-remote-penalty` defaults to `true`,
+  preserving master's default treatment of remote service. An online change
+  applies to future reports after the cached setting refreshes. Disabling it
+  preserves accumulated VT and leaves the other pools' legacy controllers,
+  foreground arrival accounting, local CPU budget and admission limits intact.
 - The global CPU gate and live-task limits belong to the unified read pool.
   There is no Phase bit, historical read-pool CPU floor, pressure-driven
   target, or recovery-to-core release signal. RC unified pools keep their

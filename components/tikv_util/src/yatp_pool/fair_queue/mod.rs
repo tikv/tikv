@@ -197,6 +197,23 @@ impl FairQueue {
         self.shared.scheduler.snapshot()
     }
 
+    /// Account for service reported by another store at RPC arrival. Like
+    /// local service it advances this RG's weighted VT across all priorities.
+    /// Only local execution consumes read-pool CPU tokens.
+    pub fn charge_remote_penalty(
+        &self,
+        policy: &Arc<GroupPolicy>,
+        override_priority: u32,
+        cost: Duration,
+    ) {
+        self.shared.scheduler.charge_remote_penalty(
+            policy,
+            &self.shared.default_policy,
+            override_priority,
+            cost,
+        );
+    }
+
     /// The permit covers the entire future, including asynchronous waiting.
     /// Only a strictly higher business priority can evict a queued task.
     pub fn try_acquire(self: &Arc<Self>, metadata: &TaskMetadata<'_>) -> Option<FairTaskPermit> {

@@ -849,6 +849,7 @@ pub fn build_yatp_read_pool_with_name<E: Engine, R: FlowStatsReporter>(
         // Install the bound before any worker starts, while retaining the
         // reserve threads needed by scale_pool_size.
         queue.set_parallelism(config.max_thread_count);
+        manager.register_read_pool(&queue);
         queue
     });
     let pool = if let Some(queue) = fair_queue.as_ref() {

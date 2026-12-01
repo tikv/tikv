@@ -6,7 +6,7 @@ use std::{
     cmp::{max, min},
     collections::HashSet,
     sync::{
-        Arc, LockResult, Mutex, MutexGuard,
+        Arc, LockResult, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -25,7 +25,7 @@ use tikv_util::{
     info,
     resource_control::{DEFAULT_RESOURCE_GROUP_NAME, TaskMetadata, TaskPriority},
     time::Instant,
-    yatp_pool::fair_queue::{GroupPolicy, GroupProvider},
+    yatp_pool::fair_queue::{FairQueue, GroupPolicy, GroupProvider},
 };
 use yatp::queue::priority::TaskPriorityProvider;
 
@@ -389,9 +389,23 @@ struct ReadGroupPolicy {
 struct ReadGroupPolicies {
     groups: HashMap<String, ReadGroupPolicy>,
     next_id: u64,
+    // The unified queue owns its provider (this manager).
+    queue: Weak<FairQueue>,
 }
 
 impl ReadGroupPolicies {
+    fn group_or_default(&self, name: &str) -> Arc<GroupPolicy> {
+        self.groups
+            .get(name)
+            .unwrap_or_else(|| {
+                self.groups
+                    .get(DEFAULT_RESOURCE_GROUP_NAME)
+                    .expect("default read resource group must exist")
+            })
+            .policy
+            .clone()
+    }
+
     fn is_special(name: &str, quota: u64) -> bool {
         quota == 0 || (name == DEFAULT_RESOURCE_GROUP_NAME && quota == MAX_RU_QUOTA)
     }
@@ -528,6 +542,8 @@ pub struct ResourceGroupManager {
     bg_cpu_at_floor: AtomicBool,
     // `Config::request_base_cost_micros`, mirrored out of the config lock.
     request_base_cost_micros: AtomicU64,
+    // Mirrored here so RPCs can check the switch without taking the config lock.
+    enable_read_pool_remote_penalty: AtomicBool,
     // `reports_noisy_groups`'s gate, off the config lock: asked per request.
     reports_noisy_groups: AtomicBool,
     // Bucket count for a new tracker; the window is not hot-reloadable.
@@ -644,6 +660,7 @@ impl ResourceGroupManager {
         // 2 buckets per minute (30s each), as the per-group trackers use.
         let num_buckets = (config.historical_usage_window_mins.max(2) as usize) * 2;
         let request_base_cost_micros = config.request_base_cost_micros;
+        let enable_read_pool_remote_penalty = config.enable_read_pool_remote_penalty;
         let reports_noisy_groups = config.reports_noisy_groups();
         let manager = Self {
             resource_groups: Default::default(),
@@ -660,6 +677,7 @@ impl ResourceGroupManager {
             start_secs,
             bg_cpu_at_floor: AtomicBool::new(false),
             request_base_cost_micros: AtomicU64::new(request_base_cost_micros),
+            enable_read_pool_remote_penalty: AtomicBool::new(enable_read_pool_remote_penalty),
             reports_noisy_groups: AtomicBool::new(reports_noisy_groups),
             noisy_groups: RwLock::new(HashSet::new()),
             has_noisy_groups: AtomicBool::new(false),
@@ -865,7 +883,14 @@ impl ResourceGroupManager {
         }
     }
 
+    pub fn register_read_pool(&self, queue: &Arc<FairQueue>) {
+        self.read_group_policies.write().queue = Arc::downgrade(queue);
+    }
+
     pub fn consume_penalty(&self, ctx: &ResourceControlContext, request_source: &str) {
+        let penalty = ctx.get_penalty();
+        let cpu_ns = (penalty.total_cpu_time_ms * 1_000_000.0) as u64;
+        let write_bytes = penalty.write_bytes as u64;
         for controller in self.registry.read().iter() {
             // FIXME: Should consume CPU time for read controller and write bytes for write
             // controller, once CPU process time of scheduler worker is tracked. Currently,
@@ -873,14 +898,35 @@ impl ResourceGroupManager {
             // order of magnitude of CPU time and write bytes is similar.
             controller.consume(
                 ctx.resource_group_name.as_bytes(),
-                ResourceConsumeType::CpuTime(Duration::from_nanos(
-                    (ctx.get_penalty().total_cpu_time_ms * 1_000_000.0) as u64,
-                )),
+                ResourceConsumeType::CpuTime(Duration::from_nanos(cpu_ns)),
             );
             controller.consume(
                 ctx.resource_group_name.as_bytes(),
-                ResourceConsumeType::IoBytes(ctx.get_penalty().write_bytes as u64),
+                ResourceConsumeType::IoBytes(write_bytes),
             );
+        }
+        // Match the legacy VT charge: whole CPU microseconds plus one microsecond
+        // per write byte. A wire delta belongs to the group, once per incoming RPC.
+        let cost_us = (cpu_ns / 1_000).saturating_add(write_bytes);
+        if cost_us != 0 && self.enable_read_pool_remote_penalty.load(Ordering::Relaxed) {
+            let target = {
+                let policies = self.read_group_policies.read();
+                // Legacy penalty lookup matches the wire name exactly; unmatched
+                // names (including case mismatches) charge the default group.
+                policies.queue.upgrade().map(|queue| {
+                    (
+                        queue,
+                        policies.group_or_default(ctx.get_resource_group_name()),
+                    )
+                })
+            };
+            if let Some((queue, policy)) = target {
+                queue.charge_remote_penalty(
+                    &policy,
+                    ctx.override_priority as u32,
+                    Duration::from_micros(cost_us),
+                );
+            }
         }
         // The one place that runs once per request, before admission control.
         if !self.is_background_request(ctx.get_resource_group_name(), request_source) {
@@ -930,6 +976,8 @@ impl ResourceGroupManager {
         let config = self.config.value();
         self.request_base_cost_micros
             .store(config.request_base_cost_micros, Ordering::Relaxed);
+        self.enable_read_pool_remote_penalty
+            .store(config.enable_read_pool_remote_penalty, Ordering::Relaxed);
         self.reports_noisy_groups
             .store(config.reports_noisy_groups(), Ordering::Relaxed);
     }
@@ -1431,19 +1479,11 @@ impl ResourceGroupManager {
 
 impl GroupProvider for ResourceGroupManager {
     fn group(&self, name: &str) -> Arc<GroupPolicy> {
-        let groups = self.read_group_policies.read();
-        groups
-            .groups
-            .get(name)
-            .or_else(|| groups.groups.get(&name.to_ascii_lowercase()))
-            .unwrap_or_else(|| {
-                groups
-                    .groups
-                    .get(DEFAULT_RESOURCE_GROUP_NAME)
-                    .expect("default read resource group must exist")
-            })
-            .policy
-            .clone()
+        let policies = self.read_group_policies.read();
+        if let Some(group) = policies.groups.get(name) {
+            return group.policy.clone();
+        }
+        policies.group_or_default(&name.to_ascii_lowercase())
     }
 }
 
@@ -2105,6 +2145,80 @@ pub(crate) mod tests {
 
         resource_manager.remove_resource_group("test2");
         assert_eq!(resource_manager.get_group_count(), 2);
+    }
+
+    #[test]
+    fn test_read_pool_remote_penalty() {
+        use std::sync::mpsc;
+
+        use tikv_util::yatp_pool::{DefaultTicker, YatpPoolBuilder, fair_queue::FairQueueConfig};
+        use yatp::{queue::TaskQueue, task::future::TaskCell};
+
+        let manager = Arc::new(ResourceGroupManager::default());
+        for group in ["default", "tenant"] {
+            manager.add_resource_group(new_resource_group_ru(group.to_owned(), 100, LOW_PRIORITY));
+        }
+        let write = manager.derive_controller("write".to_owned(), false);
+
+        let first_dispatched = |name: &str, cpu_ms: f64, bytes: f64| {
+            let queue = FairQueue::new(
+                manager.clone(),
+                FairQueueConfig {
+                    max_tasks: 8,
+                    max_tasks_per_group: 8,
+                    cpu_cores: 1.0,
+                    cpu_ratio: 1.0,
+                    cpu_refill_interval: Duration::from_millis(1),
+                    slice_precharge: Duration::from_micros(50),
+                    max_time_slice: Duration::from_millis(1),
+                },
+            );
+            manager.register_read_pool(&queue);
+            let (tx, rx) = mpsc::channel();
+            for group in ["default", "tenant"] {
+                let mut ctx = ResourceControlContext::default();
+                ctx.set_resource_group_name(group.to_owned());
+                let mut extras = Extras::multilevel_default();
+                extras.set_metadata(TaskMetadata::from_ctx(&ctx).to_vec());
+                let tx = tx.clone();
+                queue.push(TaskCell::new(
+                    async move { tx.send(group).unwrap() },
+                    extras,
+                ));
+            }
+            let mut ctx = ResourceControlContext::default();
+            ctx.set_resource_group_name(name.to_owned());
+            ctx.mut_penalty().total_cpu_time_ms = cpu_ms;
+            ctx.mut_penalty().write_bytes = bytes;
+            manager.consume_penalty(&ctx, "");
+            // Start the sole worker after charging, so both RGs are runnable
+            // at its first dispatch. At equal VT the default RG's ID wins.
+            let pool = YatpPoolBuilder::new(DefaultTicker::default())
+                .name_prefix("remote-penalty-test")
+                .thread_count(1, 1, 1)
+                .build_fair_pool(queue);
+            let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            pool.shutdown();
+            first
+        };
+        assert_eq!(first_dispatched("default", 0.0009, 0.9), "default");
+        assert_eq!(first_dispatched("default", 0.001, 0.0), "tenant");
+        // The master's wire lookup is case sensitive. Unknown names charge
+        // default, even when a lowercase version of the RG exists.
+        assert_eq!(first_dispatched("TENANT", 0.0, 1.0), "tenant");
+
+        manager
+            .get_config()
+            .update::<_, _, ()>(|cfg| {
+                cfg.enable_read_pool_remote_penalty = false;
+                Ok(())
+            })
+            .unwrap();
+        manager.refresh_cached_config();
+        let old_write_vt = write.resource_group(b"default").current_vt();
+        assert_eq!(first_dispatched("default", 0.002, 3.0), "default");
+        let tracker = write.resource_group(b"default");
+        assert_eq!(tracker.current_vt() - old_write_vt, 5 * tracker.weight);
     }
 
     #[test]
