@@ -504,8 +504,11 @@ fn calculate_compaction_score(
             // Rank admitted candidates by physical impact instead of version count.
             // Use MiB-sized units so the additive MVCC-read score remains useful.
             estimated_reclaimable_bytes as f64 / RECLAIMABLE_BYTES_PER_SCORE
-        } else if num_tombstones == 0 && num_discardable == 0 {
-            // Zero thresholds admit every Region; one with no garbage stays at zero.
+        } else if num_discardable == 0 {
+            // Tombstones only admit the Region here, and they can come from keys
+            // outside it in a shared SST. Like the version-count fallback, rank only
+            // by discardable versions, so a Region with none stays at zero. This also
+            // keeps clean Regions at zero when zero thresholds admit every Region.
             0.0
         } else if !missing_range_properties {
             // The Region's counts come from whole SSTs and may include keys outside
@@ -514,6 +517,9 @@ fn calculate_compaction_score(
             UNMEASURED_RECLAIMABLE_SCORE
         } else {
             // Keep candidates visible when old SSTs do not have range properties.
+            // Known limitation: one unmeasurable SST, such as a tombstone-only one,
+            // switches the whole Region to this fallback, and `num_discardable` still
+            // includes SST-wide counts from its measurable SSTs.
             num_discardable as f64 * ratio
         }
     };
@@ -1322,6 +1328,33 @@ mod tests {
         }
         assert_eq!(
             calculate_compaction_score(1, 0, 100, 0, false, 0, &config),
+            UNMEASURED_RECLAIMABLE_SCORE
+        );
+    }
+
+    #[test]
+    fn test_sst_wide_tombstones_alone_keep_zero_score_with_compaction_filter() {
+        let config = GcConfig::default();
+        assert!(config.enable_compaction_filter);
+
+        // 25 of 100 entries are tombstones and none are discardable versions. The
+        // tombstones can belong to keys outside the Region in a shared SST, but they
+        // still pass the default 20% admission gate. With no measured bytes, the
+        // Region must stay at zero instead of taking the one-byte score.
+        for missing_range_properties in [false, true] {
+            assert_eq!(
+                calculate_compaction_score(25, 0, 100, 0, missing_range_properties, 0, &config),
+                0.0
+            );
+        }
+        // Measured reclaimable bytes still rank the Region.
+        assert_eq!(
+            calculate_compaction_score(25, 0, 100, 1024 * 1024, false, 0, &config),
+            1.0
+        );
+        // One discardable version still gets the one-byte score.
+        assert_eq!(
+            calculate_compaction_score(25, 1, 100, 0, false, 0, &config),
             UNMEASURED_RECLAIMABLE_SCORE
         );
     }

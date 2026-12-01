@@ -144,8 +144,12 @@ High-risk service contracts:
   Region with range properties but no reclaimable bytes, such as one smaller
   than a range-properties sample, gets the base score of one reclaimable byte,
   so it stays a candidate but ranks below Regions with measured reclaimable
-  bytes. A Region with no tombstones or discardable versions scores zero, even
-  when zero thresholds admit it. When `mvcc-read-aware-enabled` is set, the final
+  bytes. A Region with no garbage scores zero, even when zero thresholds admit
+  it. With the compaction filter enabled, that includes a Region whose only
+  garbage is tombstones, which may come from keys outside it in a shared SST.
+  Known limitation: one unmeasurable SST, such as a tombstone-only SST, switches
+  the whole Region to the version-count fallback, which still uses the SST-wide
+  counts of its other SSTs. When `mvcc-read-aware-enabled` is set, the final
   score adds `mvcc_versions_scanned * mvcc-read-weight` to the base score and can
   raise it.
   The default byte threshold is 384 MiB, aligned with the default
