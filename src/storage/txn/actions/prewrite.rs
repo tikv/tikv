@@ -98,9 +98,8 @@ pub fn prewrite_with_generation<S: Snapshot>(
             Either::Left(lock) => {
                 if mutation.is_shared_lock
                     && (lock.primary != txn_props.primary
-                        || (!lock.is_pessimistic_lock()
-                            && !(lock.lock_type == LockType::Lock
-                                && !lock.for_update_ts.is_zero())))
+                        || !(lock.is_pessimistic_lock()
+                            || (lock.lock_type == LockType::Lock && !lock.for_update_ts.is_zero())))
                 {
                     return Err(ErrorInner::PessimisticLockNotFound {
                         start_ts: reader.start_ts,

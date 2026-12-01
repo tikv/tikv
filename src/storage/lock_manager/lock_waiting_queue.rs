@@ -485,6 +485,10 @@ impl<L: LockManager> LockWaitQueues<L> {
         Self::finish_shared_wait_retries(retry_entries);
     }
 
+    // Entries are already heap-boxed in `KeyLockWaitState`'s priority queue; keep
+    // collecting `Box<LockWaitEntry>` directly to avoid unboxing/moving large
+    // entries.
+    #[allow(clippy::vec_box)]
     fn pop_wait_entries(
         &self,
         state: &mut KeyLockWaitState,
@@ -500,6 +504,7 @@ impl<L: LockManager> LockWaitQueues<L> {
         debug_assert!(ignored.is_empty());
     }
 
+    #[allow(clippy::vec_box)]
     fn pop_upgrader_blocked_readers(
         &self,
         state: &mut KeyLockWaitState,
@@ -509,6 +514,7 @@ impl<L: LockManager> LockWaitQueues<L> {
         self.pop_wait_entries(state, readers, out);
     }
 
+    #[allow(clippy::vec_box)]
     fn finish_shared_wait_retries(retry_entries: Vec<Box<LockWaitEntry>>) {
         for entry in retry_entries {
             Self::finish_shared_wait(entry, SharedWaitWakeupKind::Retry);
@@ -1108,6 +1114,7 @@ impl<L: LockManager> LockWaitQueues<L> {
         self.expire_upgrade_reservation(&key, reservation_id);
     }
 
+    #[allow(clippy::vec_box)]
     fn take_upgrade_reservation_readers(
         &self,
         key: &Key,
@@ -1137,6 +1144,7 @@ impl<L: LockManager> LockWaitQueues<L> {
         Self::finish_shared_wait_retries(retry_entries);
     }
 
+    #[allow(clippy::vec_box)]
     fn release_upgrade_reservations_collecting_retries(
         &self,
         reservations: &[(Key, u64)],

@@ -12348,7 +12348,7 @@ mod tests {
         );
 
         // R1 must stay blocked during T1's reservation window.
-        assert!(r1_rx.recv_timeout(Duration::from_millis(40)).is_err());
+        r1_rx.recv_timeout(Duration::from_millis(40)).unwrap_err();
 
         // A fresh NOWAIT reader R2 (40) must NOT overtake T1's reservation.
         let (r2_cb, r2_f) = paired_future_callback();
@@ -12366,7 +12366,7 @@ mod tests {
             )
             .unwrap();
         wait_for_lock_waiters(&lock_mgr, 3);
-        assert!(r3_rx.recv_timeout(Duration::from_millis(40)).is_err());
+        r3_rx.recv_timeout(Duration::from_millis(40)).unwrap_err();
 
         // T1 retries its upgrade and completes S -> X cleanly.
         let (up2_cb, up2_f) = paired_future_callback();
@@ -12382,8 +12382,8 @@ mod tests {
         assert_eq!(lock.shared_lock_upgrade_ts, 10.into());
 
         // Both queued readers stay waiting on T1's exclusive lock until T1 releases it.
-        assert!(r1_rx.recv_timeout(Duration::from_millis(40)).is_err());
-        assert!(r3_rx.recv_timeout(Duration::from_millis(40)).is_err());
+        r1_rx.recv_timeout(Duration::from_millis(40)).unwrap_err();
+        r3_rx.recv_timeout(Duration::from_millis(40)).unwrap_err();
 
         // Once T1 rolls back its exclusive lock, R1 and R3 wake as a shared group.
         let (rb1_cb, rb1_f) = paired_future_callback();
@@ -13281,7 +13281,7 @@ mod tests {
         assert!(matches!(res.0[0], PessimisticLockKeyResult::Value(None)));
 
         // T1 still holds X, so W3 (30) must NOT receive a spurious PessimisticRetry.
-        assert!(w3_rx.recv_timeout(Duration::from_millis(80)).is_err());
+        w3_rx.recv_timeout(Duration::from_millis(80)).unwrap_err();
     }
 
     #[test]
@@ -13432,7 +13432,7 @@ mod tests {
             .sched_txn_command(request(40, true).lock_wait_timeout(None), r2_cb)
             .unwrap();
         assert!(extract_key_error(&block_on(r2_f).unwrap().unwrap().unwrap_err()).has_locked());
-        assert!(r1_rx.recv_timeout(Duration::from_millis(40)).is_err());
+        r1_rx.recv_timeout(Duration::from_millis(40)).unwrap_err();
     }
 
     #[test]
