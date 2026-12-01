@@ -933,6 +933,7 @@ fn test_serde_custom_tikv_config() {
         bg_write_io_floor: ReadableSize::mb(10),
         bg_egress_limit: ReadableSize::mb(50),
         enable_fair_scheduling: false,
+        enable_read_pool_remote_penalty: false,
         enable_read_admission_control: false,
         enable_write_admission_control: false,
         historical_usage_window_mins: 15,

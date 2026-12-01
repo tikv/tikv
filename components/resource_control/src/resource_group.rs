@@ -24,6 +24,7 @@ use tikv_util::{
     config::VersionTrack,
     info,
     resource_control::{DEFAULT_RESOURCE_GROUP_NAME, TaskMetadata, TaskPriority},
+    thread_name_prefix::UNIFIED_READ_POOL_THREAD,
     time::Instant,
 };
 use yatp::queue::priority::TaskPriorityProvider;
@@ -475,6 +476,8 @@ pub struct ResourceGroupManager {
     read_pool_cpu_pressure: AtomicU64,
     // `Config::request_base_cost_micros`, mirrored out of the config lock.
     request_base_cost_micros: AtomicU64,
+    // Read on the RPC path and refreshed with the other cached settings.
+    enable_read_pool_remote_penalty: AtomicBool,
     // `reports_noisy_groups`'s gate, off the config lock: asked per request.
     reports_noisy_groups: AtomicBool,
     // `protects_reads`'s gate, likewise: asked on every busy-threshold check.
@@ -599,6 +602,7 @@ impl ResourceGroupManager {
         // 2 buckets per minute (30s each), as the per-group trackers use.
         let num_buckets = (config.historical_usage_window_mins.max(2) as usize) * 2;
         let request_base_cost_micros = config.request_base_cost_micros;
+        let enable_read_pool_remote_penalty = config.enable_read_pool_remote_penalty;
         let reports_noisy_groups = config.reports_noisy_groups();
         let protects_reads = config.protects_reads();
         let manager = Self {
@@ -616,6 +620,7 @@ impl ResourceGroupManager {
             bg_cpu_at_floor: AtomicBool::new(false),
             read_pool_cpu_pressure: AtomicU64::new(0.0f64.to_bits()),
             request_base_cost_micros: AtomicU64::new(request_base_cost_micros),
+            enable_read_pool_remote_penalty: AtomicBool::new(enable_read_pool_remote_penalty),
             reports_noisy_groups: AtomicBool::new(reports_noisy_groups),
             protects_reads: AtomicBool::new(protects_reads),
             read_pool_cpu_tracker: Mutex::new(RuTracker::new(start_secs, num_buckets)),
@@ -798,6 +803,14 @@ impl ResourceGroupManager {
 
     pub fn consume_penalty(&self, ctx: &ResourceControlContext, request_source: &str) {
         for controller in self.registry.read().iter() {
+            // A zero delta keeps the same RG lookup and accounting path in both modes.
+            let penalty = if controller.is_unified_read_pool
+                && !self.enable_read_pool_remote_penalty.load(Ordering::Relaxed)
+            {
+                Default::default()
+            } else {
+                ctx.get_penalty()
+            };
             // FIXME: Should consume CPU time for read controller and write bytes for write
             // controller, once CPU process time of scheduler worker is tracked. Currently,
             // we consume write bytes for read controller as the
@@ -805,12 +818,12 @@ impl ResourceGroupManager {
             controller.consume(
                 ctx.resource_group_name.as_bytes(),
                 ResourceConsumeType::CpuTime(Duration::from_nanos(
-                    (ctx.get_penalty().total_cpu_time_ms * 1_000_000.0) as u64,
+                    (penalty.total_cpu_time_ms * 1_000_000.0) as u64,
                 )),
             );
             controller.consume(
                 ctx.resource_group_name.as_bytes(),
-                ResourceConsumeType::IoBytes(ctx.get_penalty().write_bytes as u64),
+                ResourceConsumeType::IoBytes(penalty.write_bytes as u64),
             );
         }
         // The one place that runs once per request, before admission control.
@@ -867,6 +880,8 @@ impl ResourceGroupManager {
         let config = self.config.value();
         self.request_base_cost_micros
             .store(config.request_base_cost_micros, Ordering::Relaxed);
+        self.enable_read_pool_remote_penalty
+            .store(config.enable_read_pool_remote_penalty, Ordering::Relaxed);
         self.reports_noisy_groups
             .store(config.reports_noisy_groups(), Ordering::Relaxed);
         self.protects_reads
@@ -1562,9 +1577,7 @@ impl ResourceGroup {
 }
 
 pub struct ResourceController {
-    // resource controller name is not used currently.
-    #[allow(dead_code)]
-    name: String,
+    is_unified_read_pool: bool,
     // We handle the priority differently between read and write request:
     // 1. the priority factor is calculated based on read/write RU settings.
     // 2. for read request, we increase a constant virtual time delta at each `get_priority` call
@@ -1601,7 +1614,7 @@ unsafe impl Sync for ResourceController {}
 impl ResourceController {
     fn new(name: String, is_read: bool, config: Arc<VersionTrack<Config>>) -> Self {
         Self {
-            name,
+            is_unified_read_pool: name == UNIFIED_READ_POOL_THREAD,
             is_read,
             resource_consumptions: RwLock::new(HashMap::default()),
             last_min_vt: AtomicU64::new(0),
@@ -4977,6 +4990,65 @@ pub(crate) mod tests {
             .0
             .current_bucket
             .load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn test_read_pool_remote_penalty_config() {
+        use online_config::{ConfigChange, ConfigManager, ConfigValue};
+
+        use crate::config::ResourceContrlCfgMgr;
+
+        assert!(Config::default().enable_read_pool_remote_penalty);
+        let mgr = ResourceGroupManager::new(Config {
+            enable_read_pool_remote_penalty: false,
+            ..Config::default()
+        });
+        let mut config_mgr = ResourceContrlCfgMgr::new(mgr.get_config().clone());
+        let read_pool = mgr.derive_controller(UNIFIED_READ_POOL_THREAD.into(), true);
+        // The transaction scheduler also passes is_read = true.
+        let scheduler = mgr.derive_controller("scheduler-worker-pool".into(), true);
+        let group = b"tenant";
+        mgr.add_resource_group(new_resource_group_ru(
+            "tenant".into(),
+            1000,
+            MEDIUM_PRIORITY,
+        ));
+
+        let mut ctx = ResourceControlContext::default();
+        ctx.resource_group_name = "tenant".into();
+        ctx.mut_penalty().total_cpu_time_ms = 1.5;
+        ctx.mut_penalty().write_bytes = 200.0;
+        let weight = read_pool.resource_group(group).weight;
+        let remote_vt = (1500 + 200) * weight;
+        let check_charge = |expected_remote_vt| {
+            let read_vt = read_pool.resource_group(group).current_vt();
+            let scheduler_vt = scheduler.resource_group(group).current_vt();
+            read_pool.consume(
+                group,
+                ResourceConsumeType::CpuTime(Duration::from_micros(10)),
+            );
+            mgr.consume_penalty(&ctx, "");
+            assert_eq!(
+                read_pool.resource_group(group).current_vt() - read_vt,
+                10 * weight + expected_remote_vt
+            );
+            assert_eq!(
+                scheduler.resource_group(group).current_vt() - scheduler_vt,
+                remote_vt
+            );
+        };
+
+        check_charge(0);
+        for enabled in [true, false] {
+            let mut change = ConfigChange::new();
+            change.insert(
+                "enable_read_pool_remote_penalty".into(),
+                ConfigValue::Bool(enabled),
+            );
+            config_mgr.dispatch(change).unwrap();
+            mgr.refresh_cached_config();
+            check_charge(if enabled { remote_vt } else { 0 });
+        }
     }
 
     /// The arrival cost is read from a cache, which has to track the config.
