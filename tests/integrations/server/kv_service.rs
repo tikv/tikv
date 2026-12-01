@@ -3057,6 +3057,66 @@ fn test_mvcc_scan_memory_and_cf_locks() {
     assert_eq!(scan_lock_resp.locks.len(), 0);
 }
 
+#[test]
+fn test_tso_lease_confirms_empty_pessimistic_rollback_scan() {
+    use std::sync::atomic::Ordering;
+
+    use raftstore::store::{CasualMessage, transport::CasualRouter};
+    use tikv_util::config::ReadableDuration;
+
+    let (mut cluster, client, ctx) = must_new_cluster_with_cfg_and_kv_client_mul(3, |cluster| {
+        cluster.cfg.raft_store.enable_tso_lease = true;
+        cluster.cfg.raft_store.hibernate_regions = false;
+        cluster.cfg.raft_store.check_leader_lease_interval = ReadableDuration::hours(1);
+        cluster.pd_client.disable_default_operator();
+    });
+    cluster.must_put(b"k", b"v");
+    let store_id = ctx.get_peer().store_id;
+    let ts = get_tso(&cluster.pd_client);
+    must_kv_pessimistic_lock(&client, ctx.clone(), b"k1".to_vec(), ts);
+    must_kv_pessimistic_lock(&client, ctx.clone(), b"k2".to_vec(), ts);
+
+    let cm = cluster.sim.rl().get_concurrency_manager(store_id);
+    cm.set_max_ts_limit(get_tso(&cluster.pd_client).into());
+    let active = cluster.store_metas[&store_id].lock().unwrap().readers[&ctx.region_id]
+        .tso_read_bound
+        .clone()
+        .unwrap();
+    CasualRouter::send(
+        &cluster.get_router(store_id).unwrap(),
+        ctx.region_id,
+        CasualMessage::RenewLease,
+    )
+    .unwrap();
+    test_util::eventually(Duration::from_millis(10), Duration::from_secs(5), || {
+        active.load(Ordering::Acquire) != 0
+    });
+
+    // The first scan finds both keys and removes their locks through Raft.
+    must_kv_pessimistic_rollback_with_scan_first(&client, ctx.clone(), ts, ts);
+    let reads = LeaseReadFilter::default();
+    cluster.add_send_filter_on_node(store_id, Box::new(reads.clone()));
+    must_lock_cnt(
+        &client,
+        ctx.clone(),
+        ts,
+        b"k1",
+        b"k3",
+        Op::PessimisticLock,
+        0,
+        100,
+    );
+
+    // The same request now completes directly from an empty scan. Observe a
+    // new ReadIndex for this RPC with the lease still active.
+    let before = reads.ctx.rl().len();
+    must_kv_pessimistic_rollback_with_scan_first(&client, ctx, ts, ts);
+    assert!(
+        reads.ctx.rl().len() > before,
+        "empty rollback skipped quorum confirmation"
+    );
+}
+
 #[test_case(test_raftstore::must_new_and_configure_cluster)]
 #[test_case(test_raftstore_v2::must_new_and_configure_cluster)]
 fn test_pessimistic_rollback_with_read_first() {

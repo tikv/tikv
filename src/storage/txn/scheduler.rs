@@ -1456,9 +1456,12 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                 .get(tag)
                 .observe((sched_details.block_read_nanos as f64) / 1_000_000_000f64);
         }
-        // GC can advance its safe point on an empty resolve. A different peer
-        // may have served the preceding ScanLock.
-        if let (ProcessResult::Res, Some(ctx)) = (&pr, confirm_empty) {
+        // An empty GC resolve or region-wide pessimistic rollback tells the
+        // caller it can skip this region. A nonempty scan passes its term to
+        // the write command, which confirms the result.
+        if let (ProcessResult::Res | ProcessResult::MultiRes { .. }, Some(ctx)) =
+            (&pr, confirm_empty)
+        {
             if let Err(err) = Self::confirm_preparation(ctx).await {
                 pr = ProcessResult::Failed { err: err.into() };
             }
@@ -2974,6 +2977,10 @@ mod tests {
             (
                 TypedCommand::from(kvrpcpb::ResolveLockRequest::default()).cmd,
                 LocalLeader,
+            ),
+            (
+                TypedCommand::from(kvrpcpb::PessimisticRollbackRequest::default()).cmd,
+                ConfirmWithoutWrite,
             ),
             (
                 TypedCommand::from(kvrpcpb::FlashbackToVersionRequest::default()).cmd,

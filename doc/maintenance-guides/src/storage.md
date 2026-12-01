@@ -138,6 +138,9 @@ High-risk contracts:
 
 - Command callbacks must complete exactly once with the correct error/result
   semantics.
+- With TSO lease enabled, a region-wide pessimistic rollback that scans a
+  local snapshot must confirm the snapshot term before reporting an empty
+  scan as success. A nonempty scan carries that term into the rollback write.
 - Lock-wait requeueing must check cancellation while holding the queue shard
   lock, but release that lock before waiting for a cancellation error or
   invoking a callback. The cancellation sender needs the same shard lock.
