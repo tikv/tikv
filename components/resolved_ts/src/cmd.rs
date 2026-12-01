@@ -89,83 +89,68 @@ impl ChangeLog {
                 lock,
                 mut default,
             } = row;
-            if !writes.is_empty() {
-                let mut emitted_write = false;
-                let mut filtered_write = false;
-                for write_op in writes {
-                    let (mut commit_ts, write) = write_op.into_put();
-                    if let Some(write) = decode_write(key.as_encoded(), &write, true) {
-                        emitted_write = true;
-                        let Write {
-                            short_value,
-                            start_ts,
-                            write_type,
-                            ..
-                        } = write;
-                        let value = default.take().map_or(short_value, |v| Some(v.into_put().1));
-                        if is_one_pc {
-                            out.push(ChangeRow::OnePc {
-                                commit_ts: commit_ts.unwrap_or_default(),
-                                write_type,
-                                value,
-                                key: key.clone(),
-                            });
-                        } else {
-                            if write.write_type == WriteType::Rollback {
-                                commit_ts = None;
-                            }
-                            out.push(ChangeRow::Commit {
-                                key: key.clone(),
-                                commit_ts,
-                                start_ts: Some(start_ts),
-                                write_type,
-                            });
-                        }
+            let has_writes = !writes.is_empty();
+            let mut filtered_write = false;
+            let mut key = Some(key);
+            let lock_is_put = matches!(lock, Some(KeyOp::Put(..)));
+            let lock_is_delete = matches!(lock, Some(KeyOp::Delete));
+
+            let mut emit_write = |write_op: KeyOp, is_last: bool| {
+                let (mut commit_ts, write) = write_op.into_put();
+                let k = key.as_ref().unwrap();
+                if let Some(write) = decode_write(k.as_encoded(), &write, true) {
+                    let Write {
+                        short_value,
+                        start_ts,
+                        write_type,
+                        ..
+                    } = write;
+                    let value = default.take().map_or(short_value, |v| Some(v.into_put().1));
+                    let need_key_later =
+                        !is_last || lock_is_put || (!is_one_pc && filtered_write && lock_is_delete);
+                    let row_key = if need_key_later {
+                        k.clone()
                     } else {
-                        filtered_write = true;
-                    }
-                }
-                match lock {
-                    Some(KeyOp::Put(_, lock_val)) => {
-                        if let Some(lock) = decode_lock(key.as_encoded(), &lock_val) {
-                            let Lock {
-                                short_value,
-                                ts,
-                                lock_type,
-                                generation,
-                                ..
-                            } = lock;
-                            let value =
-                                default.take().map_or(short_value, |v| Some(v.into_put().1));
-                            out.push(ChangeRow::Prewrite {
-                                key,
-                                start_ts: ts,
-                                lock_type,
-                                value,
-                                generation,
-                            });
+                        key.take().unwrap()
+                    };
+                    if is_one_pc {
+                        out.push(ChangeRow::OnePc {
+                            commit_ts: commit_ts.unwrap_or_default(),
+                            write_type,
+                            value,
+                            key: row_key,
+                        });
+                    } else {
+                        if write_type == WriteType::Rollback {
+                            commit_ts = None;
                         }
-                    }
-                    Some(KeyOp::Delete) if !is_one_pc && (!emitted_write || filtered_write) => {
-                        // A final CF_LOCK delete guarantees no physical lock remains on this
-                        // key. When a write record was filtered out (such as an overlapped
-                        // rollback rewriting an older write with gc_fence, or a lock-only
-                        // commit), emit an authoritative unlock so the resolver does not
-                        // keep a stale lock pinned.
                         out.push(ChangeRow::Commit {
-                            key,
-                            commit_ts: None,
-                            start_ts: None,
-                            write_type: WriteType::Rollback,
+                            key: row_key,
+                            commit_ts,
+                            start_ts: Some(start_ts),
+                            write_type,
                         });
                     }
-                    _ => {}
+                } else {
+                    filtered_write = true;
                 }
-                continue;
+            };
+
+            match writes {
+                WriteOps::Empty => {}
+                WriteOps::Single(write_op) => emit_write(write_op, true),
+                WriteOps::Multiple(ops) => {
+                    let last = ops.len() - 1;
+                    for (i, write_op) in ops.into_iter().enumerate() {
+                        emit_write(write_op, i == last);
+                    }
+                }
             }
-            match (lock, default) {
-                (Some(KeyOp::Put(_, lock)), default) => {
-                    if let Some(lock) = decode_lock(key.as_encoded(), &lock) {
+
+            match lock {
+                Some(KeyOp::Put(_, lock_val)) => {
+                    let key = key.unwrap();
+                    if let Some(lock) = decode_lock(key.as_encoded(), &lock_val) {
                         let Lock {
                             short_value,
                             ts,
@@ -173,7 +158,7 @@ impl ChangeLog {
                             generation,
                             ..
                         } = lock;
-                        let value = default.map_or(short_value, |v| Some(v.into_put().1));
+                        let value = default.take().map_or(short_value, |v| Some(v.into_put().1));
                         out.push(ChangeRow::Prewrite {
                             key,
                             start_ts: ts,
@@ -183,13 +168,21 @@ impl ChangeLog {
                         });
                     }
                 }
-                (Some(KeyOp::Delete), _) => out.push(ChangeRow::Commit {
-                    key,
-                    commit_ts: None,
-                    start_ts: None,
-                    write_type: WriteType::Rollback,
-                }),
-                other => panic!("unexpected row pattern {:?}", other),
+                Some(KeyOp::Delete) if !has_writes || (!is_one_pc && filtered_write) => {
+                    // A final CF_LOCK delete guarantees no physical lock remains on this
+                    // key. When there were no writes or a write record was filtered out
+                    // (such as an overlapped rollback rewriting an older write with
+                    // gc_fence, or a lock-only commit), emit an authoritative unlock so
+                    // the resolver does not keep a stale lock pinned.
+                    out.push(ChangeRow::Commit {
+                        key: key.unwrap(),
+                        commit_ts: None,
+                        start_ts: None,
+                        write_type: WriteType::Rollback,
+                    });
+                }
+                Some(KeyOp::Delete) | None if has_writes => {}
+                other => panic!("unexpected row pattern {:?}", (other, default)),
             }
         }
         out
@@ -278,8 +271,33 @@ impl KeyOp {
 }
 
 #[derive(Default, Debug)]
+enum WriteOps {
+    #[default]
+    Empty,
+    Single(KeyOp),
+    Multiple(Vec<KeyOp>),
+}
+
+impl WriteOps {
+    fn push(&mut self, op: KeyOp) {
+        match std::mem::take(self) {
+            WriteOps::Empty => *self = WriteOps::Single(op),
+            WriteOps::Single(first) => *self = WriteOps::Multiple(vec![first, op]),
+            WriteOps::Multiple(mut ops) => {
+                ops.push(op);
+                *self = WriteOps::Multiple(ops);
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, WriteOps::Empty)
+    }
+}
+
+#[derive(Default, Debug)]
 struct RowChange {
-    writes: Vec<KeyOp>,
+    writes: WriteOps,
     lock: Option<KeyOp>,
     default: Option<KeyOp>,
 }

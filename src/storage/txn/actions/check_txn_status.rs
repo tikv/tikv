@@ -338,54 +338,45 @@ pub fn check_txn_status_missing_lock(
     action: MissingLockAction,
     resolving_pessimistic_lock: bool,
 ) -> Result<TxnStatus> {
-    MVCC_CHECK_TXN_STATUS_COUNTER_VEC.get_commit_info.inc();
+    let overlapped_write = match read_txn_status(reader, &primary_key)? {
+        ControlFlow::Break(status) => return Ok(status),
+        ControlFlow::Continue(overlapped_write) => overlapped_write,
+    };
 
-    match reader.get_txn_commit_record(&primary_key)? {
-        TxnCommitRecord::SingleRecord { commit_ts, write } => {
-            if write.write_type == WriteType::Rollback {
-                Ok(TxnStatus::RolledBack)
-            } else {
-                Ok(TxnStatus::committed(commit_ts))
-            }
+    if MissingLockAction::ReturnError == action {
+        return Err(ErrorInner::TxnNotFound {
+            start_ts: reader.start_ts,
+            key: primary_key.into_raw()?,
         }
-        TxnCommitRecord::OverlappedRollback { .. } => Ok(TxnStatus::RolledBack),
-        TxnCommitRecord::None { overlapped_write } => {
-            if MissingLockAction::ReturnError == action {
-                return Err(ErrorInner::TxnNotFound {
-                    start_ts: reader.start_ts,
-                    key: primary_key.into_raw()?,
-                }
-                .into());
-            }
-            if resolving_pessimistic_lock {
-                return Ok(TxnStatus::LockNotExistDoNothing);
-            }
-
-            let ts = reader.start_ts;
-
-            // collapse previous rollback if exist.
-            if action.collapse_rollback() {
-                collapse_prev_rollback(txn, reader, &primary_key)?;
-            }
-
-            if let (Some(l), None) = (mismatch_lock, overlapped_write.as_ref()) {
-                txn.mark_rollback_on_mismatching_lock(
-                    &primary_key,
-                    l,
-                    action == MissingLockAction::ProtectedRollback,
-                );
-            }
-
-            // Insert a Rollback to Write CF in case that a stale prewrite
-            // command is received after a cleanup command.
-            if let Some(write) = action.construct_write(ts, overlapped_write) {
-                txn.put_write(primary_key, ts, write.as_ref().to_bytes());
-            }
-            MVCC_CHECK_TXN_STATUS_COUNTER_VEC.rollback.inc();
-
-            Ok(TxnStatus::LockNotExist)
-        }
+        .into());
     }
+    if resolving_pessimistic_lock {
+        return Ok(TxnStatus::LockNotExistDoNothing);
+    }
+
+    let ts = reader.start_ts;
+
+    // collapse previous rollback if exist.
+    if action.collapse_rollback() {
+        collapse_prev_rollback(txn, reader, &primary_key)?;
+    }
+
+    if let (Some(l), None) = (mismatch_lock, overlapped_write.as_ref()) {
+        txn.mark_rollback_on_mismatching_lock(
+            &primary_key,
+            l,
+            action == MissingLockAction::ProtectedRollback,
+        );
+    }
+
+    // Insert a Rollback to Write CF in case that a stale prewrite
+    // command is received after a cleanup command.
+    if let Some(write) = action.construct_write(ts, overlapped_write) {
+        txn.put_write(primary_key, ts, write.as_ref().to_bytes());
+    }
+    MVCC_CHECK_TXN_STATUS_COUNTER_VEC.rollback.inc();
+
+    Ok(TxnStatus::LockNotExist)
 }
 
 pub fn rollback_lock(
@@ -465,7 +456,7 @@ pub fn rollback_shared_lock(
         }
     };
 
-    rollback_shared_member_record(txn, reader, &key, &lock, collapse_rollback)?;
+    rollback_shared_member_record(txn, reader, &key, &lock, collapse_rollback, false)?;
     Ok(persist_remaining_shared_locks(txn, key, &shared_locks))
 }
 
@@ -488,12 +479,16 @@ pub(super) fn rollback_shared_member_record(
     key: &Key,
     lock: &Lock,
     collapse_rollback: bool,
+    ignore_committed_pessimistic: bool,
 ) -> Result<()> {
     let overlapped_write = match reader.get_txn_commit_record(key)? {
         TxnCommitRecord::None { overlapped_write } => overlapped_write,
         TxnCommitRecord::SingleRecord { write, commit_ts }
             if write.write_type != WriteType::Rollback =>
         {
+            if ignore_committed_pessimistic && lock.is_pessimistic_lock() {
+                return Ok(());
+            }
             panic!(
                 "txn record found but not expected: {:?} {} {:?} {:?} [region_id={}]",
                 write,

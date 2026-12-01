@@ -812,6 +812,112 @@ fn test_flashback_shared_holders() {
     wait_for_observer(applied);
 }
 
+#[test]
+fn test_flashback_shared_holders_tight_raft_entry_limit() {
+    use tikv_util::config::ReadableSize;
+    use txn_types::Write;
+
+    let raft_limit = 64 * 1024;
+    let (cluster, client, ctx) = must_new_cluster_with_cfg_and_kv_client_mul(1, |cluster| {
+        cluster.cfg.raft_store.raft_entry_max_size = ReadableSize(raft_limit as u64);
+    });
+    let store = ctx.get_peer().get_store_id();
+
+    let mut ts = 0;
+    write_and_read_key(&client, &ctx, &mut ts, b"b".to_vec(), b"old".to_vec());
+    let version = ts;
+    write_and_read_key(&client, &ctx, &mut ts, b"b".to_vec(), b"new".to_vec());
+
+    // Long secondary key (> primary) so removing 1 holder saves fewer bytes than
+    // adding 1 CF_WRITE rollback record, pushing a combined rewrite past 64 KiB.
+    let secondary_key = vec![b's'; 4096];
+    let primary_key = vec![b'p'; 1024];
+    let count = 55u64;
+    let base_ts = ts + 10;
+    for i in 0..count {
+        let start_ts = base_ts + i;
+        let mut req = PessimisticLockRequest::default();
+        req.set_context(ctx.clone());
+        let mut mutation = Mutation::default();
+        mutation.set_op(Op::SharedPessimisticLock);
+        mutation.set_key(secondary_key.clone());
+        req.set_mutations(vec![mutation].into());
+        req.primary_lock = primary_key.clone();
+        req.start_version = start_ts;
+        req.for_update_ts = start_ts;
+        req.lock_ttl = 3000;
+        let resp = client.kv_pessimistic_lock(&req).unwrap();
+        assert!(!resp.has_region_error(), "{:?}", resp.get_region_error());
+        assert!(resp.errors.is_empty(), "{:?}", resp.get_errors());
+    }
+
+    let engine = cluster.get_engine(store);
+    let encoded_key = Key::from_raw(&secondary_key);
+    let lock_val = engine
+        .get_value_cf(CF_LOCK, &keys::data_key(encoded_key.as_encoded()))
+        .unwrap()
+        .expect("shared lock should exist");
+    let initial_lock_size = CF_LOCK.len() + encoded_key.as_encoded().len() + lock_val.len();
+    let one_rollback_size = CF_WRITE.len()
+        + encoded_key
+            .clone()
+            .append_ts(base_ts.into())
+            .as_encoded()
+            .len()
+        + Write::new_rollback(base_ts.into(), false)
+            .as_ref()
+            .to_bytes()
+            .len();
+    let avg_member_size = lock_val.len() / count as usize;
+    assert!(initial_lock_size < raft_limit);
+    assert!(
+        initial_lock_size - avg_member_size + one_rollback_size > raft_limit,
+        "expected combined single-pass rewrite ({}) to exceed raft limit ({})",
+        initial_lock_size - avg_member_size + one_rollback_size,
+        raft_limit
+    );
+
+    let flashback_start_ts = base_ts + count + 10;
+    let flashback_commit_ts = flashback_start_ts + 1;
+    let mut req = PrepareFlashbackToVersionRequest::default();
+    req.set_context(ctx.clone());
+    req.set_start_key(b"a".to_vec());
+    req.set_end_key(b"z".to_vec());
+    req.set_version(version);
+    req.set_start_ts(flashback_start_ts);
+    let resp = client.kv_prepare_flashback_to_version(&req).unwrap();
+    assert!(
+        !resp.has_region_error() && resp.get_error().is_empty(),
+        "{:?}",
+        resp
+    );
+
+    must_get_cf_none(&engine, CF_LOCK, encoded_key.as_encoded());
+    let last_ts = base_ts + count - 1;
+    must_get_cf_equal(
+        &engine,
+        CF_WRITE,
+        encoded_key.append_ts(last_ts.into()).as_encoded(),
+        &Write::new_rollback(last_ts.into(), false)
+            .as_ref()
+            .to_bytes(),
+    );
+    must_finish_flashback(
+        &client,
+        ctx.clone(),
+        version,
+        flashback_start_ts,
+        flashback_commit_ts,
+    );
+    must_kv_read_equal(
+        &client,
+        ctx,
+        b"b".to_vec(),
+        b"old".to_vec(),
+        flashback_commit_ts + 1,
+    );
+}
+
 #[test_case(test_raftstore::must_new_cluster_and_kv_client)]
 #[test_case(test_raftstore_v2::must_new_cluster_and_kv_client)]
 fn test_mvcc_flashback_block_rw() {
