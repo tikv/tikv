@@ -154,8 +154,9 @@ impl<EK: KvEngine, ER: RaftEngine, T> StoreContext<EK, ER, T> {
         if self.cfg.allow_unsafe_vote_after_start {
             return None;
         }
-        let current_time = *self.current_time.get_or_insert_with(monotonic_raw_now);
-        take_unsafe_vote_remain(&mut self.unsafe_vote_deadline, current_time)
+        take_unsafe_vote_remain(&mut self.unsafe_vote_deadline, || {
+            *self.current_time.get_or_insert_with(monotonic_raw_now)
+        })
     }
 }
 
