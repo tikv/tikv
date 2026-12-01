@@ -133,32 +133,30 @@ Hot contracts to review carefully:
 
 `ResourceGroupManager` implements `tikv_util::yatp_pool::fair_queue::GroupProvider`.
 The provider returns an `Arc<GroupPolicy>` containing canonical name, identity,
-configured priority, positive weight, and retirement state. It does not read or
-mutate scheduling VT. The fair queue owns each group queue's committed VT,
-reservations and idle placement, plus RG task history and the shared CPU gate.
+configured priority, positive weight, and retirement state. The fair queue
+owns scheduling VT and the pool-wide CPU gate.
 
-`GroupState` stores one RG's shared policy, task history and admission count.
-`GroupQueue`, identified by `QueueKey = (priority, resource_group_id)`, stores
-one priority's queued tasks, VT, reservations and active dispatch count.
-`group_states` and `group_queues` index these separately. Each `GroupQueue`
-contains `TaskQueues` in its `task_queues` field: the three task subqueues,
-with FIFO ordering, level selection and targeted removal. This follows the
-organization of CSE's `KeyspaceInnerQueue` and `KeyspaceTaskQueues` while
-keeping RG history shared across priorities. `FairTaskCell` wraps the original
-YATP task cell and its task record, matching CSE's `KeyspaceFairTaskCell`.
+`State::groups` stores one `GroupState` per RG generation. All priorities in
+the group share its committed VT, outstanding reservations, active dispatch
+count, live admission count, and task history. A request priority override
+selects its queue while preserving the group's accumulated service.
+Each business priority has its own lazily allocated `TaskQueues`, a three-level
+MLFQ with FIFO ordering within each level. `QueueKey = (priority, group_id)`
+identifies this queue for task lookup and cancellation. `FairTaskCell` wraps
+the YATP task cell and its task record.
 
 Read the implementation under `components/tikv_util/src/yatp_pool/fair_queue/`
 in this order:
 
 - `mod.rs`: public interfaces and the YATP push/pop adapter.
 - `scheduler.rs`: locked state transitions, VT, capacity and ready indexes.
-- `task_queues.rs`: `TaskQueues` orders tasks within a `GroupQueue`;
+- `task_queues.rs`: `TaskQueues` orders tasks within one RG and business priority;
   task history stays with the resource group's `TaskLevelManager`.
 - `task.rs`: TaskRecord, permit, future slot and cancellation ownership.
 - `execution.rs`: TLS dispatch context, per-poll accounting and checkpoints.
 - `cpu_budget.rs`: the independently locked CPU bucket and retry decisions.
 
-`GroupState`, `GroupQueue` and `State` are private to the scheduler. White-box
+`GroupState` and `State` are private to the scheduler. White-box
 scheduling and lifecycle regressions live in the inline `#[cfg(test)] mod tests`
 at the end of `scheduler.rs`. This child module can inspect the ledger without
 exposing fields to production callers.
@@ -174,7 +172,7 @@ CPU checkpoint timing in `execution.rs`, and refill/credit limits in
 `cpu_budget.rs`. Equal durations with different purposes remain independent.
 Comments should state units, ownership and concurrency constraints.
 
-VT amounts use the `_vt` suffix; `committed_index` is an ordered group queue index.
+VT amounts use the `_vt` suffix.
 `PollChargeGuard` settles one poll on drop, while `needs_settlement` also
 covers the pre-poll fallback. The adapter's `drain` calls `close_and_drain`,
 which permanently closes the scheduler to further enqueues.
@@ -229,13 +227,20 @@ Read admission and accounting:
   `Pending` with a 1ms retry, while `has_ready_task` still signals queued work
   to the current runner for preemption. Online growth retains YATP's wake
   behavior: new submissions or worker turnover activate the additional threads.
-- A ready `BTreeSet` indexes current committed-plus-reserved VT per nonempty
-  priority group queue. Selection and the initial precharge share one scheduler
-  critical section. A separate committed index advances each priority's
-  monotonic reference; the new queue does not use periodic legacy VT calibration.
-- RG generations share live capacity and task-id history across their priority
-  group queues. The internal scheduler task ID identifies one live task for lookup and
-  cancellation; it is distinct from the reusable MLFQ history task ID.
+- Dispatch picks the highest runnable business priority, then the group with
+  the lowest committed-plus-reserved VT at that priority. Each nonempty
+  `(priority, group_id)` has a ready-index entry. Selecting a task and reserving
+  its slice update every runnable priority of that group under one lock, so the
+  next worker sees the reservation even if it selects a different priority.
+  Lower-priority work remains visible to eviction when its group also has
+  queued higher-priority work.
+- Each priority tracks a monotonic placement floor from committed service.
+  A new arrival raises its group's committed VT to at least that floor only
+  when the whole group has no queued work or active dispatch and the task is
+  not a continuation. Precharges are refundable and do not advance the floor.
+- The internal scheduler task ID identifies one live task for lookup and
+  cancellation. The reusable MLFQ history task ID tracks accumulated task time
+  across priorities of the same group.
 - CPU ratio, per-RG base capacity, precharge, and time slice are startup
   settings. Global capacity follows configured workers times tasks per worker;
   online changes update the queue shared by existing handles.

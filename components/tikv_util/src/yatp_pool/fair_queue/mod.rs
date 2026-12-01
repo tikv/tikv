@@ -1,10 +1,11 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! Strict business priority, weighted group scheduling and per-group MLFQ.
+//! Strict business priority and weighted scheduling across resource groups.
 //!
 //! A dispatch first chooses the highest business priority with queued work,
-//! then the group with the least committed + reserved VT within that priority,
-//! and finally an MLFQ task in that group queue.
+//! then the eligible group with the least committed + reserved VT. Every
+//! priority of a group shares that VT. The selected group's MLFQ for the
+//! chosen priority supplies the task.
 //! Selection and VT precharge share one scheduler lock so concurrent workers
 //! see each other's reservations. Poll completion replaces the reservation
 //! with weighted wall time; the separate CPU budget charges thread CPU time.
