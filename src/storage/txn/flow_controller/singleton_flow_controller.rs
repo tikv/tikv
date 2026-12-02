@@ -665,6 +665,11 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
         // If any CF (including the recovering CF whose memtables just flushed)
         // has live L0 pressure, hand off the shared limiter to L0 throttling.
         if let Some(l0_cf) = self.find_l0_pressure_cf(None) {
+            // Transitioning out of a memtable_init-owned regime into L0 throttling:
+            // clear any memtable_debt accumulated by other CFs under the old baseline.
+            for cf_checker in self.cf_checkers.values_mut() {
+                cf_checker.memtable_debt = 0.0;
+            }
             self.throttle_cf = Some(l0_cf);
             return;
         }
@@ -1145,8 +1150,9 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
         } else if is_throttled
             && (self.cf_checkers[cf].memtable_init_speed || should_start_throttle)
         {
-            for other_cf in self.cf_checkers.keys() {
+            for (other_cf, other_checker) in &self.cf_checkers {
                 if other_cf != cf
+                    && !other_checker.on_start_memtable
                     && num_memtables
                         < self
                             .engine
@@ -1261,10 +1267,18 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
                     SCHED_THROTTLE_ACTION_COUNTER
                         .with_label_values(&[&cf, "change_throttle_cf"])
                         .inc();
-                    if let Some(old_checker) = self.cf_checkers.get_mut(&old_cf) {
-                        if old_checker.memtable_init_speed {
-                            old_checker.memtable_init_speed = false;
-                            old_checker.memtable_debt = 0.0;
+                    if self
+                        .cf_checkers
+                        .get(&old_cf)
+                        .is_some_and(|c| c.memtable_init_speed)
+                    {
+                        // Taking over from a memtable_init-owned throttle: clear
+                        // memtable_init ownership and any memtable_debt accumulated
+                        // during that regime across all CFs, while L0-to-L0 handoffs
+                        // preserve pending L0-mode debt.
+                        for cf_checker in self.cf_checkers.values_mut() {
+                            cf_checker.memtable_init_speed = false;
+                            cf_checker.memtable_debt = 0.0;
                         }
                     }
                     self.throttle_cf = Some(cf.clone());
@@ -1296,7 +1310,6 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
         } else if is_throttled && should_throttle {
             self.limiter.speed_limit() * K_INC_SLOWDOWN_RATIO
         } else if is_throttled && !should_throttle {
-            self.last_speed = self.limiter.speed_limit() * K_DEC_SLOWDOWN_RATIO;
             if let Some(memtable_cf) = self.find_memtable_pressure_cf(None) {
                 self.throttle_cf = Some(memtable_cf.clone());
                 self.cf_checkers
@@ -1309,6 +1322,7 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
                 self.throttle_cf = Some(l0_cf);
                 return;
             }
+            self.last_speed = self.limiter.speed_limit() * K_DEC_SLOWDOWN_RATIO;
             f64::INFINITY
         } else {
             f64::INFINITY
@@ -2654,6 +2668,100 @@ pub(super) mod tests {
         checker.on_memtable_change("default");
         assert_eq!(checker.cf_checkers["default"].memtable_debt, 0.0);
         assert!((limiter.speed_limit() - l0_speed).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_flow_controller_memtable_to_l0_clears_all_cf_memtable_debt() {
+        // Case 1: Recovery handoff from memtable_init to L0 clears non-owner debt.
+        {
+            let (mut checker, stub, limiter) = new_multi_cf_checker(&["default", "lock", "write"]);
+            checker.write_flow_recorder = Smoother::default();
+            checker.write_flow_recorder.observe(10 * 1024 * 1024);
+
+            // lock enters memtable_init at 10 MiB/s.
+            stub.set_memtables("lock", 8);
+            checker.on_memtable_change("lock");
+            assert_eq!(checker.throttle_cf.as_deref(), Some("lock"));
+
+            // write spikes higher than lock (10 > 8) and records 1 MiB/s debt.
+            stub.set_memtables("write", 6);
+            checker.on_memtable_change("write");
+            stub.set_memtables("write", 10);
+            checker.on_memtable_change("write");
+            assert!(checker.cf_checkers["write"].memtable_debt > 0.0);
+
+            // Both lock and write drop to 0 while default has 25 L0 files:
+            // lock recovers and hands off to default L0, clearing write's stale debt.
+            stub.set_l0("default", 25);
+            stub.set_memtables("write", 0);
+            stub.set_memtables("lock", 0);
+            checker.maybe_recover_memtable_throttle();
+            assert_eq!(checker.throttle_cf.as_deref(), Some("default"));
+            assert_eq!(checker.cf_checkers["write"].memtable_debt, 0.0);
+
+            // Even if default L0 later slows to 16 KiB/s, write flushing at 0
+            // must not inject +1 MiB/s into default's L0 limiter.
+            limiter.set_speed_limit(MIN_THROTTLE_SPEED);
+            checker.on_memtable_change("write");
+            assert!((limiter.speed_limit() - MIN_THROTTLE_SPEED).abs() < f64::EPSILON);
+        }
+
+        // Case 2: L0 takeover (change_throttle_cf) from memtable_init clears non-owner
+        // debt.
+        {
+            let (mut checker, stub, limiter) = new_multi_cf_checker(&["default", "lock", "write"]);
+            checker.write_flow_recorder = Smoother::default();
+            checker.write_flow_recorder.observe(10 * 1024 * 1024);
+
+            stub.set_memtables("lock", 8);
+            checker.on_memtable_change("lock");
+            stub.set_memtables("write", 6);
+            checker.on_memtable_change("write");
+            stub.set_memtables("write", 10);
+            checker.on_memtable_change("write");
+            assert!(checker.cf_checkers["write"].memtable_debt > 0.0);
+
+            stub.set_l0("default", 25);
+            checker.collect_l0_production_stats("default", 1024);
+            checker.on_l0_change("default".to_string());
+            assert_eq!(checker.throttle_cf.as_deref(), Some("default"));
+            assert!(!checker.cf_checkers["lock"].memtable_init_speed);
+            assert_eq!(checker.cf_checkers["lock"].memtable_debt, 0.0);
+            assert_eq!(checker.cf_checkers["write"].memtable_debt, 0.0);
+
+            limiter.set_speed_limit(MIN_THROTTLE_SPEED);
+            stub.set_memtables("write", 0);
+            checker.on_memtable_change("write");
+            assert!((limiter.speed_limit() - MIN_THROTTLE_SPEED).abs() < f64::EPSILON);
+        }
+    }
+
+    #[test]
+    fn test_flow_controller_l0_handoff_does_not_overwrite_last_speed() {
+        let l0_speed = 512.0 * 1024.0;
+        let (mut checker, stub, limiter) = new_multi_cf_checker(&["default", "lock"]);
+        checker.write_flow_recorder = Smoother::default();
+        checker.write_flow_recorder.observe(l0_speed as u64);
+
+        // Start L0 throttling on default CF at 512 KiB/s, then lock memtable
+        // pressure clamps the shared limiter to 16 KiB/s.
+        stub.set_l0("default", 25);
+        checker.collect_l0_production_stats("default", 1024);
+        checker.on_l0_change("default".to_string());
+        stub.set_memtables("lock", 3);
+        checker.on_memtable_change("lock");
+        stub.set_memtables("lock", 8);
+        checker.on_memtable_change("lock");
+        assert!((limiter.speed_limit() - MIN_THROTTLE_SPEED).abs() < f64::EPSILON);
+
+        // Default L0 drops below threshold and hands off to lock CF:
+        // self.last_speed must remain untouched (0.0), not poisoned with 20 KiB/s.
+        stub.set_l0("default", 5);
+        checker.collect_l0_consumption_stats("default", 1024);
+        checker.on_l0_change("default".to_string());
+        assert_eq!(checker.throttle_cf.as_deref(), Some("lock"));
+        assert!(checker.cf_checkers["lock"].memtable_init_speed);
+        assert_eq!(checker.last_speed, 0.0);
     }
 
     #[test]
