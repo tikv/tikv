@@ -1261,8 +1261,10 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
                         .with_label_values(&[&cf, "change_throttle_cf"])
                         .inc();
                     if let Some(old_checker) = self.cf_checkers.get_mut(&old_cf) {
-                        old_checker.memtable_init_speed = false;
-                        old_checker.memtable_debt = 0.0;
+                        if old_checker.memtable_init_speed {
+                            old_checker.memtable_init_speed = false;
+                            old_checker.memtable_debt = 0.0;
+                        }
                     }
                     self.throttle_cf = Some(cf.clone());
                 } else {
@@ -2600,6 +2602,56 @@ pub(super) mod tests {
             assert_eq!(checker.cf_checkers["write"].memtable_debt, 0.0);
             assert!((limiter.speed_limit() - l0_speed).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn test_flow_controller_l0_takeover_preserves_transferred_memtable_debt() {
+        let l0_speed = 512.0 * 1024.0;
+        let (mut checker, stub, limiter) = new_multi_cf_checker(&["default", "lock", "write"]);
+        checker.write_flow_recorder = Smoother::default();
+        checker.write_flow_recorder.observe(l0_speed as u64);
+
+        // Start L0 throttling on default CF at 512 KiB/s.
+        stub.set_l0("default", 25);
+        checker.collect_l0_production_stats("default", 1024);
+        checker.on_l0_change("default".to_string());
+        assert_eq!(checker.throttle_cf.as_deref(), Some("default"));
+        assert!((limiter.speed_limit() - l0_speed).abs() < f64::EPSILON);
+
+        // Lock CF slows shared limiter from 512 KiB/s down to 16 KiB/s (debt = 496
+        // KiB/s).
+        stub.set_memtables("lock", 3);
+        checker.on_memtable_change("lock");
+        stub.set_memtables("lock", 8);
+        checker.on_memtable_change("lock");
+        assert!((limiter.speed_limit() - MIN_THROTTLE_SPEED).abs() < f64::EPSILON);
+        assert!(checker.cf_checkers["lock"].memtable_debt > 0.0);
+
+        // Lock CF recovers to 0 while default CF still has 7 immutable memtables:
+        // debt transfers from lock to default.
+        stub.set_memtables("default", 7);
+        stub.set_memtables("lock", 0);
+        checker.on_memtable_change("lock");
+        assert!((limiter.speed_limit() - MIN_THROTTLE_SPEED).abs() < f64::EPSILON);
+        assert_eq!(checker.cf_checkers["lock"].memtable_debt, 0.0);
+        assert!(checker.cf_checkers["default"].memtable_debt > 0.0);
+
+        // Write CF L0 rises to 35 (> 25 + 4) and takes over L0 throttling from default.
+        // Because default was L0-owned (not memtable_init_speed), its pending
+        // memtable_debt must be preserved across the L0-to-L0 handoff.
+        stub.set_l0("write", 35);
+        checker.collect_l0_production_stats("write", 1024);
+        checker.on_l0_change("write".to_string());
+        assert_eq!(checker.throttle_cf.as_deref(), Some("write"));
+        assert!(checker.cf_checkers["default"].memtable_debt > 0.0);
+        assert!((limiter.speed_limit() - MIN_THROTTLE_SPEED).abs() < f64::EPSILON);
+
+        // Once default CF's memtables drain to 0 and flush, it refunds the
+        // preserved debt instead of staying stuck at 16 KiB/s.
+        stub.set_memtables("default", 0);
+        checker.on_memtable_change("default");
+        assert_eq!(checker.cf_checkers["default"].memtable_debt, 0.0);
+        assert!((limiter.speed_limit() - l0_speed).abs() < 1e-6);
     }
 
     #[test]
