@@ -3830,16 +3830,18 @@ where
                 continue;
             }
 
-            // The response of this read index request is lost as well, but it
-            // carries no lock checking request (e.g. a replica read that is
-            // not under SI, or a raw read), so the branch above doesn't cover
-            // it. It can't borrow the read index of a later request either,
-            // see `advance_replica_reads`. Resend it.
+            // This request has no read index: a later request got its
+            // response first, because the response of this one is lost or
+            // still on its way. It carries no lock checking request (e.g. a
+            // read without key ranges or a start ts), so the branch above
+            // doesn't cover it. It can't borrow the read index of the later
+            // request either, see `advance_replica_reads`. Resend it.
             if read.read_index.is_none() {
                 info!(
-                    "re-propose read index request because the response is lost";
+                    "re-propose read index request because it has no response";
                     "region_id" => self.region_id,
                     "peer_id" => self.peer_id(),
+                    "request_id" => ?read.id,
                     "lock_checking" => false,
                 );
                 let mut cmds = read.take_cmds();

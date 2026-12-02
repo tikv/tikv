@@ -5,7 +5,7 @@ use std::{
     mem,
     sync::{
         Arc, Mutex,
-        atomic::AtomicBool,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     thread,
@@ -637,19 +637,20 @@ fn test_replica_read_with_pending_peer() {
 }
 
 /// A follower read that reaches a new leader before the leader has committed
-/// in its term must be answered as soon as the leader commits. It used to be
+/// in its term must be answered once the leader commits. It used to be
 /// dropped silently by raft-rs, leaving the follower read stuck until the
-/// `raft_read_index_retry_interval_ticks` timer fired (seconds, with the
-/// default tick).
+/// follower resent it.
 #[test_case(test_raftstore::new_node_cluster)]
 #[test_case(test_raftstore_v2::new_node_cluster)]
 fn test_replica_read_on_new_leader_not_committed_in_term() {
-    // 500ms tick, 4 retry ticks: the retry timer can't fire within 1s.
-    let base_tick_ms = 500;
+    let base_tick_ms = 50;
     let mut cluster = new_cluster(0, 3);
     // Long election timeout so nobody campaigns while responses are held.
-    configure_for_lease_read(&mut cluster.cfg, Some(base_tick_ms), Some(50));
+    configure_for_lease_read(&mut cluster.cfg, Some(base_tick_ms), Some(100));
     cluster.cfg.raft_store.hibernate_regions = false;
+    // The follower never resends the request, so only the leader keeping it
+    // can get the read answered.
+    cluster.cfg.raft_store.raft_read_index_retry_interval_ticks = 1000;
 
     let pd_client = Arc::clone(&cluster.pd_client);
     pd_client.disable_default_operator();
@@ -676,14 +677,35 @@ fn test_replica_read_on_new_leader_not_committed_in_term() {
     );
     cluster.must_transfer_leader(r, new_peer(2, 2));
     // Let peer 3 learn that peer 2 is the leader.
-    sleep_ms(base_tick_ms.max(100));
+    sleep_ms(200);
 
-    // A follower read on peer 3 is forwarded to the new leader.
+    // A follower read on peer 3 is forwarded to the new leader. Wait until
+    // the leader has received it.
+    let received = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&received);
+    cluster.sim.wl().add_recv_filter(
+        2,
+        Box::new(
+            RegionPacketFilter::new(r, 2)
+                .direction(Direction::Recv)
+                .msg_type(MessageType::MsgReadIndex)
+                .when(Arc::new(AtomicBool::new(false)))
+                .set_msg_callback(Arc::new(move |_| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                })),
+        ),
+    );
     let region = cluster.get_region(b"k1");
-    let issued = Instant::now();
-    let resp = async_read_on_peer(&mut cluster, new_peer(3, 3), region, b"k1", true, true);
-    // Give the forwarded MsgReadIndex time to reach peer 2.
-    sleep_ms(100);
+    let mut resp = async_read_on_peer(&mut cluster, new_peer(3, 3), region, b"k1", true, true);
+    for _ in 0..250 {
+        if received.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert_eq!(received.load(Ordering::SeqCst), 1);
+    // The leader can't answer it yet.
+    block_on_timeout(resp.as_mut(), Duration::from_millis(200)).unwrap_err();
 
     // Let the new leader commit in its term.
     cluster.sim.wl().clear_recv_filters(2);
@@ -692,21 +714,17 @@ fn test_replica_read_on_new_leader_not_committed_in_term() {
         #[allow(clippy::useless_conversion)]
         router.send_raft_message(raft_msg.into()).unwrap();
     }
-    cluster.must_put(b"k2", b"v2");
 
-    let r = block_on_timeout(resp, Duration::from_millis(500)).unwrap();
+    let r = block_on_timeout(resp, Duration::from_secs(5)).unwrap();
     assert!(!r.get_header().has_error(), "{:?}", r);
     assert_eq!(r.get_responses()[0].get_get().get_value(), b"v1");
-    assert!(
-        issued.saturating_elapsed() < Duration::from_secs(1),
-        "follower read took {:?}",
-        issued.saturating_elapsed()
-    );
+    // Only the one request was sent.
+    assert_eq!(received.load(Ordering::SeqCst), 1);
 }
 
-/// A follower read whose read index response never arrives, and that carries
-/// no lock checking request, must be re-proposed when a later read on the
-/// same peer gets its response. It used to hit
+/// A follower read that has no read index when a later read on the same peer
+/// gets its response (here its own response is lost), and that carries no
+/// lock checking request, must be re-proposed. It used to hit
 /// `assert!(read.read_index.is_some())` in
 /// `post_pending_read_index_on_replica`.
 #[test_case(test_raftstore::new_node_cluster)]
@@ -728,12 +746,14 @@ fn test_replica_read_lost_read_index_resp_without_lock_checking() {
     must_get_equal(&cluster.get_engine(3), b"k1", b"v1");
 
     // Lose the response of the first read.
+    let lost = Arc::new(Mutex::new(Vec::new()));
     cluster.sim.wl().add_recv_filter(
         3,
         Box::new(
             RegionPacketFilter::new(r, 3)
                 .direction(Direction::Recv)
-                .msg_type(MessageType::MsgReadIndexResp),
+                .msg_type(MessageType::MsgReadIndexResp)
+                .reserve_dropped(Arc::clone(&lost)),
         ),
     );
     let region = cluster.get_region(b"k1");
@@ -745,7 +765,18 @@ fn test_replica_read_lost_read_index_resp_without_lock_checking() {
         true,
         true,
     );
-    block_on_timeout(first.as_mut(), Duration::from_millis(300)).unwrap_err();
+    for _ in 0..250 {
+        if !lost.lock().unwrap().is_empty() {
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert_eq!(
+        lost.lock().unwrap().len(),
+        1,
+        "the response was not dropped"
+    );
+    block_on_timeout(first.as_mut(), Duration::from_millis(100)).unwrap_err();
     cluster.sim.wl().clear_recv_filters(3);
 
     // The second read gets its response, which makes the first one be
@@ -826,7 +857,9 @@ fn test_replica_read_late_read_index_resp_after_queue_cleared() {
     sleep_ms(200);
 
     // Peer 3 hears nothing from the leader, so it starts campaigning. The
-    // role change clears its read queue and fails the read.
+    // role change clears its read queue and fails the read. With pre-vote
+    // (the default) the campaign doesn't raise the term, so peer 2 stays
+    // leader and keeps the request.
     cluster.sim.wl().add_recv_filter(
         3,
         Box::new(RegionPacketFilter::new(r, 3).direction(Direction::Recv)),
@@ -839,7 +872,7 @@ fn test_replica_read_late_read_index_resp_after_queue_cleared() {
     );
 
     // Reconnect peer 3 and count the read index responses it receives.
-    let resp_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let resp_count = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&resp_count);
     cluster.sim.wl().clear_recv_filters(3);
     cluster.sim.wl().add_recv_filter(
@@ -850,13 +883,13 @@ fn test_replica_read_late_read_index_resp_after_queue_cleared() {
                 .msg_type(MessageType::MsgReadIndexResp)
                 .when(Arc::new(AtomicBool::new(false)))
                 .set_msg_callback(Arc::new(move |_| {
-                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    counter.fetch_add(1, Ordering::SeqCst);
                 })),
         ),
     );
     // Let peer 3 follow peer 2 again.
     sleep_ms(300);
-    assert_eq!(resp_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(resp_count.load(Ordering::SeqCst), 0);
 
     // Let the leader commit in its term. It answers the request it kept.
     cluster.sim.wl().clear_recv_filters(2);
@@ -867,13 +900,13 @@ fn test_replica_read_late_read_index_resp_after_queue_cleared() {
     }
     cluster.must_put(b"k2", b"v2");
     for _ in 0..100 {
-        if resp_count.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        if resp_count.load(Ordering::SeqCst) > 0 {
             break;
         }
         sleep_ms(20);
     }
     assert_eq!(
-        resp_count.load(std::sync::atomic::Ordering::SeqCst),
+        resp_count.load(Ordering::SeqCst),
         1,
         "the late read index response must reach peer 3"
     );
@@ -889,6 +922,8 @@ fn test_replica_read_late_read_index_resp_after_queue_cleared() {
 /// A leader that has not committed in its term keeps one copy of a forwarded
 /// read index request. A retry of the same request is counted as a dropped
 /// message, and the read is still answered once the leader commits.
+///
+/// The counter is global to the process, so this only checks that it grows.
 #[test_case(test_raftstore::new_node_cluster)]
 #[test_case(test_raftstore_v2::new_node_cluster)]
 fn test_replica_read_retry_on_new_leader_not_committed_in_term() {
@@ -901,7 +936,7 @@ fn test_replica_read_retry_on_new_leader_not_committed_in_term() {
     let mut cluster = new_cluster(0, 3);
     configure_for_lease_read(&mut cluster.cfg, Some(50), Some(50));
     cluster.cfg.raft_store.hibernate_regions = false;
-    // The follower resends the request every 100ms.
+    // The follower resends the request every few ticks.
     cluster.cfg.raft_store.raft_read_index_retry_interval_ticks = 2;
 
     let pd_client = Arc::clone(&cluster.pd_client);

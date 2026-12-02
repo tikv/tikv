@@ -1409,10 +1409,10 @@ fn test_read_index_cache_region_transfer_leader() {
 
 /// A read handled on a peer in the same message batch as the vote response
 /// that makes it leader, i.e. before the Ready carrying the role change. Raft
-/// can't serve it, because the leader has not committed in its term. The read
-/// queue drops it when the role change is handled, so raft must not keep it
-/// and answer it after the commit: the read queue would panic with
-/// "unexpected uuid detected".
+/// can't serve it, because the leader has not committed in its term, and
+/// drops it, so the read fails at once. Raft must not keep it and answer it
+/// after the commit: the read queue is cleared when the role change is
+/// handled, and it would panic with "unexpected uuid detected".
 #[test_case(test_raftstore::new_node_cluster)]
 #[test_case(test_raftstore_v2::new_node_cluster)]
 fn test_read_on_new_leader_before_role_change_is_handled() {
