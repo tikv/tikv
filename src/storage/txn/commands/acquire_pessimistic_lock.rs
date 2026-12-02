@@ -92,6 +92,14 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock 
                 "shared pessimistic lock with allow_lock_with_conflict set is not allowed"
             ))));
         }
+        if self.is_shared_lock_upgrade
+            && (self.allow_lock_with_conflict
+                || self.keys.iter().any(|(_, _, is_shared)| *is_shared))
+        {
+            return Err(Error::from(ErrorInner::Other(box_err!(
+                "shared lock upgrade requires exclusive PessimisticLock mutations and normal wake-up mode"
+            ))));
+        }
 
         let (start_ts, ctx, keys) = (self.start_ts, self.ctx, self.keys);
         let mut txn = MvccTxn::new(start_ts, context.concurrency_manager);
@@ -639,6 +647,63 @@ mod tests {
             Ok(_) => panic!("expected ErrorInner::Other, got Ok"),
         }
         must_unlocked(&mut engine, key);
+    }
+
+    #[test]
+    fn test_invalid_shared_lock_upgrade_combinations_abort() {
+        use crate::storage::mvcc::tests::must_unlocked;
+
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut statistics = Statistics::default();
+        let key_a = b"upgrade-invalid-a";
+        let key_b = b"upgrade-invalid-b";
+        let cases = [
+            (
+                vec![
+                    (Key::from_raw(key_a), false, false),
+                    (Key::from_raw(key_b), false, true),
+                ],
+                false,
+            ),
+            (vec![(Key::from_raw(key_a), false, false)], true),
+        ];
+
+        for (keys, allow_lock_with_conflict) in cases {
+            let snap = engine.snapshot(Default::default()).unwrap();
+            let cmd = AcquirePessimisticLock::new(
+                keys,
+                key_a.to_vec(),
+                5.into(),
+                3000,
+                false,
+                5.into(),
+                Some(WaitTimeout::Default),
+                false,
+                TimeStamp::zero(),
+                false,
+                false,
+                allow_lock_with_conflict,
+                true,
+                kvrpcpb::Context::default(),
+            );
+            let context = WriteContext {
+                lock_wait_queues: None,
+                lock_mgr: &MockLockManager::new(),
+                concurrency_manager: ConcurrencyManager::new_for_test(5.into()),
+                extra_op: ExtraOp::Noop,
+                statistics: &mut statistics,
+                async_apply_prewrite: false,
+                raw_ext: None,
+                txn_status_cache: Arc::new(TxnStatusCache::new_for_test()),
+            };
+            match cmd.cmd.process_write(snap, context) {
+                Err(Error(box ErrorInner::Other(_))) => {}
+                Err(err) => panic!("expected ErrorInner::Other, got {:?}", err),
+                Ok(_) => panic!("expected ErrorInner::Other, got Ok"),
+            }
+        }
+        must_unlocked(&mut engine, key_a);
+        must_unlocked(&mut engine, key_b);
     }
 
     fn must_process_acquire_pessimistic_cmd<E: Engine>(

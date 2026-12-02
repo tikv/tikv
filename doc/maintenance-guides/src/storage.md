@@ -164,7 +164,9 @@ High-risk contracts:
   CF_LOCK and waits for apply to remove any in-memory copy. Shared-lock
   prewrite accepts either the transaction's shared member or its retained
   exclusive lock. An explicit upgrade records its statement timestamp in the
-  exclusive lock. Prewrite preserves that timestamp for replay.
+  exclusive lock; retries accept `for_update_ts >= shared_lock_upgrade_ts`
+  while pessimistic, and prewrite preserves that timestamp for exact late
+  replay.
 - While an explicit upgrader is queued, its slot closes admission to new
   shared holders. Removing the upgrader wakes registered shared readers for a client retry. Partial resolutions
   publish the final holder set under the key latch after apply.
