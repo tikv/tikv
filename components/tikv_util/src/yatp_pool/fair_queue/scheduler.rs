@@ -25,6 +25,9 @@ use super::{
 // Fixed-point weighted nanoseconds, separate from the CPU gate's token units.
 // Scaling preserves small charges even when a group has a very large weight.
 const VT_SCALE: u128 = 1 << 32;
+// Maximum service lag a previously dispatched RG may keep when it becomes
+// runnable again. Convert to VT at its current weight during placement.
+const MAX_IDLE_SERVICE_LAG: Duration = Duration::from_secs(1);
 // A group at this weight receives the configured base task cap. Smaller
 // weights scale it down, subject to the floor and the configured maximum.
 const GROUP_CAP_BASE_WEIGHT: u128 = 10_000;
@@ -55,6 +58,8 @@ struct GroupState {
     active_dispatches: usize,
     committed_vt: u128,
     reserved_vt: u128,
+    // Admission and remote charges can create a group before its first dispatch.
+    has_dispatched: bool,
     // Allocate each MLFQ on first use. The mask lists exactly the nonempty ones.
     queues: [Option<Box<TaskQueues>>; PRIORITY_SLOTS],
     ready_priorities: u32,
@@ -65,8 +70,24 @@ impl GroupState {
         self.ready_priorities == 0 && self.active_dispatches == 0
     }
 
-    fn place_if_idle(&mut self, floor: u128) {
-        if self.is_idle() {
+    fn account_arrival(&mut self, reference_vt: u128, remote_cost: Duration) {
+        let needs_placement = self.committed_vt < reference_vt && self.is_idle();
+        if !needs_placement && remote_cost.is_zero() {
+            return;
+        }
+        let weight = self.policy.weight();
+        if !remote_cost.is_zero() {
+            self.committed_vt = self
+                .committed_vt
+                .saturating_add(weighted_vt(remote_cost, weight));
+        }
+        if needs_placement {
+            // Remote service counts toward closing the gap before placement.
+            let floor = if self.has_dispatched {
+                reference_vt.saturating_sub(weighted_vt(MAX_IDLE_SERVICE_LAG, weight))
+            } else {
+                reference_vt
+            };
             self.committed_vt = self.committed_vt.max(floor);
         }
     }
@@ -115,7 +136,7 @@ struct State {
     // behind higher-priority work from the same RG (needed for eviction).
     ready: BTreeSet<ReadyKey>,
     committed_index: [BTreeSet<(u128, u64)>; PRIORITY_SLOTS],
-    // The placement floor for a group waking at this priority. A permanently
+    // The placement reference for a group waking at this priority. A permanently
     // starved lower priority must not hold back new groups at a higher one.
     reference_vt: [u128; PRIORITY_SLOTS],
     // Owns live TaskRecords even while their tasks wait outside the runnable queue.
@@ -189,10 +210,10 @@ impl State {
                 .is_none(),
             "task enqueued twice"
         );
-        let floor = self.reference_vt[id.0 as usize];
+        let reference_vt = self.reference_vt[id.0 as usize];
         self.update_group(id.1, |group| {
             if !continuation {
-                group.place_if_idle(floor);
+                group.account_arrival(reference_vt, Duration::ZERO);
             }
             group.edit_queue(id.0, |q| q.push(level, sequence, entry));
         });
@@ -226,6 +247,7 @@ impl State {
                 active_dispatches: 0,
                 committed_vt: 0,
                 reserved_vt: 0,
+                has_dispatched: false,
                 queues: Default::default(),
                 ready_priorities: 0,
             })
@@ -370,14 +392,10 @@ impl Scheduler {
             policy
         };
         let priority = effective_priority(policy, override_priority);
-        let floor = s.reference_vt[priority as usize];
-        let delta = weighted_vt(cost, policy.weight());
+        let reference_vt = s.reference_vt[priority as usize];
         s.get_or_create_group_state(policy);
         s.update_group(policy.id(), |group| {
-            // Arrival precedes admission. Place an idle group before adding
-            // fresh service so the subsequent enqueue cannot erase its charge.
-            group.place_if_idle(floor);
-            group.committed_vt = group.committed_vt.saturating_add(delta);
+            group.account_arrival(reference_vt, cost);
         });
     }
 
@@ -527,6 +545,7 @@ impl Scheduler {
             let reserved_vt = weighted_vt(precharge, weight);
             g.reserved_vt = g.reserved_vt.saturating_add(reserved_vt);
             g.active_dispatches += 1;
+            g.has_dispatched = true;
             (level, entry, Some((g.policy.clone(), weight, reserved_vt)))
         });
         s.locations.remove(&entry.record.id);
@@ -818,14 +837,14 @@ mod tests {
     }
 
     #[test]
-    fn penalty_before_first_admission_starts_at_the_arrival_priority_floor() {
+    fn penalty_before_first_dispatch_uses_the_full_reference() {
         let q = queue(&[10_000, 10_000]);
-        let a = q.shared.provider.group("g1");
+        let group = q.shared.provider.group("g1");
         let ms = Duration::from_millis(1);
         q.push(task(&q, 0, 16, None).0);
         dispatch(&q, 10 * ms, false);
 
-        q.charge_remote_penalty(&a, 16, Duration::ZERO);
+        q.charge_remote_penalty(&group, 16, Duration::ZERO);
         assert!(
             !q.shared
                 .scheduler
@@ -835,13 +854,63 @@ mod tests {
                 .groups
                 .contains_key(&1)
         );
-        q.charge_remote_penalty(&a, 16, 3 * ms);
+        q.charge_remote_penalty(&group, 16, 3 * ms);
+        assert_eq!(
+            q.shared.scheduler.state.lock().unwrap().groups[&1].committed_vt,
+            weighted_vt(10 * ms, group.weight())
+        );
+        // A charge creates the group before admission. If other work advances
+        // the reference, the first enqueue must still use the full reference.
+        q.push(task(&q, 0, 16, None).0);
+        dispatch(&q, 2 * ms, false);
         q.push(task(&q, 1, 16, None).0);
         assert_eq!(
             q.shared.scheduler.state.lock().unwrap().groups[&1].committed_vt,
-            weighted_vt(13 * ms, a.weight())
+            weighted_vt(12 * ms, group.weight())
         );
         q.drain();
+    }
+
+    #[test]
+    fn returning_group_keeps_at_most_one_second_of_service_lag() {
+        // Group 1 starts with 400 ms of service. At half its weight, each
+        // millisecond served to group 0 advances the reference by twice as much.
+        for (peer_ms, remote_ms, expected_ms) in [
+            (100, 0, 400),       // A 200 ms gap fits within the window.
+            (800, 0, 1_000),     // A 1.6 s gap is capped at 1 s.
+            (800, 300, 1_000),   // The remote cost closes only part of the excess.
+            (800, 1_100, 1_500), // Remote service brings the group within the window.
+            (800, 2_000, 2_400), // A group ahead of the reference keeps its service.
+        ] {
+            let q = queue(&[10_000, 20_000]);
+            let group = q.shared.provider.group("g1");
+            q.push(task(&q, 1, 16, None).0);
+            dispatch(&q, Duration::from_millis(400), false);
+            q.push(task(&q, 0, 16, None).0);
+            dispatch(&q, Duration::from_millis(peer_ms), false);
+
+            let expected_vt = weighted_vt(Duration::from_millis(expected_ms), group.weight());
+            q.charge_remote_penalty(&group, 16, Duration::from_millis(remote_ms));
+            if remote_ms != 0 {
+                assert_eq!(
+                    q.shared.scheduler.state.lock().unwrap().groups[&1].committed_vt,
+                    expected_vt
+                );
+            }
+            q.push(task(&q, 1, 16, None).0);
+            assert_eq!(
+                q.shared.scheduler.state.lock().unwrap().groups[&1].committed_vt,
+                expected_vt
+            );
+            q.push(task(&q, 0, 16, None).0);
+            let first = if expected_ms < 400 + 2 * peer_ms {
+                1
+            } else {
+                0
+            };
+            assert_eq!(dispatch(&q, Duration::ZERO, false).0, first);
+            q.drain();
+        }
     }
 
     #[test]
@@ -1721,7 +1790,7 @@ mod tests {
         });
         drop(b_guard);
         b.push(task(&b, 1, 0, None).0);
-        dispatch(&b, Duration::from_millis(10), false);
+        dispatch(&b, Duration::from_secs(2), false);
         let reference_vt = b.shared.scheduler.state.lock().unwrap().reference_vt[8];
         assert!(reference_vt > 0);
         assert_eq!(
@@ -1730,7 +1799,7 @@ mod tests {
         );
 
         // The two pools allocate the same first ID. Requeueing B from A's runner
-        // must use B's registry and clamp B's idle group queue to its own reference.
+        // must use B's registry and apply idle placement against B's reference.
         a.push(task(&a, 0, 0, None).0);
         let PopResult::Ready(held_a) = a.pop() else {
             panic!("A's first task should be ready");
@@ -1748,7 +1817,10 @@ mod tests {
         b.push(held_b.task_cell);
         {
             let state = b.shared.scheduler.state.lock().unwrap();
-            assert_eq!(state.groups[&0].committed_vt, reference_vt);
+            assert_eq!(
+                state.groups[&0].committed_vt,
+                reference_vt - weighted_vt(Duration::from_secs(1), 10_000)
+            );
             assert!(Arc::ptr_eq(&state.records[&record_b.id], &record_b));
             assert_eq!(state.locations.len(), 1);
         }

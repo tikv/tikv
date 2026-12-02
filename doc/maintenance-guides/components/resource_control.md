@@ -217,9 +217,9 @@ Read admission and accounting:
   wakeups and repolls account only for local service.
 - Clients normally send canonical RG names. The remote charge follows the
   legacy byte-exact lookup, falling back to default for an unknown name.
-  If the group is idle, placement uses the RPC's effective priority before
-  adding the remote cost. A charge to an already runnable group immediately
-  updates its rank at every queued priority.
+  An idle group adds the weighted remote cost to its saved committed VT
+  before applying the placement rule below for the RPC's effective priority.
+  Charging a runnable group immediately updates its rank at every queued priority.
 - `resource-control.enable-read-pool-remote-penalty` defaults to `true`,
   preserving master's default treatment of remote service. An online change
   applies to future reports after the cached setting refreshes. Disabling it
@@ -250,10 +250,14 @@ Read admission and accounting:
   next worker sees the reservation even if it selects a different priority.
   Lower-priority work remains visible to eviction when its group also has
   queued higher-priority work.
-- Each priority tracks a monotonic placement floor from committed service.
-  A new arrival raises its group's committed VT to at least that floor only
-  when the whole group has no queued work or active dispatch and the task is
-  not a continuation. Precharges are refundable and do not advance the floor.
+- Each priority tracks a monotonic reference VT from committed service.
+  Before its first dispatch in this pool, an idle group starts at least at
+  the current reference. On later arrivals an idle group can retain up to
+  one second of equivalent service lag, converted to VT at its current weight.
+  The window is independent of the cooperative time slice and of how long the
+  group was idle. The group must have no queued work at any priority and no active
+  dispatch. Enqueue rechecks the reference after admission. Synchronous
+  continuations skip placement. Refundable precharges do not advance the reference.
 - The internal scheduler task ID identifies one live task for lookup and
   cancellation. The reusable MLFQ history task ID tracks accumulated task time
   across priorities of the same group.
