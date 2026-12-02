@@ -41,20 +41,10 @@ pub struct MockExecutor {
     /// collection so that `scanned_rows_per_range` reflects physical key
     /// counts in tests that exercise `max_keys_read`.
     pending_scanned_rows: usize,
-<<<<<<< HEAD
-=======
-    /// Per-batch scanned-byte increments consumed in order by `next_batch`.
-    /// Empty by default, so tests that don't exercise `paging_size_bytes` are
-    /// unaffected.
-    scanned_bytes_per_batch: std::vec::IntoIter<usize>,
-    /// Cumulative scanned bytes peeked via `peek_scanned_bytes_sum`; never
-    /// drained, mirroring `Storage::scanned_bytes`.
-    scanned_bytes: usize,
     /// Value returned by `can_be_cached`. Defaults to false.
     pub cacheable: bool,
     /// `scan_rows` of every `next_batch` call.
     pub requested_scan_rows: Arc<Mutex<Vec<usize>>>,
->>>>>>> fefc79afb0 (copr: fail the task when max_keys_read is exceeded (#20414))
 }
 
 impl MockExecutor {
@@ -68,13 +58,8 @@ impl MockExecutor {
             child: None,
             scanned_range: None,
             pending_scanned_rows: 0,
-<<<<<<< HEAD
-=======
-            scanned_bytes_per_batch: std::vec::IntoIter::default(),
-            scanned_bytes: 0,
             cacheable: false,
             requested_scan_rows: Arc::default(),
->>>>>>> fefc79afb0 (copr: fail the task when max_keys_read is exceeded (#20414))
         }
     }
 
@@ -87,13 +72,8 @@ impl MockExecutor {
             child: Some(Box::new(child)),
             scanned_range: None,
             pending_scanned_rows: 0,
-<<<<<<< HEAD
-=======
-            scanned_bytes_per_batch: std::vec::IntoIter::default(),
-            scanned_bytes: 0,
             cacheable: false,
             requested_scan_rows: Arc::default(),
->>>>>>> fefc79afb0 (copr: fail the task when max_keys_read is exceeded (#20414))
         }
     }
 

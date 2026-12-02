@@ -121,20 +121,9 @@ pub struct BatchExecutorsRunner<SS> {
     /// enforces the per-task budget, so a task never returns a partial result.
     max_keys_read: Option<u64>,
 
-<<<<<<< HEAD
-=======
     /// Set when `handle_request` stopped on `max_keys_read`; not cacheable.
     stopped_by_max_keys_read: bool,
 
-    /// Byte-budget counterpart of `paging_size` (from
-    /// `coprocessor.Request.paging_size_bytes`): stop once the scanned bytes
-    /// reach this threshold. Counts MVCC `processed_size` (encoded key + value)
-    /// of every physically scanned entry, before any filtering, independent of
-    /// `paging_size`/`max_keys_read`. Only set for range-resumable trees; see
-    /// the gating in `from_request`.
-    paging_size_bytes: Option<u64>,
-
->>>>>>> fefc79afb0 (copr: fail the task when max_keys_read is exceeded (#20414))
     quota_limiter: Arc<QuotaLimiter>,
 
     /// Information for intermediate output channels.
@@ -685,15 +674,8 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             // Required whenever the runner may return a partial result:
             //   - streaming: caller fetches multiple pages
             //   - paging: paging_size limits rows per page
-<<<<<<< HEAD
-            //   - max_keys_read: budget limit may stop the scan early
             // If none of these apply the executor can skip range tracking.
-            is_streaming || paging_size.is_some() || max_keys_read.is_some(),
-=======
-            //   - paging_size_bytes: byte budget may stop the scan early
-            // If none of these apply the executor can skip range tracking.
-            is_streaming || paging_size.is_some() || paging_size_bytes.is_some(),
->>>>>>> fefc79afb0 (copr: fail the task when max_keys_read is exceeded (#20414))
+            is_streaming || paging_size.is_some(),
         )?;
 
         let req_encode_type = req.get_encode_type();
@@ -763,11 +745,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             encode_type,
             paging_size,
             max_keys_read,
-<<<<<<< HEAD
-=======
             stopped_by_max_keys_read: false,
-            paging_size_bytes,
->>>>>>> fefc79afb0 (copr: fail the task when max_keys_read is exceeded (#20414))
             quota_limiter,
             intermediate_channels,
             reserved_intermediate_results: None,
@@ -884,20 +862,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
                 chunks.push(chunk);
             }
 
-<<<<<<< HEAD
-            if drained.stop()
-                || self.paging_size.is_some_and(|p| record_all >= p as usize)
-                || self.max_keys_read.is_some_and(|m| scanned_keys_total >= m)
-            {
-                self.out_most_executor
-                    .collect_exec_stats(&mut self.exec_stats);
-                let range = if drained == BatchExecIsDrain::Drain {
-                    None
-=======
-            let paging_stop = self.paging_size.is_some_and(|p| record_all >= p as usize)
-                || self
-                    .paging_size_bytes
-                    .is_some_and(|p| scanned_bytes_all >= p as usize);
+            let paging_stop = self.paging_size.is_some_and(|p| record_all >= p as usize);
             // Exceeded, not reached: a scan ending exactly at the budget completes.
             let budget_stop = self.max_keys_read.is_some_and(|m| scanned_keys_total > m);
             if drained.stop() || paging_stop || budget_stop {
@@ -906,29 +871,15 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
                 self.stopped_by_max_keys_read = budget_stop;
                 self.out_most_executor
                     .collect_exec_stats(&mut self.exec_stats);
-                tidb_query_common::metrics::record_coprocessor_executor_iterations(
-                    self.exec_stats
-                        .summary_per_executor
-                        .iter()
-                        .map(|s| s.num_iterations as u64)
-                        .sum(),
-                );
                 let range = if drained == BatchExecIsDrain::Drain || self.stopped_by_max_keys_read {
                     None
-                } else if self.paging_size.is_some() || self.paging_size_bytes.is_some() {
+                } else if self.paging_size.is_some() {
                     // It's not allowed to stop paging when BatchExecIsDrain::PagingDrain.
-                    // Return the scanned range whenever the scan stopped early due to a
-                    // paging row/byte budget, so the caller can resume.
+                    // Return the scanned range whenever the scan stopped early due to
+                    // paging, so the caller can resume.
                     Some(self.out_most_executor.take_scanned_range())
->>>>>>> fefc79afb0 (copr: fail the task when max_keys_read is exceeded (#20414))
                 } else {
-                    // It's not allowed to stop paging when BatchExecIsDrain::PagingDrain.
-                    // Return scanned range for paging or when max_keys_read stopped early.
-                    if self.paging_size.is_some() || self.max_keys_read.is_some() {
-                        Some(self.out_most_executor.take_scanned_range())
-                    } else {
-                        None
-                    }
+                    None
                 };
 
                 let mut sel_resp = SelectResponse::default();
