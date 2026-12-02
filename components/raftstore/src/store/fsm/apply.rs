@@ -7767,11 +7767,6 @@ mod tests {
         resp.get_header().get_error().get_message()
     }
 
-    #[test]
-    fn test_split() {
-        check_split(0);
-    }
-
     fn with_tso_apply_context(f: impl FnOnce(&KvTestEngine, &mut ApplyContext<KvTestEngine>)) {
         let (_path, engine) = create_tmp_engine("tso-apply");
         let (_dir, importer) = create_tmp_importer("tso-apply");
@@ -7887,11 +7882,7 @@ mod tests {
     }
 
     #[test]
-    fn test_tso_lease_split_floor() {
-        check_split(117);
-    }
-
-    fn check_split(tso_lease_floor: u64) {
+    fn test_split() {
         let (_path, engine) = create_tmp_engine("test-delegate");
         let (_import_dir, importer) = create_tmp_importer("test-delegate");
         let peer_id = 3;
@@ -7951,12 +7942,12 @@ mod tests {
         let (capture_tx, capture_rx) = mpsc::channel();
         let epoch = Rc::new(RefCell::new(reg.region.get_region_epoch().to_owned()));
         let epoch_ = epoch.clone();
-        let mut exec_split = |router: &ApplyRouter<KvTestEngine>, reqs| {
+        let mut exec_split = |router: &ApplyRouter<KvTestEngine>, reqs, floor| {
             let epoch = epoch_.borrow();
             let mut entry = EntryBuilder::new(index_id, 1)
                 .split(reqs)
                 .epoch(epoch.get_conf_ver(), epoch.get_version());
-            entry.req.mut_admin_request().tso_lease_floor = tso_lease_floor;
+            entry.req.mut_admin_request().tso_lease_floor = floor;
             let split = entry.build();
             router.schedule_task(
                 1,
@@ -7975,20 +7966,20 @@ mod tests {
         let mut splits = BatchSplitRequest::default();
         splits.set_right_derive(true);
         splits.mut_requests().push(new_split_req(b"k1", 8, vec![]));
-        let resp = exec_split(&router, splits.clone());
+        let resp = exec_split(&router, splits.clone(), 0);
         // 3 followers are required.
         assert!(error_msg(&resp).contains("id count"), "{:?}", resp);
         cmdbatch_rx.recv_timeout(Duration::from_secs(3)).unwrap();
 
         splits.mut_requests().clear();
-        let resp = exec_split(&router, splits.clone());
+        let resp = exec_split(&router, splits.clone(), 0);
         // Empty requests should be rejected.
         assert!(error_msg(&resp).contains("missing"), "{:?}", resp);
 
         splits
             .mut_requests()
             .push(new_split_req(b"k6", 8, vec![9, 10, 11]));
-        let resp = exec_split(&router, splits.clone());
+        let resp = exec_split(&router, splits.clone(), 0);
         // Out of range keys should be rejected.
         assert!(
             resp.get_header().get_error().has_key_not_in_region(),
@@ -8000,7 +7991,7 @@ mod tests {
         splits
             .mut_requests()
             .push(new_split_req(b"", 8, vec![9, 10, 11]));
-        let resp = exec_split(&router, splits.clone());
+        let resp = exec_split(&router, splits.clone(), 0);
         // Empty key will not in any region exclusively.
         assert!(error_msg(&resp).contains("missing split key"), "{:?}", resp);
 
@@ -8011,7 +8002,7 @@ mod tests {
         splits
             .mut_requests()
             .push(new_split_req(b"k1", 8, vec![9, 10, 11]));
-        let resp = exec_split(&router, splits.clone());
+        let resp = exec_split(&router, splits.clone(), 0);
         // keys should be in ascend order.
         assert!(error_msg(&resp).contains("invalid"), "{:?}", resp);
 
@@ -8022,12 +8013,12 @@ mod tests {
         splits
             .mut_requests()
             .push(new_split_req(b"k2", 8, vec![9, 10]));
-        let resp = exec_split(&router, splits.clone());
+        let resp = exec_split(&router, splits.clone(), 0);
         // All requests should be checked.
         assert!(error_msg(&resp).contains("id count"), "{:?}", resp);
-        let checker = SplitResultChecker {
+        let mut checker = SplitResultChecker {
             engine,
-            tso_lease_floor,
+            tso_lease_floor: 0,
             origin_peers: &peers,
             epoch: epoch.clone(),
         };
@@ -8036,7 +8027,7 @@ mod tests {
         splits
             .mut_requests()
             .push(new_split_req(b"k1", 8, vec![9, 10, 11]));
-        let resp = exec_split(&router, splits.clone());
+        let resp = exec_split(&router, splits.clone(), 0);
         // Split should succeed.
         assert!(!resp.get_header().has_error(), "{:?}", resp);
         let mut new_version = epoch.borrow().get_version() + 1;
@@ -8049,7 +8040,8 @@ mod tests {
             .mut_requests()
             .push(new_split_req(b"k4", 12, vec![13, 14, 15]));
         splits.set_right_derive(false);
-        let resp = exec_split(&router, splits.clone());
+        checker.tso_lease_floor = 117;
+        let resp = exec_split(&router, splits.clone(), 117);
         // Right derive should be respected.
         assert!(!resp.get_header().has_error(), "{:?}", resp);
         new_version = epoch.borrow().get_version() + 1;
@@ -8065,7 +8057,7 @@ mod tests {
             .mut_requests()
             .push(new_split_req(b"k3", 20, vec![21, 22, 23]));
         splits.set_right_derive(true);
-        let resp = exec_split(&router, splits.clone());
+        let resp = exec_split(&router, splits.clone(), 0);
         // Right derive should be respected.
         assert!(!resp.get_header().has_error(), "{:?}", resp);
         new_version = epoch.borrow().get_version() + 2;
@@ -8082,7 +8074,7 @@ mod tests {
             .mut_requests()
             .push(new_split_req(b"k32", 28, vec![29, 30, 31]));
         splits.set_right_derive(false);
-        let resp = exec_split(&router, splits);
+        let resp = exec_split(&router, splits, 0);
         // Right derive should be respected.
         assert!(!resp.get_header().has_error(), "{:?}", resp);
         new_version = epoch.borrow().get_version() + 2;

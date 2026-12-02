@@ -67,7 +67,7 @@ use txn_types::{TimeStamp, WriteBatchFlags};
 use uuid::Uuid;
 
 use super::{
-    DestroyPeerJob, LocalReadContext, cmd_resp,
+    DestroyPeerJob, cmd_resp,
     local_metrics::{IoType, RaftMetrics},
     metrics::*,
     peer_storage::{CheckApplyingSnapStatus, HandleReadyResult, PeerStorage, RAFT_INIT_LOG_TERM},
@@ -106,8 +106,8 @@ use crate::{
         unsafe_recovery::{ForceLeaderState, UnsafeRecoveryState},
         util::{RegionReadProgress, admin_cmd_epoch_lookup},
         worker::{
-            HeartbeatTask, RaftlogGcTask, ReadDelegate, ReadExecutor, ReadProgress, RegionTask,
-            SplitCheckTask,
+            HeartbeatTask, RaftlogGcTask, ReadDelegate, ReadProgress, RegionTask, SplitCheckTask,
+            execute_read,
         },
     },
 };
@@ -858,6 +858,8 @@ where
     leader_missing_time: Option<Instant>,
     #[getset(get = "pub", get_mut = "pub")]
     leader_lease: Lease,
+    /// Election floor before this leader's first renewal. Used only for split.
+    leader_election_floor: u64,
     pending_reads: ReadIndexQueue<Callback<EK::Snapshot>>,
     /// Threshold of long uncommitted proposals.
     ///
@@ -1186,6 +1188,7 @@ where
                 cfg.raft_store_max_leader_lease(),
                 cfg.renew_leader_lease_advance_duration(),
             ),
+            leader_election_floor: 0,
             peer_stat: PeerStat::default(),
             catch_up_logs: None,
             bcast_wake_up_time: None,
@@ -2726,6 +2729,11 @@ where
     }
 
     fn on_leader_changed(&mut self, leader_id: u64, term: u64) {
+        // Ready publishes the winning term before its first entry can apply.
+        // Both split proposals and TSO renewals require that entry to be applied.
+        if self.is_leader() {
+            self.leader_election_floor = self.raft_group.raft.tso_lease_floor();
+        }
         debug!(
             "update leader info";
             "region_id" => self.region_id,
@@ -4916,12 +4924,16 @@ where
             admin.tso_lease_floor = 0;
             return;
         }
-        let source_floor = if kind == AdminCmdType::CommitMerge {
-            admin.tso_lease_floor
-        } else {
-            0
+        let raft_floor = self.raft_group.raft.tso_lease_floor();
+        admin.tso_lease_floor = match kind {
+            // This proposal revokes our own reads of the old range below.
+            // Carry earlier leaders' and previously inherited range promises.
+            AdminCmdType::Split | AdminCmdType::BatchSplit => self
+                .leader_election_floor
+                .max(self.get_store().apply_state().tso_lease_floor),
+            AdminCmdType::CommitMerge => raft_floor.max(admin.tso_lease_floor),
+            _ => raft_floor,
         };
-        admin.tso_lease_floor = source_floor.max(self.raft_group.raft.tso_lease_floor());
         self.transfer_leader_state.awaiting_ack = None;
         self.raft_group.raft.invalidate_tso_lease();
     }
@@ -5573,16 +5585,13 @@ where
             ReadContext::new(None, None)
         };
 
-        let mut reader = PollContextReader {
-            engines: &ctx.engines,
-        };
         let _timer = ctx.raft_metrics.io_read_peer_snapshot_read.start_timer();
-        let mut resp = reader.execute(
+        let mut resp = execute_read(
             &read_ctx,
             &req,
             &Arc::new(region),
             read_index,
-            None,
+            || Arc::new(ctx.engines.kv.snapshot()),
             &ctx.coprocessor_host,
         );
         if let Some(snap) = resp.snapshot.as_mut() {
@@ -6603,26 +6612,6 @@ where
     }
 }
 
-struct PollContextReader<'a, EK, ER> {
-    engines: &'a Engines<EK, ER>,
-}
-
-impl<EK, ER> ReadExecutor for PollContextReader<'_, EK, ER>
-where
-    EK: KvEngine,
-    ER: RaftEngine,
-{
-    type Tablet = EK;
-
-    fn get_tablet(&mut self) -> &EK {
-        &self.engines.kv
-    }
-
-    fn get_snapshot(&mut self, _: &Option<LocalReadContext<'_, EK>>) -> Arc<EK::Snapshot> {
-        Arc::new(self.engines.kv.snapshot())
-    }
-}
-
 fn get_transfer_leader_cmd(msg: &RaftCmdRequest) -> Option<&TransferLeaderRequest> {
     if !msg.has_admin_request() {
         return None;
@@ -6919,6 +6908,7 @@ mod tests {
         msg.set_log_term(5);
         let mut state = TransferLeaderState {
             leader_transferee: 10,
+            awaiting_ack: None,
             transfer_leader_msg: Some((msg.clone(), Instant::now() - Duration::from_secs(1))),
             cache_warmup_state: Some(CacheWarmupState::new(
                 1,

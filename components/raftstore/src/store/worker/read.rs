@@ -45,138 +45,119 @@ use crate::{
     },
 };
 
-/// #[RaftstoreCommon]
-pub trait ReadExecutor {
-    type Tablet: KvEngine;
+fn get_value<S: Peekable>(
+    req: &Request,
+    region: &metapb::Region,
+    get_snapshot: impl FnOnce() -> Arc<S>,
+) -> Result<Response> {
+    let key = req.get_get().get_key();
+    // region key range has no data prefix, so we must use origin key to check.
+    util::check_key_in_region(key, region)?;
 
-    fn get_tablet(&mut self) -> &Self::Tablet;
-
-    /// Get the snapshot fo the tablet.
-    ///
-    /// If the tablet is not ready, `None` is returned.
-    /// Currently, only multi-rocksdb version may return `None`.
-    fn get_snapshot(
-        &mut self,
-        read_context: &Option<LocalReadContext<'_, Self::Tablet>>,
-    ) -> Arc<<Self::Tablet as KvEngine>::Snapshot>;
-
-    fn get_value(
-        &mut self,
-        req: &Request,
-        region: &metapb::Region,
-        read_context: &Option<LocalReadContext<'_, Self::Tablet>>,
-    ) -> Result<Response> {
-        let key = req.get_get().get_key();
-        // region key range has no data prefix, so we must use origin key to check.
-        util::check_key_in_region(key, region)?;
-
-        let mut resp = Response::default();
-        let snapshot = self.get_snapshot(read_context);
-        let res = if !req.get_get().get_cf().is_empty() {
-            let cf = req.get_get().get_cf();
-            snapshot
-                .get_value_cf(cf, &keys::data_key(key))
-                .unwrap_or_else(|e| {
-                    panic!(
-                        "[region {}] failed to get {} with cf {}: {:?}",
-                        region.get_id(),
-                        log_wrappers::Value::key(key),
-                        cf,
-                        e
-                    )
-                })
-        } else {
-            snapshot
-                .get_value(&keys::data_key(key))
-                .unwrap_or_else(|e| {
-                    panic!(
-                        "[region {}] failed to get {}: {:?}",
-                        region.get_id(),
-                        log_wrappers::Value::key(key),
-                        e
-                    )
-                })
-        };
-        if let Some(res) = res {
-            resp.mut_get().set_value(res.to_vec());
-        }
-
-        Ok(resp)
+    let mut resp = Response::default();
+    let snapshot = get_snapshot();
+    let res = if !req.get_get().get_cf().is_empty() {
+        let cf = req.get_get().get_cf();
+        snapshot
+            .get_value_cf(cf, &keys::data_key(key))
+            .unwrap_or_else(|e| {
+                panic!(
+                    "[region {}] failed to get {} with cf {}: {:?}",
+                    region.get_id(),
+                    log_wrappers::Value::key(key),
+                    cf,
+                    e
+                )
+            })
+    } else {
+        snapshot
+            .get_value(&keys::data_key(key))
+            .unwrap_or_else(|e| {
+                panic!(
+                    "[region {}] failed to get {}: {:?}",
+                    region.get_id(),
+                    log_wrappers::Value::key(key),
+                    e
+                )
+            })
+    };
+    if let Some(res) = res {
+        resp.mut_get().set_value(res.to_vec());
     }
 
-    fn execute(
-        &mut self,
-        ctx: &ReadContext,
-        msg: &RaftCmdRequest,
-        region: &Arc<metapb::Region>,
-        read_index: Option<u64>,
-        local_read_ctx: Option<LocalReadContext<'_, Self::Tablet>>,
-        host: &CoprocessorHost<Self::Tablet>,
-    ) -> ReadResponse<<Self::Tablet as KvEngine>::Snapshot> {
-        let requests = msg.get_requests();
-        let mut response = ReadResponse {
-            response: RaftCmdResponse::default(),
-            snapshot: None,
-            txn_extra_op: TxnExtraOp::Noop,
-        };
-        let mut responses = Vec::with_capacity(requests.len());
-        for req in requests {
-            let cmd_type = req.get_cmd_type();
-            let mut resp = match cmd_type {
-                CmdType::Get => match self.get_value(req, region.as_ref(), &local_read_ctx) {
-                    Ok(resp) => resp,
-                    Err(e) => {
-                        error!(?e;
-                            "failed to execute get command";
-                            "region_id" => region.get_id(),
-                        );
-                        response.response = cmd_resp::new_error(e);
-                        return response;
-                    }
-                },
-                CmdType::Snap => {
-                    let mut snapshot = RegionSnapshot::from_snapshot(
-                        self.get_snapshot(&local_read_ctx),
-                        region.clone(),
+    Ok(resp)
+}
+
+/// Open a snapshot only for Get and Snap. Local readers supply their
+/// lease-checked snapshot.
+pub(in crate::store) fn execute_read<E: KvEngine>(
+    ctx: &ReadContext,
+    msg: &RaftCmdRequest,
+    region: &Arc<metapb::Region>,
+    read_index: Option<u64>,
+    get_snapshot: impl Fn() -> Arc<E::Snapshot>,
+    host: &CoprocessorHost<E>,
+) -> ReadResponse<E::Snapshot> {
+    let requests = msg.get_requests();
+    let mut response = ReadResponse {
+        response: RaftCmdResponse::default(),
+        snapshot: None,
+        txn_extra_op: TxnExtraOp::Noop,
+    };
+    let mut responses = Vec::with_capacity(requests.len());
+    for req in requests {
+        let cmd_type = req.get_cmd_type();
+        let mut resp = match cmd_type {
+            CmdType::Get => match get_value(req, region, &get_snapshot) {
+                Ok(resp) => resp,
+                Err(e) => {
+                    error!(?e;
+                        "failed to execute get command";
+                        "region_id" => region.get_id(),
                     );
-                    if let Some(read_ts) = ctx.read_ts {
-                        // We only observe snapshot when it has snapshot context.
-                        //
-                        // Currently, the snapshot context is set when caller
-                        // wants an in-memory engine snapshot which requires
-                        // the snapshot and some metadata in the context.
-                        let seqno = snapshot.get_snapshot().sequence_number();
-                        if let Some(observed_snap) = host.on_snapshot(region, read_ts, seqno) {
-                            snapshot.set_observed_snapshot(observed_snap);
-                        }
-                    }
-                    response.snapshot = Some(snapshot);
-                    Response::default()
+                    response.response = cmd_resp::new_error(e);
+                    return response;
                 }
-                CmdType::ReadIndex => {
-                    let mut resp = Response::default();
-                    if let Some(read_index) = read_index {
-                        let mut res = ReadIndexResponse::default();
-                        res.set_read_index(read_index);
-                        resp.set_read_index(res);
-                    } else {
-                        panic!("[region {}] can not get readindex", region.get_id());
+            },
+            CmdType::Snap => {
+                let mut snapshot = RegionSnapshot::from_snapshot(get_snapshot(), region.clone());
+                if let Some(read_ts) = ctx.read_ts {
+                    // We only observe snapshot when it has snapshot context.
+                    //
+                    // Currently, the snapshot context is set when caller
+                    // wants an in-memory engine snapshot which requires
+                    // the snapshot and some metadata in the context.
+                    let seqno = snapshot.get_snapshot().sequence_number();
+                    if let Some(observed_snap) = host.on_snapshot(region, read_ts, seqno) {
+                        snapshot.set_observed_snapshot(observed_snap);
                     }
-                    resp
                 }
-                CmdType::Prewrite
-                | CmdType::Put
-                | CmdType::Delete
-                | CmdType::DeleteRange
-                | CmdType::IngestSst
-                | CmdType::Invalid => unreachable!(),
-            };
-            resp.set_cmd_type(cmd_type);
-            responses.push(resp);
-        }
-        response.response.set_responses(responses.into());
-        response
+                response.snapshot = Some(snapshot);
+                Response::default()
+            }
+            CmdType::ReadIndex => {
+                let mut resp = Response::default();
+                if let Some(read_index) = read_index {
+                    let mut res = ReadIndexResponse::default();
+                    res.set_read_index(read_index);
+                    resp.set_read_index(res);
+                } else {
+                    panic!("[region {}] can not get readindex", region.get_id());
+                }
+                resp
+            }
+            CmdType::Prewrite
+            | CmdType::Put
+            | CmdType::Delete
+            | CmdType::DeleteRange
+            | CmdType::IngestSst
+            | CmdType::Invalid => unreachable!(),
+        };
+        resp.set_cmd_type(cmd_type);
+        responses.push(resp);
     }
+    response.response.set_responses(responses.into());
+    response
 }
 
 /// CachedReadDelegate is a wrapper the ReadDelegate and kv_engine. LocalReader
@@ -209,85 +190,6 @@ where
         CachedReadDelegate {
             delegate: Arc::clone(&self.delegate),
             kv_engine: self.kv_engine.clone(),
-        }
-    }
-}
-
-pub struct LocalReadContext<'a, E>
-where
-    E: KvEngine,
-{
-    read_id: Option<ThreadReadId>,
-    snap_cache: &'a mut SnapCache<E>,
-
-    // Used when read_id is not set, duplicated definition to avoid cache invalidation in case
-    // stale read and local read are mixed in one batch.
-    snapshot: Option<Arc<E::Snapshot>>,
-    snapshot_ts: Option<Timespec>,
-}
-
-impl<'a, E> LocalReadContext<'a, E>
-where
-    E: KvEngine,
-{
-    fn new(snap_cache: &'a mut SnapCache<E>, read_id: Option<ThreadReadId>) -> Self {
-        Self {
-            snap_cache,
-            read_id,
-            snapshot: None,
-            snapshot_ts: None,
-        }
-    }
-
-    /// Update the snapshot in the `snap_cache` if the read_id is None or does
-    /// not match.
-    fn maybe_update_snapshot(&mut self, engine: &E, delegate_last_valid_ts: Timespec) -> bool {
-        // When the read_id is None, it means the `snap_cache` has been cleared
-        // before and the `cached_read_id` of it is None because only a consecutive
-        // requests will have the same cache and the cache will be cleared after the
-        // last request of the batch.
-        if let Some(read_id) = &self.read_id {
-            if self.snap_cache.cached_read_id == self.read_id
-                && read_id.create_time >= delegate_last_valid_ts
-            {
-                // Cache hit
-                return false;
-            }
-
-            self.snap_cache.cached_read_id = self.read_id.clone();
-            self.snap_cache.snapshot = Some(Arc::new(engine.snapshot()));
-
-            // Ensures the snapshot is acquired before getting the time
-            atomic::fence(atomic::Ordering::Release);
-            self.snap_cache.cached_snapshot_ts = monotonic_raw_now();
-        } else {
-            // read_id being None means the snapshot acquired will only be used in this
-            // request
-            self.snapshot = Some(Arc::new(engine.snapshot()));
-
-            // Ensures the snapshot is acquired before getting the time
-            atomic::fence(atomic::Ordering::Release);
-            self.snapshot_ts = Some(monotonic_raw_now());
-        }
-
-        true
-    }
-
-    fn snapshot_ts(&self) -> Option<Timespec> {
-        if self.read_id.is_some() {
-            Some(self.snap_cache.cached_snapshot_ts)
-        } else {
-            self.snapshot_ts
-        }
-    }
-
-    // Note: must be called after `maybe_update_snapshot`
-    fn snapshot(&self) -> Option<Arc<E::Snapshot>> {
-        // read_id being some means we go through cache
-        if self.read_id.is_some() {
-            self.snap_cache.snapshot.clone()
-        } else {
-            self.snapshot.clone()
         }
     }
 }
@@ -713,48 +615,12 @@ struct SnapshotLease {
     bound: u64,
 }
 
-struct SnapCache<E>
-where
-    E: KvEngine,
-{
-    cached_read_id: Option<ThreadReadId>,
+#[derive(Clone)]
+struct BatchSnapshot<S> {
+    read_id: Option<ThreadReadId>,
     lease: Option<SnapshotLease>,
-    snapshot: Option<Arc<E::Snapshot>>,
-    cached_snapshot_ts: Timespec,
-}
-
-impl<E> SnapCache<E>
-where
-    E: KvEngine,
-{
-    fn new() -> Self {
-        SnapCache {
-            cached_read_id: None,
-            lease: None,
-            snapshot: None,
-            cached_snapshot_ts: Timespec::new(0, 0),
-        }
-    }
-
-    fn clear(&mut self) {
-        self.lease = None;
-        self.cached_read_id.take();
-        self.snapshot.take();
-    }
-}
-
-impl<E> Clone for SnapCache<E>
-where
-    E: KvEngine,
-{
-    fn clone(&self) -> Self {
-        Self {
-            cached_read_id: self.cached_read_id.clone(),
-            lease: self.lease,
-            snapshot: self.snapshot.clone(),
-            cached_snapshot_ts: self.cached_snapshot_ts,
-        }
-    }
+    snapshot: S,
+    taken_at: Timespec,
 }
 
 /// #[RaftstoreCommon]: LocalReader is an entry point where local read requests are dipatch to the
@@ -951,7 +817,7 @@ where
 {
     local_reader: LocalReaderCore<CachedReadDelegate<E>, StoreMetaDelegate<E>>,
     kv_engine: E,
-    snap_cache: SnapCache<E>,
+    snap_cache: Option<BatchSnapshot<Arc<E::Snapshot>>>,
     // A channel to raftstore.
     router: C,
     host: CoprocessorHost<E>,
@@ -971,7 +837,7 @@ where
         Self {
             local_reader: LocalReaderCore::new(store_meta),
             kv_engine,
-            snap_cache: SnapCache::new(),
+            snap_cache: None,
             router,
             host,
         }
@@ -1040,9 +906,7 @@ where
         &mut self,
         ctx: &ReadContext,
         req: &RaftCmdRequest,
-        delegate: &mut CachedReadDelegate<E>,
-        snap_updated: &mut bool,
-        last_valid_ts: Timespec,
+        delegate: &CachedReadDelegate<E>,
     ) -> Option<ReadResponse<E::Snapshot>> {
         let lease = delegate.tso_read_bound.as_ref().map(|active| {
             let epoch = delegate.region.get_region_epoch();
@@ -1076,18 +940,30 @@ where
         } else {
             0
         };
-        let read_id = if local_unversioned {
-            None
+        let read_id = ctx.read_id.as_ref().filter(|_| !local_unversioned);
+        let mut single = None;
+        let slot = if let Some(id) = read_id {
+            self.snap_cache.take_if(|cached| {
+                cached.read_id.as_ref() != Some(id)
+                    || cached.lease != lease
+                    || id.create_time < delegate.last_valid_ts
+            });
+            &mut self.snap_cache
         } else {
-            ctx.read_id.clone()
+            &mut single
         };
-        if read_id.is_some() && self.snap_cache.lease != lease {
-            self.snap_cache.clear();
-            self.snap_cache.lease = lease;
-        }
-        let mut local_read_ctx = LocalReadContext::new(&mut self.snap_cache, read_id);
-        *snap_updated = local_read_ctx.maybe_update_snapshot(delegate.get_tablet(), last_valid_ts);
-        let snapshot_ts = local_read_ctx.snapshot_ts().unwrap();
+        let cache_hit = slot.is_some();
+        let captured = slot.get_or_insert_with(|| {
+            let snapshot = Arc::new(delegate.kv_engine.snapshot());
+            // Sample the lease clock after acquiring the engine snapshot.
+            atomic::fence(Ordering::Release);
+            BatchSnapshot {
+                read_id: read_id.cloned(),
+                lease,
+                snapshot,
+                taken_at: monotonic_raw_now(),
+            }
+        });
         if let Some(lease) = lease {
             // Revocation clears X; a later round can only publish a larger
             // value. Reject both changes during snapshot acquisition.
@@ -1105,13 +981,18 @@ where
             {
                 return None;
             }
-        } else if !delegate.is_in_leader_lease(snapshot_ts) {
+        } else if !delegate.is_in_leader_lease(captured.taken_at) {
             return None;
         }
 
-        let region = Arc::clone(&delegate.region);
-        let mut response =
-            delegate.execute(ctx, req, &region, None, Some(local_read_ctx), &self.host);
+        let mut response = execute_read(
+            ctx,
+            req,
+            &delegate.region,
+            None,
+            || Arc::clone(&captured.snapshot),
+            &self.host,
+        );
         if let Some(snap) = response.snapshot.as_mut() {
             if commit_index > 0 && !snap.get_apply_index().is_ok_and(|idx| idx >= commit_index) {
                 // Apply was already behind before this request. Take the ordinary
@@ -1120,10 +1001,12 @@ where
             }
             snap.unconfirmed_local_read =
                 lease.is_some() && ctx.unversioned_read == UnversionedRead::ConfirmWithoutWrite;
-            snap.bucket_meta = delegate.bucket_meta.clone();
+        }
+        if cache_hit {
+            TLS_LOCAL_READ_METRICS.with(|m| m.borrow_mut().local_executed_snapshot_cache_hit.inc());
         }
         // Try renew lease in advance
-        delegate.maybe_renew_lease_advance(&self.router, snapshot_ts);
+        delegate.maybe_renew_lease_advance(&self.router, captured.taken_at);
         Some(response)
     }
 
@@ -1131,28 +1014,24 @@ where
     /// response is returned, otherwise the raft command response with
     /// `DataIsNotReady` error is returned.
     fn try_local_stale_read(
-        &mut self,
+        &self,
         ctx: &ReadContext,
         req: &RaftCmdRequest,
-        delegate: &mut CachedReadDelegate<E>,
-        snap_updated: &mut bool,
-        last_valid_ts: Timespec,
+        delegate: &CachedReadDelegate<E>,
     ) -> std::result::Result<ReadResponse<E::Snapshot>, RaftCmdResponse> {
         let read_ts = decode_u64(&mut req.get_header().get_flag_data()).unwrap();
         delegate.check_stale_read_safe(read_ts)?;
 
-        // Stale read does not use cache, so we pass None for read_id
-        let mut local_read_ctx = LocalReadContext::new(&mut self.snap_cache, None);
-        (*snap_updated) =
-            local_read_ctx.maybe_update_snapshot(delegate.get_tablet(), last_valid_ts);
-
-        let region = Arc::clone(&delegate.region);
-        // Getting the snapshot
-        let mut response =
-            delegate.execute(ctx, req, &region, None, Some(local_read_ctx), &self.host);
-        if let Some(snap) = response.snapshot.as_mut() {
-            snap.bucket_meta = delegate.bucket_meta.clone();
-        }
+        let snapshot = Arc::new(delegate.kv_engine.snapshot());
+        atomic::fence(Ordering::Release);
+        let response = execute_read(
+            ctx,
+            req,
+            &delegate.region,
+            None,
+            || Arc::clone(&snapshot),
+            &self.host,
+        );
         // Double check in case `safe_ts` change after the first check and before
         // getting snapshot
         delegate.check_stale_read_safe(read_ts)?;
@@ -1163,21 +1042,17 @@ where
     // handle replica read request. It calls try_local_stale_read internally to see
     // if it can be served locally
     fn try_local_follower_read(
-        &mut self,
+        &self,
         ctx: &ReadContext,
         req: &RaftCmdRequest,
-        delegate: &mut CachedReadDelegate<E>,
-        snap_updated: &mut bool,
-        last_valid_ts: Timespec,
+        delegate: &CachedReadDelegate<E>,
     ) -> Option<ReadResponse<E::Snapshot>> {
         if delegate.tso_read_bound.is_some() && req.get_header().get_read_quorum() {
             return None;
         }
         if let Ok(read_ts) = decode_u64(&mut req.get_header().get_flag_data()) {
             if read_ts != 0 {
-                if let Ok(read_resp) =
-                    self.try_local_stale_read(ctx, req, delegate, snap_updated, last_valid_ts)
-                {
+                if let Ok(read_resp) = self.try_local_stale_read(ctx, req, delegate) {
                     return Some(read_resp);
                 }
             }
@@ -1193,19 +1068,11 @@ where
     ) {
         TLS_LOCAL_READ_METRICS.with(|m| m.borrow_mut().local_received_requests.inc());
         match self.pre_propose_raft_command(&req) {
-            Ok(Some((mut delegate, policy))) => {
-                let mut snap_updated = false;
-                let last_valid_ts = delegate.last_valid_ts;
+            Ok(Some((delegate, policy))) => {
                 let mut response = match policy {
                     // Leader can read local if and only if it is in lease.
                     RequestPolicy::ReadLocal => {
-                        if let Some(read_resp) = self.try_local_leader_read(
-                            ctx,
-                            &req,
-                            &mut delegate,
-                            &mut snap_updated,
-                            last_valid_ts,
-                        ) {
+                        if let Some(read_resp) = self.try_local_leader_read(ctx, &req, &delegate) {
                             read_resp
                         } else {
                             fail_point!("localreader_before_redirect", |_| {});
@@ -1218,13 +1085,7 @@ where
                     RequestPolicy::StaleRead => {
                         TLS_LOCAL_READ_METRICS
                             .with(|m| m.borrow_mut().local_received_stale_read_requests.inc());
-                        match self.try_local_stale_read(
-                            ctx,
-                            &req,
-                            &mut delegate,
-                            &mut snap_updated,
-                            last_valid_ts,
-                        ) {
+                        match self.try_local_stale_read(ctx, &req, &delegate) {
                             Ok(read_resp) => {
                                 TLS_LOCAL_READ_METRICS.with(|m| {
                                     m.borrow_mut().local_executed_stale_read_requests.inc()
@@ -1253,13 +1114,9 @@ where
                                     });
                                     return;
                                 }
-                                if let Some(read_resp) = self.try_local_leader_read(
-                                    ctx,
-                                    &req,
-                                    &mut delegate,
-                                    &mut snap_updated,
-                                    last_valid_ts,
-                                ) {
+                                if let Some(read_resp) =
+                                    self.try_local_leader_read(ctx, &req, &delegate)
+                                {
                                     TLS_LOCAL_READ_METRICS.with(|m| {
                                         m.borrow_mut()
                                             .local_executed_stale_read_fallback_success_requests
@@ -1289,13 +1146,8 @@ where
                     RequestPolicy::ReadIndexReplicaRead => {
                         TLS_LOCAL_READ_METRICS
                             .with(|m| m.borrow_mut().local_received_follower_read_requests.inc());
-                        if let Some(read_resp) = self.try_local_follower_read(
-                            ctx,
-                            &req,
-                            &mut delegate,
-                            &mut snap_updated,
-                            last_valid_ts,
-                        ) {
+                        if let Some(read_resp) = self.try_local_follower_read(ctx, &req, &delegate)
+                        {
                             fail_point!("reading_from_follower_read_cache");
                             TLS_LOCAL_READ_METRICS.with(|m| {
                                 m.borrow_mut().local_executed_follower_read_requests.inc()
@@ -1316,11 +1168,6 @@ where
                 });
 
                 TLS_LOCAL_READ_METRICS.with(|m| m.borrow_mut().local_executed_requests.inc());
-                if !snap_updated {
-                    TLS_LOCAL_READ_METRICS
-                        .with(|m| m.borrow_mut().local_executed_snapshot_cache_hit.inc());
-                }
-
                 cmd_resp::bind_term(&mut response.response, delegate.term);
                 if let Some(snap) = response.snapshot.as_mut() {
                     snap.txn_ext = Some(delegate.txn_ext.clone());
@@ -1362,7 +1209,7 @@ where
     }
 
     pub fn release_snapshot_cache(&mut self) {
-        self.snap_cache.clear();
+        self.snap_cache = None;
     }
 }
 
@@ -1379,21 +1226,6 @@ where
             router: self.router.clone(),
             host: self.host.clone(),
         }
-    }
-}
-
-impl<E> ReadExecutor for CachedReadDelegate<E>
-where
-    E: KvEngine,
-{
-    type Tablet = E;
-
-    fn get_tablet(&mut self) -> &E {
-        &self.kv_engine
-    }
-
-    fn get_snapshot(&mut self, read_context: &Option<LocalReadContext<'_, E>>) -> Arc<E::Snapshot> {
-        read_context.as_ref().unwrap().snapshot().unwrap()
     }
 }
 
@@ -1435,7 +1267,7 @@ impl RequestInspector for Inspector<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::{ops::Add, sync::mpsc::*, thread};
+    use std::{sync::mpsc::*, thread};
 
     use crossbeam::channel::TrySendError;
     use engine_test::kv::{KvTestEngine, KvTestSnapshot};
@@ -2004,17 +1836,15 @@ mod tests {
 
         let (len, delegate) = store_meta.get_executor_and_len(1);
         assert_eq!(2, len);
-        let mut delegate = delegate.unwrap();
+        let delegate = delegate.unwrap();
         assert_eq!(1, delegate.region.id);
-        let tablet = delegate.get_tablet();
-        assert_eq!(kv_engine.path(), tablet.path());
+        assert_eq!(kv_engine.path(), delegate.kv_engine.path());
 
         let (len, delegate) = store_meta.get_executor_and_len(2);
         assert_eq!(2, len);
-        let mut delegate = delegate.unwrap();
+        let delegate = delegate.unwrap();
         assert_eq!(2, delegate.region.id);
-        let tablet = delegate.get_tablet();
-        assert_eq!(kv_engine.path(), tablet.path());
+        assert_eq!(kv_engine.path(), delegate.kv_engine.path());
     }
 
     fn prepare_read_delegate_with_lease(
@@ -2082,19 +1912,39 @@ mod tests {
         )
     }
 
+    fn local_snapshot(
+        reader: &mut LocalReader<KvTestEngine, MockRouter>,
+        redirect: &Receiver<RaftCommand<KvTestSnapshot>>,
+        ctx: &ReadContext,
+    ) -> Option<RegionSnapshot<KvTestSnapshot>> {
+        let mut cmd = RaftCmdRequest::default();
+        let header = cmd.mut_header();
+        header.set_peer(tikv_util::store::new_peer(1, 2));
+        header.set_region_id(1);
+        header.set_term(6);
+        header.set_region_epoch(RegionEpoch::default());
+        let mut req = Request::default();
+        req.set_cmd_type(CmdType::Snap);
+        cmd.mut_requests().push(req);
+        let (tx, rx) = channel();
+        reader.propose_raft_command(
+            ctx,
+            cmd,
+            Callback::read(Box::new(move |r| {
+                tx.send(r.snapshot.unwrap()).unwrap();
+            })),
+        );
+        if redirect.try_recv().is_ok() {
+            return None;
+        }
+        Some(rx.try_recv().unwrap())
+    }
+
     #[test]
     fn test_tso_lease_cached_snapshot_bound() {
         let meta = Arc::new(Mutex::new(StoreMeta::new(0)));
         let (_tmp, mut reader, redirect) = new_reader("tso-lease-cache", 1, meta.clone());
-        prepare_read_delegate_with_lease(
-            1,
-            1,
-            6,
-            vec![2],
-            RegionEpoch::default(),
-            meta.clone(),
-            Duration::seconds(20),
-        );
+        prepare_read_delegate(1, 1, 6, vec![2], RegionEpoch::default(), meta.clone());
         let active = Arc::new(AtomicU64::new(100));
         meta.lock()
             .unwrap()
@@ -2102,30 +1952,13 @@ mod tests {
             .get_mut(&1)
             .unwrap()
             .tso_read_bound = Some(active.clone());
-        let mut cmd = RaftCmdRequest::default();
-        cmd.mut_header()
-            .set_peer(new_peers(1, vec![2]).pop().unwrap());
-        cmd.mut_header().set_term(6);
-        cmd.mut_header().set_region_id(1);
-        cmd.mut_header().set_region_epoch(RegionEpoch::default());
-        let mut req = Request::default();
-        req.set_cmd_type(CmdType::Snap);
-        cmd.mut_requests().push(req);
         let id = ThreadReadId::new();
         let mut read = |ts| {
-            let ctx = ReadContext::new(Some(id.clone()), Some(ts));
-            let (tx, rx) = channel();
-            reader.propose_raft_command(
-                &ctx,
-                cmd.clone(),
-                Callback::read(Box::new(move |r: ReadResponse<KvTestSnapshot>| {
-                    tx.send(r.snapshot.unwrap()).unwrap();
-                })),
-            );
-            if redirect.try_recv().is_ok() {
-                return None;
-            }
-            Some(rx.try_recv().unwrap())
+            local_snapshot(
+                &mut reader,
+                &redirect,
+                &ReadContext::new(Some(id.clone()), Some(ts)),
+            )
         };
         let first = read(100).unwrap();
         assert!(std::ptr::eq(
@@ -2161,34 +1994,9 @@ mod tests {
             db.put_msg_cf(CF_RAFT, &keys::apply_state_key(1), &state)
                 .unwrap();
         };
-        let mut cmd = RaftCmdRequest::default();
-        cmd.mut_header()
-            .set_peer(new_peers(1, vec![2]).pop().unwrap());
-        cmd.mut_header().set_region_id(1);
-        cmd.mut_header().set_term(6);
-        cmd.mut_header().set_region_epoch(RegionEpoch::default());
-        cmd.mut_requests().push({
-            let mut snap = Request::default();
-            snap.set_cmd_type(CmdType::Snap);
-            snap
-        });
         let mut ctx = ReadContext::new(Some(ThreadReadId::new()), None);
         ctx.unversioned_read = UnversionedRead::ConfirmWithoutWrite;
-        let mut prepare = || {
-            let (tx, rx) = channel();
-            reader.propose_raft_command(
-                &ctx,
-                cmd.clone(),
-                Callback::read(Box::new(move |r| {
-                    tx.send(r.snapshot.unwrap()).unwrap();
-                })),
-            );
-            if redirect.try_recv().is_ok() {
-                None
-            } else {
-                Some(rx.try_recv().unwrap())
-            }
-        };
+        let mut prepare = || local_snapshot(&mut reader, &redirect, &ctx);
         apply(17);
         txn_ext.unapplied_leader_commit.store(17, Ordering::Release);
         let first = prepare().unwrap();
@@ -2291,92 +2099,31 @@ mod tests {
         assert!(!std::ptr::eq(snap1.get_snapshot(), snap2.get_snapshot()));
     }
 
-    fn create_engine(path: &str) -> KvTestEngine {
-        let path = Builder::new().prefix(path).tempdir().unwrap();
-        engine_test::kv::new_engine(path.path().to_str().unwrap(), ALL_CFS).unwrap()
-    }
-
     #[test]
     fn test_snap_cache_context() {
-        let db = create_engine("test_snap_cache_context");
-        let mut snap_cache = SnapCache::new();
-        let mut read_context = LocalReadContext::new(&mut snap_cache, None);
+        let meta = Arc::new(Mutex::new(StoreMeta::new(0)));
+        let (_tmp, mut reader, redirect) = new_reader("snapshot-cache", 1, meta.clone());
+        prepare_read_delegate(1, 1, 6, vec![2], RegionEpoch::default(), meta.clone());
+        let batch = ReadContext::new(Some(ThreadReadId::new()), None);
+        let single = ReadContext::new(None, None);
 
-        assert!(read_context.snapshot().is_none());
-        assert!(read_context.snapshot_ts().is_none());
+        let cached = local_snapshot(&mut reader, &redirect, &batch).unwrap();
+        reader.kv_engine.put(b"k", b"v").unwrap();
+        let fresh = local_snapshot(&mut reader, &redirect, &single).unwrap();
+        assert!(cached.get_snapshot().get_value(b"k").unwrap().is_none());
+        assert!(fresh.get_snapshot().get_value(b"k").unwrap().is_some());
+        let hit = local_snapshot(&mut reader, &redirect, &batch).unwrap();
+        assert!(std::ptr::eq(cached.get_snapshot(), hit.get_snapshot()));
 
-        db.put(b"a1", b"val1").unwrap();
-
-        let compare_ts = monotonic_raw_now();
-        // Case 1: snap_cache_context.read_id is None
-        assert!(read_context.maybe_update_snapshot(&db, Timespec::new(0, 0)));
-        assert!(read_context.snapshot_ts().unwrap() > compare_ts);
-        assert_eq!(
-            read_context
-                .snapshot()
-                .unwrap()
-                .get_value(b"a1")
-                .unwrap()
-                .unwrap(),
-            b"val1"
-        );
-
-        // snap_cache_context is *not* created with read_id, so calling
-        // `maybe_update_snapshot` again will update the snapshot
-        let compare_ts = monotonic_raw_now();
-        assert!(read_context.maybe_update_snapshot(&db, Timespec::new(0, 0)));
-        assert!(read_context.snapshot_ts().unwrap() > compare_ts);
-
-        let read_id = ThreadReadId::new();
-        let read_id_clone = read_id.clone();
-        let mut read_context = LocalReadContext::new(&mut snap_cache, Some(read_id));
-
-        let compare_ts = monotonic_raw_now();
-        // Case 2: snap_cache_context.read_id is not None but not equals to the
-        // snap_cache.cached_read_id
-        assert!(read_context.maybe_update_snapshot(&db, Timespec::new(0, 0)));
-        assert!(read_context.snapshot_ts().unwrap() > compare_ts);
-        let snap_ts = read_context.snapshot_ts().unwrap();
-        assert_eq!(
-            read_context
-                .snapshot()
-                .unwrap()
-                .get_value(b"a1")
-                .unwrap()
-                .unwrap(),
-            b"val1"
-        );
-
-        let db2 = create_engine("test_snap_cache_context2");
-        // snap_cache_context is created with read_id, so calling
-        // `maybe_update_snapshot` again will *not* update the snapshot
-        // Case 3: snap_cache_context.read_id is not None and equals to the
-        // snap_cache.cached_read_id
-        assert!(!read_context.maybe_update_snapshot(&db2, Timespec::new(0, 0)));
-        assert_eq!(read_context.snapshot_ts().unwrap(), snap_ts);
-        assert_eq!(
-            read_context
-                .snapshot()
-                .unwrap()
-                .get_value(b"a1")
-                .unwrap()
-                .unwrap(),
-            b"val1"
-        );
-
-        // Case 4: delegate.last_valid_ts is larger than create_time of read_id
-        let mut last_valid_ts = read_id_clone.create_time;
-        last_valid_ts = last_valid_ts.add(Duration::nanoseconds(1));
-        assert!(read_context.maybe_update_snapshot(&db2, last_valid_ts));
-        assert!(read_context.snapshot_ts().unwrap() > snap_ts);
-        assert!(
-            read_context
-                .snapshot()
-                .unwrap()
-                .get_value(b"a1")
-                .unwrap()
-                .is_none(),
-        );
+        // Refreshing the delegate invalidates even the same batch ID.
+        meta.lock()
+            .unwrap()
+            .readers
+            .get_mut(&1)
+            .unwrap()
+            .update(Progress::AppliedTerm(6));
+        let refreshed = local_snapshot(&mut reader, &redirect, &batch).unwrap();
+        assert!(refreshed.get_snapshot().get_value(b"k").unwrap().is_some());
     }
 
     #[test]
@@ -2461,7 +2208,7 @@ mod tests {
         let read_id = ThreadReadId::new();
         must_not_redirect_with_read_id(&mut reader, &rx, task, Some(read_id));
         // Stale read will not use snap cache
-        assert!(reader.snap_cache.snapshot.is_none());
+        assert!(reader.snap_cache.is_none());
         assert!(
             reader
                 .kv_engine

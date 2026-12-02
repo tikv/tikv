@@ -924,48 +924,21 @@ fn test_tso_lease_renewal_and_transfer() {
     let id = region.get_id();
     let leader = cluster.leader_of_region(id).unwrap();
 
-    // The simulator has no server background refresher. Feed the same PD
-    // allocation that the production Store task passes to ConcurrencyManager.
-    let ts = get_tso(&cluster.pd_client);
     let cm = cluster.sim.rl().get_concurrency_manager(leader.store_id);
-    cm.set_max_ts_limit(ts.into());
-    let expected = cm
-        .tso_lease_bound(
-            cluster
-                .cfg
-                .raft_store
-                .raft_store_max_leader_lease
-                .as_millis(),
-        )
-        .unwrap();
-    let active = cluster.store_metas[&leader.store_id]
-        .lock()
-        .unwrap()
-        .readers[&id]
-        .tso_read_bound
-        .clone()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while active.load(Ordering::Acquire) < expected {
-        assert!(
-            Instant::now() < deadline,
-            "bound did not obtain a durable quorum"
-        );
-        sleep_ms(20);
-    }
-    let durable: Vec<_> = region
-        .peers
-        .iter()
-        .filter(|p| {
-            cluster
-                .raft_local_state(id, p.store_id)
-                .get_hard_state()
-                .lease_bound
-                >= expected
-        })
-        .collect();
-    assert!(durable.len() >= 2);
-    assert!(durable.iter().any(|p| p.id == leader.id));
+    let (active, expected) = must_renew_tso_lease(&cluster, leader.store_id, id, &cm);
+    let parent_bound = |cluster: &Cluster<NodeCluster>, store_id| {
+        cluster
+            .raft_local_state(id, store_id)
+            .get_hard_state()
+            .lease_bound
+    };
+    assert!(parent_bound(&cluster, leader.store_id) >= expected);
+    assert!(
+        region
+            .peers
+            .iter()
+            .any(|p| p.id != leader.id && parent_bound(&cluster, p.store_id) >= expected)
+    );
 
     // A timestamp-less Get must obtain a fresh quorum even on the leader.
     let detector = LeaseReadFilter::default();
@@ -981,5 +954,34 @@ fn test_tso_lease_renewal_and_transfer() {
     cluster.pd_client.set_tso(expected.into());
     cluster.must_transfer_leader(id, target.clone());
     assert_eq!(active.load(Ordering::Acquire), 0);
-    must_read_on_peer(&mut cluster, target, region, b"k", b"v");
+    must_read_on_peer(&mut cluster, target.clone(), region.clone(), b"k", b"v");
+
+    let election_floor = parent_bound(&cluster, target.store_id);
+    assert!(election_floor > expected);
+    let cm = cluster.sim.rl().get_concurrency_manager(target.store_id);
+    let (active, renewed) = must_renew_tso_lease(&cluster, target.store_id, id, &cm);
+    assert!(renewed > election_floor);
+    // Observe the proposer's read bound before Raft sends the split to followers.
+    let (tx, rx) = mpsc::channel();
+    let split = Callback::write_ext(
+        Box::new(|res| assert!(!res.response.get_header().has_error(), "{:?}", res.response)),
+        Some(Box::new(move || {
+            tx.send(active.load(Ordering::Acquire)).unwrap()
+        })),
+        None,
+    );
+    cluster.split_region(&region, b"m", split);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), 0);
+    let child = cluster.get_region_with(b"k", |r| r.id != id);
+    // Mock PD advances only on allocation. The child must serve while PD is
+    // still below the parent's renewed bound, even after a leadership transfer.
+    cluster.must_put(b"k", b"child");
+    assert!(get_tso(&cluster.pd_client) < renewed);
+    assert_eq!(
+        cluster
+            .apply_state(child.id, target.store_id)
+            .tso_lease_floor,
+        election_floor
+    );
+    assert!(parent_bound(&cluster, target.store_id) >= renewed);
 }

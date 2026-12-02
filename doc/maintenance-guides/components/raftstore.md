@@ -180,6 +180,12 @@ High-risk contracts:
   consistency across ticks and messages.
 - Apply completion can finish a TSO leader transfer. The peer FSM must collect
   the resulting Ready in the same poll so the target receives `TimeoutNow`.
+- With TSO leases, the split proposer clears the old range's active read bound
+  and pending renewal before replicating the entry. The epoch checker blocks
+  renewal until apply. New Region IDs inherit the greater of the proposer's
+  election floor and the existing range floor (including merges and snapshots).
+  The retained Region keeps its full Raft voting bound. Each child fences its
+  own elections and establishes its own read authority.
 - `EntryStorage` caches are performance hints, not an authority for unknown
   Raft-log state. `TermCache` may answer a lookup only within its explicitly
   known index interval; in particular, its final cached term must not be
@@ -187,8 +193,10 @@ High-risk contracts:
   engine.
 - Snapshot lifecycle must not leak:
   generation, transport, application, and cleanup are all coupled.
-- Local reads must only bypass raft when lease and read-progress guarantees are
-  valid.
+- A batched local read reuses its engine snapshot only for the same read ID
+  and lease, while the delegate is still valid. Stale reads and local
+  unversioned transaction preparation take a fresh snapshot and leave the
+  batch cache intact.
 - Resolved-ts `RegionReadProgress` has split ownership: region metadata paths
   may refresh epoch/peers, but leader ID and term must be published by Raft
   Ready leader/term transitions.

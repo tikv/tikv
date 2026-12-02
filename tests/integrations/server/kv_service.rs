@@ -3059,9 +3059,6 @@ fn test_mvcc_scan_memory_and_cf_locks() {
 
 #[test]
 fn test_tso_lease_confirms_empty_pessimistic_rollback_scan() {
-    use std::sync::atomic::Ordering;
-
-    use raftstore::store::{CasualMessage, transport::CasualRouter};
     use tikv_util::config::ReadableDuration;
 
     let (mut cluster, client, ctx) = must_new_cluster_with_cfg_and_kv_client_mul(3, |cluster| {
@@ -3077,20 +3074,7 @@ fn test_tso_lease_confirms_empty_pessimistic_rollback_scan() {
     must_kv_pessimistic_lock(&client, ctx.clone(), b"k2".to_vec(), ts);
 
     let cm = cluster.sim.rl().get_concurrency_manager(store_id);
-    cm.set_max_ts_limit(get_tso(&cluster.pd_client).into());
-    let active = cluster.store_metas[&store_id].lock().unwrap().readers[&ctx.region_id]
-        .tso_read_bound
-        .clone()
-        .unwrap();
-    CasualRouter::send(
-        &cluster.get_router(store_id).unwrap(),
-        ctx.region_id,
-        CasualMessage::RenewLease,
-    )
-    .unwrap();
-    test_util::eventually(Duration::from_millis(10), Duration::from_secs(5), || {
-        active.load(Ordering::Acquire) != 0
-    });
+    must_renew_tso_lease(&cluster, store_id, ctx.region_id, &cm);
 
     // The first scan finds both keys and removes their locks through Raft.
     must_kv_pessimistic_rollback_with_scan_first(&client, ctx.clone(), ts, ts);

@@ -68,9 +68,8 @@ fn test_raft_storage() {
 
 #[test]
 fn test_tso_lease_empty_commit_with_unrelated_apply() {
-    use std::{sync::atomic::Ordering, time::Instant};
+    use std::time::Instant;
 
-    use raftstore::store::{CasualMessage, transport::CasualRouter};
     use tikv_util::config::ReadableDuration;
 
     let mut cluster = new_server_cluster(0, 3);
@@ -100,22 +99,7 @@ fn test_tso_lease_empty_commit_with_unrelated_apply() {
         .unwrap();
 
     let cm = cluster.sim.rl().get_concurrency_manager(store_id);
-    cm.set_max_ts_limit(get_tso(&cluster.pd_client).into());
-    let active = cluster.store_metas[&store_id].lock().unwrap().readers[&region_id]
-        .tso_read_bound
-        .clone()
-        .unwrap();
-    CasualRouter::send(
-        &cluster.get_router(store_id).unwrap(),
-        region_id,
-        CasualMessage::RenewLease,
-    )
-    .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while active.load(Ordering::Acquire) == 0 {
-        assert!(Instant::now() < deadline, "no active TSO lease");
-        thread::sleep(Duration::from_millis(10));
-    }
+    must_renew_tso_lease(&cluster, store_id, region_id, &cm);
 
     // Hold the fresh quorum confirmation after the scheduler found that this
     // already committed key requires no MVCC modifications.

@@ -2946,21 +2946,6 @@ mod tests {
     }
 
     #[test]
-    fn test_tso_lease_pessimistic_lock_response() {
-        let (mut scheduler, _engine) = new_test_scheduler();
-        Arc::get_mut(&mut scheduler.inner)
-            .unwrap()
-            .tso_lease_enabled = true;
-        for in_memory in [false, true] {
-            scheduler
-                .inner
-                .in_memory_pessimistic_lock
-                .store(in_memory, Ordering::SeqCst);
-            assert_eq!(scheduler.pessimistic_lock_mode(), PessimisticLockMode::Sync);
-        }
-    }
-
-    #[test]
     fn test_tso_lease_scheduler_snapshot_paths() {
         use tikv_kv::UnversionedRead::{ConfirmWithoutWrite, LocalLeader, ReadIndex};
         let mut status = kvrpcpb::CheckTxnStatusRequest::default();
@@ -3001,74 +2986,34 @@ mod tests {
 
     #[test]
     fn test_pessimistic_lock_mode() {
-        let engine = TestEngineBuilder::new().build().unwrap();
-        let config = Config {
-            scheduler_concurrency: 1024,
-            scheduler_worker_pool_size: 1,
-            scheduler_pending_write_threshold: ReadableSize(100 * 1024 * 1024),
-            enable_async_apply_prewrite: false,
-            ..Default::default()
-        };
-        let feature_gate = FeatureGate::default();
-        feature_gate.set_version("6.0.0").unwrap();
-        let resource_manager = Arc::new(ResourceGroupManager::default());
-        let controller = resource_manager.derive_controller("test".into(), false);
+        let (mut scheduler, _engine) = new_test_scheduler();
+        let pipelined = scheduler.inner.pipelined_pessimistic_lock.clone();
+        let in_memory = scheduler.inner.in_memory_pessimistic_lock.clone();
+        let gate = scheduler.inner.feature_gate.clone();
 
-        let scheduler = TxnScheduler::new(
-            engine,
-            MockLockManager::new(),
-            ConcurrencyManager::new_for_test(1.into()),
-            &config,
-            DynamicConfigs {
-                pipelined_pessimistic_lock: Arc::new(AtomicBool::new(false)),
-                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
-                wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
-                in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
-                in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
-            },
-            Arc::new(FlowController::Singleton(EngineFlowController::empty())),
-            None,
-            DummyReporter,
-            ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
-            feature_gate.clone(),
-            Some(controller),
-            Some(resource_manager),
-            Arc::new(TxnStatusCache::new_for_test()),
-        );
-        // Use sync mode if pipelined_pessimistic_lock is false.
-        assert_eq!(scheduler.pessimistic_lock_mode(), PessimisticLockMode::Sync);
-        // Use sync mode even when in_memory is true.
-        scheduler
-            .inner
-            .in_memory_pessimistic_lock
-            .store(true, Ordering::SeqCst);
-        assert_eq!(scheduler.pessimistic_lock_mode(), PessimisticLockMode::Sync);
-        // Mode is InMemory when both pipelined and in_memory is true.
-        scheduler
-            .inner
-            .pipelined_pessimistic_lock
-            .store(true, Ordering::SeqCst);
-        assert_eq!(
-            scheduler.pessimistic_lock_mode(),
-            PessimisticLockMode::InMemory
-        );
-        // Test the feature gate. The feature should not work under 6.0.0.
-        unsafe { feature_gate.reset_version("5.4.0").unwrap() };
+        for (pipeline, memory, expected) in [
+            (false, false, PessimisticLockMode::Sync),
+            (false, true, PessimisticLockMode::Sync),
+            (true, false, PessimisticLockMode::Pipelined),
+            (true, true, PessimisticLockMode::InMemory),
+        ] {
+            pipelined.store(pipeline, Ordering::SeqCst);
+            in_memory.store(memory, Ordering::SeqCst);
+            assert_eq!(scheduler.pessimistic_lock_mode(), expected);
+        }
+        unsafe { gate.reset_version("5.4.0").unwrap() };
         assert_eq!(
             scheduler.pessimistic_lock_mode(),
             PessimisticLockMode::Pipelined
         );
-        feature_gate.set_version("6.0.0").unwrap();
-        // Mode is Pipelined when only pipelined is true.
-        scheduler
-            .inner
-            .in_memory_pessimistic_lock
-            .store(false, Ordering::SeqCst);
-        assert_eq!(
-            scheduler.pessimistic_lock_mode(),
-            PessimisticLockMode::Pipelined
-        );
+        gate.set_version("6.0.0").unwrap();
+        Arc::get_mut(&mut scheduler.inner)
+            .unwrap()
+            .tso_lease_enabled = true;
+        for memory in [false, true] {
+            in_memory.store(memory, Ordering::SeqCst);
+            assert_eq!(scheduler.pessimistic_lock_mode(), PessimisticLockMode::Sync);
+        }
     }
 
     #[test]
