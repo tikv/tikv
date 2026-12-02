@@ -122,7 +122,24 @@ High-risk contracts:
   helpers.
 - The live waiter-manager workers, deadlock detector, and lock-manager RPC
   service live under `src/server/lock_manager/*`.
-- `txn/flow_controller/*` controls write pressure behavior.
+- `txn/flow_controller/*` controls write pressure behavior:
+  - `memtable_init` requires both live `num_immutable_mem_table > 0 && >= memtables_threshold`
+    and a sliding-window average above `memtables_threshold`, preventing stale
+    post-burst averages from arming throttling when live memtables are zero.
+  - Both singleton (`FlowChecker::poll_once`) and tablet
+    (`FlowInfoDispatcher::poll_once`) event loops evaluate the tick deadline
+    even when the `FlowInfo` queue is non-empty, so busy queues cannot starve
+    periodic recovery.
+  - Periodic tick recovery (`maybe_recover_memtable_throttle`) only polls live
+    immutable memtable counts for limiters actively owned by `memtable_init`
+    (leaving L0-owned limiters untouched). Before releasing to unlimited,
+    memtable and L0 recovery paths check live pressure on other CFs/L0 and hand
+    off when real pressure remains.
+  - Under L0-owned throttling, `memtable_debt` records the post-clamp delta and
+    defers/transfers flush-path refunds while another CF still has live memtable
+    pressure.
+  - Online disable (`reset_statistics`) clears throttle ownership, memtable
+    flags/debt/history, and L0 `last_speed`.
 
 ### Max-ts dynamic configuration
 
@@ -159,6 +176,10 @@ High-risk contracts:
 - scheduler latency, latch wait, and pending-write signals
 - MVCC conflict, read, and GC-related metrics
 - flow-control and memory-quota behavior
+  - `tikv_scheduler_memtable` is refreshed during active `memtable_init` tick
+    recovery checks; in tablet mode this gauge is keyed only by CF (reflecting
+    the latest region update), so use aggregated `tikv_scheduler_throttle_cf`
+    to count throttled regions.
 - lock-wait and deadlock diagnostics
 - PD read-flow reports include reads performed by foreground write commands;
   inspect `txn/sched_pool.rs` when PD read bytes do not match the read-pool
