@@ -551,6 +551,27 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
         }
     }
 
+    fn poll_once(
+        &mut self,
+        flow_info_receiver: &Receiver<FlowInfo>,
+        deadline: &mut std::time::Instant,
+    ) {
+        let msg = flow_info_receiver.recv_deadline(*deadline);
+        let timed_out = matches!(msg, Err(RecvTimeoutError::Timeout));
+        if !timed_out {
+            self.on_flow_info_msg(msg);
+        }
+        if timed_out || std::time::Instant::now() >= *deadline {
+            self.maybe_recover_memtable_throttle();
+            let (rate, cf_throttle_flags) = self.update_statistics();
+            for (cf, val) in cf_throttle_flags {
+                SCHED_THROTTLE_CF_GAUGE.with_label_values(&[cf]).set(val);
+            }
+            SCHED_WRITE_FLOW_GAUGE.set(rate as i64);
+            *deadline = std::time::Instant::now() + TICK_DURATION;
+        }
+    }
+
     fn start(self, rx: Receiver<Msg>, flow_info_receiver: Receiver<FlowInfo>) -> JoinHandle<()> {
         Builder::new()
             .name(thd_name!("flow-checker"))
@@ -567,20 +588,7 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
                         Err(_) => {}
                     }
 
-                    let msg = flow_info_receiver.recv_deadline(deadline);
-                    let timed_out = matches!(msg, Err(RecvTimeoutError::Timeout));
-                    if !timed_out {
-                        checker.on_flow_info_msg(msg);
-                    }
-                    if timed_out || std::time::Instant::now() >= deadline {
-                        checker.maybe_recover_memtable_throttle();
-                        let (rate, cf_throttle_flags) = checker.update_statistics();
-                        for (cf, val) in cf_throttle_flags {
-                            SCHED_THROTTLE_CF_GAUGE.with_label_values(&[cf]).set(val);
-                        }
-                        SCHED_WRITE_FLOW_GAUGE.set(rate as i64);
-                        deadline = std::time::Instant::now() + TICK_DURATION;
-                    }
+                    checker.poll_once(&flow_info_receiver, &mut deadline);
                 }
             })
             .unwrap()
@@ -663,9 +671,11 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
         self.update_speed_limit(f64::INFINITY);
     }
 
-    /// Actively checks for recovery on the periodic tick only when memtable
-    /// throttling is active, avoiding unnecessary engine property queries and
-    /// avoiding event-side mutations from `on_memtable_change`/`on_l0_change`.
+    /// Actively checks for recovery on the periodic tick only when
+    /// memtable-initiated throttling is active, avoiding unnecessary engine
+    /// property queries, avoiding event-side mutations from
+    /// `on_memtable_change`/`on_l0_change`, and leaving L0-owned limiter
+    /// speed untouched.
     pub(super) fn maybe_recover_memtable_throttle(&mut self) {
         let control_cfg = self.config_tracker.value().clone();
         if !control_cfg.enable || self.limiter.speed_limit() == f64::INFINITY {
@@ -683,34 +693,6 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
             if !Self::has_memtable_pressure(num_memtables, memtables_threshold) {
                 self.recover_from_memtable_throttle(&owner_cf);
             }
-            return;
-        }
-
-        let debt_cfs: Vec<String> = self
-            .cf_checkers
-            .iter()
-            .filter(|(_, c)| c.memtable_debt != 0.0)
-            .map(|(cf, _)| cf.clone())
-            .collect();
-        if debt_cfs.is_empty() {
-            return;
-        }
-
-        let mut total_debt_refund = 0.0;
-        for cf in debt_cfs {
-            let num_memtables = self.engine.num_immutable_mem_table(self.region_id, &cf);
-            SCHED_MEMTABLE_GAUGE
-                .with_label_values(&[&cf])
-                .set(num_memtables as i64);
-            if !Self::has_memtable_pressure(num_memtables, memtables_threshold) {
-                let checker = self.cf_checkers.get_mut(&cf).unwrap();
-                total_debt_refund += checker.memtable_debt;
-                checker.memtable_debt = 0.0;
-            }
-        }
-        if total_debt_refund != 0.0 {
-            let speed = self.limiter.speed_limit() + total_debt_refund * 1024.0 * 1024.0;
-            self.update_speed_limit(speed);
         }
     }
 
@@ -2412,70 +2394,30 @@ pub(super) mod tests {
 
     #[test]
     fn test_flow_controller_memtable_singleton_busy_queue_tick_recovery() {
-        use std::sync::atomic::AtomicBool;
+        let (mut checker, stub, limiter) = new_multi_cf_checker(&["default", "lock"]);
+        let (tx, rx) = mpsc::sync_channel(4);
 
-        let stub = EngineStub::new();
-        let (tx, rx) = mpsc::sync_channel(64);
-        let flow_controller = FlowController::Singleton(EngineFlowController::new(
-            &FlowControlConfig::default(),
-            stub.clone(),
-            rx,
-        ));
+        // Trigger memtable_init on lock CF, then drop live memtables to 0.
+        stub.set_memtables("lock", 8);
+        checker.on_memtable_change("lock");
+        assert_ne!(limiter.speed_limit(), f64::INFINITY);
+        assert_eq!(checker.throttle_cf.as_deref(), Some("lock"));
+        stub.set_memtables("lock", 0);
 
-        // Clear on_start_memtable and wait for a tick so the 0-memtable flush
-        // and write-flow sample are both processed before storing 8.
-        stub.0.num_memtables.store(0, Ordering::Relaxed);
-        send_flow_info(&tx, 0);
-        assert_eq!(flow_controller.consume(0, 2000), Duration::ZERO);
-        loop {
-            if flow_controller.total_bytes_consumed(0) == 0 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        // Queue a non-timeout message AND set deadline in the past so
+        // recv_deadline returns Ok(msg) instead of Timeout.
+        tx.send(FlowInfo::L0Intra("default".to_string(), 0, 0))
+            .unwrap();
+        let mut deadline = std::time::Instant::now() - Duration::from_secs(1);
 
-        // Trigger memtable_init.
-        stub.0.num_memtables.store(8, Ordering::Relaxed);
-        send_flow_info(&tx, 0);
-        send_flow_info(&tx, 0);
-        for _ in 0..30 {
-            if !flow_controller.is_unlimited(0) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(!flow_controller.is_unlimited(0));
+        checker.poll_once(&rx, &mut deadline);
 
-        // Drop live memtable count to 0 and maintain a continuous non-empty
-        // backlog in the FlowInfo channel so recv_deadline never hits Timeout.
-        stub.0.num_memtables.store(0, Ordering::Relaxed);
-        for _ in 0..64 {
-            let _ = tx.try_send(FlowInfo::L0Intra("default".to_string(), 0, 0));
-        }
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_clone = stop.clone();
-        let tx_clone = tx.clone();
-        let flooder = std::thread::spawn(move || {
-            while !stop_clone.load(Ordering::Relaxed) {
-                if tx_clone
-                    .try_send(FlowInfo::L0Intra("default".to_string(), 0, 0))
-                    .is_err()
-                {
-                    std::thread::yield_now();
-                }
-            }
-        });
-
-        for _ in 0..30 {
-            if flow_controller.is_unlimited(0) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        stop.store(true, Ordering::Relaxed);
-        flooder.join().unwrap();
-
-        assert!(flow_controller.is_unlimited(0));
+        // The queued message was consumed AND recovery still ran in the same tick.
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(limiter.speed_limit(), f64::INFINITY);
+        assert!(checker.throttle_cf.is_none());
+        assert!(!checker.cf_checkers["lock"].memtable_init_speed);
+        assert!(deadline > std::time::Instant::now());
     }
 
     #[test]
@@ -2535,10 +2477,17 @@ pub(super) mod tests {
         checker.on_memtable_change("lock");
         assert!((limiter.speed_limit() - MIN_THROTTLE_SPEED).abs() < f64::EPSILON);
 
-        // When lock CF recovers on tick, refunding memtable_debt must restore
-        // the original 512 KiB/s L0 limit rather than overshooting to > 1 MiB/s.
+        // Under L0-owned throttling, periodic tick recovery must not refund
+        // memtable_debt or alter the L0 limiter (avoiding overwriting L0 slowdowns).
         stub.set_memtables("lock", 0);
+        let queries_before_tick = stub.memtable_queries();
         checker.maybe_recover_memtable_throttle();
+        assert_eq!(stub.memtable_queries(), queries_before_tick);
+        assert!((limiter.speed_limit() - MIN_THROTTLE_SPEED).abs() < f64::EPSILON);
+
+        // When lock CF flushes down to 0 via event path, clamped debt restores
+        // the original 512 KiB/s L0 limit without overshooting above 1 MiB/s.
+        checker.on_memtable_change("lock");
         assert_eq!(checker.cf_checkers["lock"].memtable_debt, 0.0);
         assert!((limiter.speed_limit() - l0_speed).abs() < 1e-6);
     }
