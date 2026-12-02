@@ -569,6 +569,7 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
 
                     let msg = flow_info_receiver.recv_deadline(deadline);
                     if let Err(RecvTimeoutError::Timeout) = msg {
+                        checker.maybe_recover_memtable_throttle();
                         let (rate, cf_throttle_flags) = checker.update_statistics();
                         for (cf, val) in cf_throttle_flags {
                             SCHED_THROTTLE_CF_GAUGE.with_label_values(&[cf]).set(val);
@@ -581,6 +582,130 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
                 }
             })
             .unwrap()
+    }
+
+    fn clear_throttle_state(&mut self) {
+        self.throttle_cf = None;
+        for cf_checker in self.cf_checkers.values_mut() {
+            cf_checker.memtable_init_speed = false;
+            cf_checker.memtable_debt = 0.0;
+        }
+    }
+
+    fn active_memtable_throttle_cf(&self) -> Option<&str> {
+        if self.limiter.speed_limit() == f64::INFINITY {
+            return None;
+        }
+        self.throttle_cf.as_deref().filter(|cf| {
+            self.cf_checkers
+                .get(*cf)
+                .is_some_and(|c| c.memtable_init_speed)
+        })
+    }
+
+    fn recover_from_memtable_throttle(&mut self, recovered_cf: &str) {
+        if let Some(cf_checker) = self.cf_checkers.get_mut(recovered_cf) {
+            cf_checker.memtable_init_speed = false;
+            cf_checker.memtable_debt = 0.0;
+        }
+
+        let control_cfg = self.config_tracker.value().clone();
+        let memtables_threshold = control_cfg.memtables_threshold;
+        let l0_files_threshold = control_cfg.l0_files_threshold;
+
+        // Check live immutable memtable counts on other CFs so a stale sample
+        // cannot block recovery, while genuine pressure on another CF can take
+        // over throttling.
+        let next_memtable_cf = self
+            .cf_checkers
+            .iter()
+            .filter(|(cf, c)| cf.as_str() != recovered_cf && !c.on_start_memtable)
+            .filter_map(|(cf, _)| {
+                let n = self.engine.num_immutable_mem_table(self.region_id, cf);
+                (n > 0 && n >= memtables_threshold).then(|| (cf.clone(), n))
+            })
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+            .map(|(cf, _)| cf);
+
+        if let Some(next_cf) = next_memtable_cf {
+            self.throttle_cf = Some(next_cf.clone());
+            self.cf_checkers
+                .get_mut(&next_cf)
+                .unwrap()
+                .memtable_init_speed = true;
+            return;
+        }
+
+        // If any CF (including the recovering CF whose memtables just flushed)
+        // has live L0 pressure, hand off the shared limiter to L0 throttling.
+        let next_l0_cf = self
+            .cf_checkers
+            .iter()
+            .filter(|(_, c)| !c.on_start_l0_files)
+            .filter_map(|(cf, _)| {
+                let n = self.engine.num_files_at_level(self.region_id, cf, 0);
+                (n > l0_files_threshold).then(|| (cf.clone(), n))
+            })
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+            .map(|(cf, _)| cf);
+
+        if let Some(l0_cf) = next_l0_cf {
+            self.throttle_cf = Some(l0_cf);
+            return;
+        }
+
+        self.update_speed_limit(f64::INFINITY);
+    }
+
+    /// Actively checks for recovery on the periodic tick only when memtable
+    /// throttling is active, avoiding unnecessary engine property queries and
+    /// avoiding event-side mutations from `on_memtable_change`/`on_l0_change`.
+    pub(super) fn maybe_recover_memtable_throttle(&mut self) {
+        let control_cfg = self.config_tracker.value().clone();
+        if !control_cfg.enable || self.limiter.speed_limit() == f64::INFINITY {
+            return;
+        }
+
+        let memtables_threshold = control_cfg.memtables_threshold;
+        if let Some(owner_cf) = self.active_memtable_throttle_cf().map(str::to_owned) {
+            let num_memtables = self
+                .engine
+                .num_immutable_mem_table(self.region_id, &owner_cf);
+            SCHED_MEMTABLE_GAUGE
+                .with_label_values(&[&owner_cf])
+                .set(num_memtables as i64);
+            if num_memtables == 0 || num_memtables < memtables_threshold {
+                self.recover_from_memtable_throttle(&owner_cf);
+            }
+            return;
+        }
+
+        let debt_cfs: Vec<String> = self
+            .cf_checkers
+            .iter()
+            .filter(|(_, c)| c.memtable_debt != 0.0)
+            .map(|(cf, _)| cf.clone())
+            .collect();
+        if debt_cfs.is_empty() {
+            return;
+        }
+
+        let mut total_debt_refund = 0.0;
+        for cf in debt_cfs {
+            let num_memtables = self.engine.num_immutable_mem_table(self.region_id, &cf);
+            SCHED_MEMTABLE_GAUGE
+                .with_label_values(&[&cf])
+                .set(num_memtables as i64);
+            if num_memtables == 0 || num_memtables < memtables_threshold {
+                let checker = self.cf_checkers.get_mut(&cf).unwrap();
+                total_debt_refund += checker.memtable_debt;
+                checker.memtable_debt = 0.0;
+            }
+        }
+        if total_debt_refund != 0.0 {
+            let speed = self.limiter.speed_limit() + total_debt_refund * 1024.0 * 1024.0;
+            self.update_speed_limit(speed);
+        }
     }
 
     pub fn reset_statistics(&mut self) {
@@ -602,7 +727,10 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
         SCHED_DISCARD_RATIO_GAUGE.set(0);
         self.discard_ratio.store(0, Ordering::Relaxed);
         self.wait_for_destroy_range_finish = false;
+        self.clear_throttle_state();
+        self.last_speed = 0.0;
         for cf_checker in self.cf_checkers.values_mut() {
+            cf_checker.last_num_memtables = Smoother::default();
             cf_checker.pending_bytes_before_unsafe_destroy_range = None;
             cf_checker.base_level_jump_candidate_baseline_log2 = None;
             cf_checker.base_level_jump_guard_baseline_log2 = None;
@@ -975,39 +1103,58 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
             }
         }
 
-        for c in self.cf_checkers.values() {
-            if num_memtables < c.last_num_memtables.get_recent() {
-                return;
-            }
-        }
-
-        let checker = self.cf_checkers.get_mut(cf).unwrap();
+        let memtable_pressure = num_memtables > 0 && num_memtables >= memtables_threshold;
+        let should_throttle =
+            memtable_pressure && checker.last_num_memtables.get_avg() > memtables_threshold as f64;
         let is_throttled = self.limiter.speed_limit() != f64::INFINITY;
-        let should_throttle = checker.last_num_memtables.get_avg() > memtables_threshold as f64;
-        let throttle = if !is_throttled && should_throttle {
+
+        if !is_throttled && should_throttle {
             SCHED_THROTTLE_ACTION_COUNTER
                 .with_label_values(&[cf, "memtable_init"])
                 .inc();
             let x = self.write_flow_recorder.get_percentile_90();
-            if x == 0 {
+            let throttle = if x == 0 {
                 f64::INFINITY
             } else {
-                checker.memtable_init_speed = true;
+                self.cf_checkers.get_mut(cf).unwrap().memtable_init_speed = true;
                 self.throttle_cf = Some(cf.to_string());
                 x as f64
+            };
+            self.update_speed_limit(throttle);
+        } else if is_throttled && !should_throttle {
+            // should not throttle memtable on this CF
+            if self.cf_checkers[cf].memtable_init_speed {
+                self.recover_from_memtable_throttle(cf);
+                return;
             }
-        } else if is_throttled && (!should_throttle || num_memtables < memtables_threshold) {
-            // should not throttle memtable
-            if checker.memtable_init_speed {
-                checker.memtable_init_speed = false;
-                f64::INFINITY
-            } else {
+            if let Some(owner_cf) = self.active_memtable_throttle_cf().map(str::to_owned) {
+                let owner_num_memtables = self
+                    .engine
+                    .num_immutable_mem_table(self.region_id, &owner_cf);
+                if owner_num_memtables == 0 || owner_num_memtables < memtables_threshold {
+                    self.recover_from_memtable_throttle(&owner_cf);
+                    return;
+                }
+            }
+            let checker = self.cf_checkers.get_mut(cf).unwrap();
+            if checker.memtable_debt != 0.0 {
                 let speed = self.limiter.speed_limit() + checker.memtable_debt * 1024.0 * 1024.0;
                 checker.memtable_debt = 0.0;
-                speed
+                self.update_speed_limit(speed);
             }
         } else if is_throttled && should_throttle {
+            for other_cf in self.cf_checkers.keys() {
+                if other_cf != cf
+                    && num_memtables
+                        < self
+                            .engine
+                            .num_immutable_mem_table(self.region_id, other_cf)
+                {
+                    return;
+                }
+            }
             // should throttle
+            let checker = self.cf_checkers.get_mut(cf).unwrap();
             let diff = match num_memtables.cmp(&prev) {
                 std::cmp::Ordering::Greater => {
                     checker.memtable_debt += 1.0;
@@ -1022,12 +1169,11 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
                     0.0
                 }
             };
-            self.limiter.speed_limit() + diff * 1024.0 * 1024.0
+            let throttle = self.limiter.speed_limit() + diff * 1024.0 * 1024.0;
+            self.update_speed_limit(throttle);
         } else {
-            f64::INFINITY
-        };
-
-        self.update_speed_limit(throttle);
+            self.update_speed_limit(f64::INFINITY);
+        }
     }
 
     fn collect_l0_consumption_stats(&mut self, cf: &str, l0_bytes: u64) {
@@ -1106,19 +1252,20 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
             }
         }
 
-        if let Some(throttle_cf) = self.throttle_cf.as_ref() {
-            if &cf != throttle_cf {
+        if let Some(old_cf) = self.throttle_cf.as_ref().cloned() {
+            if cf != old_cf {
                 // to avoid throttle cf changes back and forth, only change it
-                // when the other is much higher.
-                if num_l0_files
-                    > self.cf_checkers[throttle_cf]
-                        .long_term_num_l0_files
-                        .get_max()
-                        + 4
+                // when the other is much higher and exceeds the L0 threshold.
+                if num_l0_files > l0_files_threshold
+                    && num_l0_files > self.cf_checkers[&old_cf].long_term_num_l0_files.get_max() + 4
                 {
                     SCHED_THROTTLE_ACTION_COUNTER
                         .with_label_values(&[&cf, "change_throttle_cf"])
                         .inc();
+                    if let Some(old_checker) = self.cf_checkers.get_mut(&old_cf) {
+                        old_checker.memtable_init_speed = false;
+                        old_checker.memtable_debt = 0.0;
+                    }
                     self.throttle_cf = Some(cf.clone());
                 } else {
                     return;
@@ -1162,7 +1309,7 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
             throttle = MIN_THROTTLE_SPEED;
         }
         if throttle > MAX_THROTTLE_SPEED {
-            self.throttle_cf = None;
+            self.clear_throttle_state();
             throttle = f64::INFINITY;
         }
         SCHED_THROTTLE_FLOW_GAUGE.set(if throttle == f64::INFINITY {
@@ -1887,5 +2034,341 @@ pub(super) mod tests {
             .store(1000 * 1024 * 1024 * 1024, Ordering::Relaxed);
         send_flow_info(&tx, region_id);
         assert!(flow_controller.discard_ratio(region_id) > f64::EPSILON);
+    }
+
+    #[derive(Clone)]
+    struct MultiCfEngineStub(Arc<MultiCfEngineStubInner>);
+
+    struct MultiCfEngineStubInner {
+        cfs: Vec<String>,
+        num_memtables: HashMap<String, AtomicU64>,
+        num_l0_files: HashMap<String, AtomicU64>,
+        memtable_queries: AtomicU64,
+    }
+
+    impl MultiCfEngineStub {
+        fn new(cfs: &[&str]) -> Self {
+            let mut num_memtables = HashMap::default();
+            let mut num_l0_files = HashMap::default();
+            for cf in cfs {
+                num_memtables.insert((*cf).to_string(), AtomicU64::new(0));
+                num_l0_files.insert((*cf).to_string(), AtomicU64::new(0));
+            }
+            Self(Arc::new(MultiCfEngineStubInner {
+                cfs: cfs.iter().map(|s| (*s).to_string()).collect(),
+                num_memtables,
+                num_l0_files,
+                memtable_queries: AtomicU64::new(0),
+            }))
+        }
+
+        fn set_memtables(&self, cf: &str, v: u64) {
+            self.0.num_memtables[cf].store(v, Ordering::Relaxed);
+        }
+
+        fn set_l0(&self, cf: &str, v: u64) {
+            self.0.num_l0_files[cf].store(v, Ordering::Relaxed);
+        }
+
+        fn memtable_queries(&self) -> u64 {
+            self.0.memtable_queries.load(Ordering::Relaxed)
+        }
+    }
+
+    impl FlowControlFactorStore for MultiCfEngineStub {
+        fn cf_names(&self, _region_id: u64) -> Vec<String> {
+            self.0.cfs.clone()
+        }
+
+        fn num_files_at_level(&self, _region_id: u64, cf: &str, _level: usize) -> u64 {
+            self.0.num_l0_files[cf].load(Ordering::Relaxed)
+        }
+
+        fn num_immutable_mem_table(&self, _region_id: u64, cf: &str) -> u64 {
+            self.0.memtable_queries.fetch_add(1, Ordering::Relaxed);
+            self.0.num_memtables[cf].load(Ordering::Relaxed)
+        }
+
+        fn pending_compaction_bytes(&self, _region_id: u64, _cf: &str) -> u64 {
+            0
+        }
+    }
+
+    fn new_multi_cf_checker(
+        cfs: &[&str],
+    ) -> (
+        FlowChecker<MultiCfEngineStub>,
+        MultiCfEngineStub,
+        Arc<Limiter>,
+    ) {
+        let config = FlowControlConfig::default();
+        let stub = MultiCfEngineStub::new(cfs);
+        let limiter = Arc::new(Limiter::new(f64::INFINITY));
+        let mut checker = FlowChecker::new(
+            Arc::new(VersionTrack::new(config)),
+            stub.clone(),
+            Arc::new(AtomicU32::new(0)),
+            limiter.clone(),
+        );
+        checker.write_flow_recorder.observe(1024);
+        for cf_checker in checker.cf_checkers.values_mut() {
+            cf_checker.on_start_memtable = false;
+            cf_checker.on_start_l0_files = false;
+        }
+        (checker, stub, limiter)
+    }
+
+    #[test]
+    fn test_flow_controller_memtable_no_false_trigger_when_current_zero() {
+        let (mut checker, stub, limiter) = new_multi_cf_checker(&["default", "lock", "write"]);
+
+        // Simulate a big-txn burst on lock CF followed by draining below threshold.
+        for n in [26, 20, 15, 10, 8] {
+            stub.set_memtables("lock", n);
+            checker.on_memtable_change("lock");
+        }
+        assert_ne!(limiter.speed_limit(), f64::INFINITY);
+
+        // Burst drains to 1 and releases throttling, while sliding-window avg remains >
+        // 5.
+        stub.set_memtables("lock", 1);
+        checker.on_memtable_change("lock");
+        assert_eq!(limiter.speed_limit(), f64::INFINITY);
+        assert!(checker.throttle_cf.is_none());
+        assert!(checker.cf_checkers["lock"].last_num_memtables.get_avg() > 5.0);
+
+        // Subsequent manual-compaction flush with 0 immutable memtables must NOT
+        // re-trigger.
+        stub.set_memtables("lock", 0);
+        checker.on_memtable_change("lock");
+        assert_eq!(limiter.speed_limit(), f64::INFINITY);
+        assert!(checker.throttle_cf.is_none());
+        assert!(!checker.cf_checkers["lock"].memtable_init_speed);
+    }
+
+    #[test]
+    fn test_flow_controller_memtable_tick_recovery_without_flush() {
+        let (mut checker, stub, limiter) = new_multi_cf_checker(&["default", "lock", "write"]);
+
+        // Enter memtable_init throttling on lock CF.
+        stub.set_memtables("lock", 8);
+        checker.on_memtable_change("lock");
+        assert_ne!(limiter.speed_limit(), f64::INFINITY);
+        assert_eq!(checker.throttle_cf.as_deref(), Some("lock"));
+        assert!(checker.cf_checkers["lock"].memtable_init_speed);
+
+        let sample_count_before = checker.cf_checkers["lock"].last_num_memtables.get_count();
+
+        // While pressure remains >= threshold, tick must keep throttling without
+        // mutating samples.
+        checker.maybe_recover_memtable_throttle();
+        assert_ne!(limiter.speed_limit(), f64::INFINITY);
+        assert_eq!(
+            checker.cf_checkers["lock"].last_num_memtables.get_count(),
+            sample_count_before
+        );
+
+        // Pressure drops to 0 without any new flush; tick should actively release.
+        stub.set_memtables("lock", 0);
+        checker.maybe_recover_memtable_throttle();
+        assert_eq!(limiter.speed_limit(), f64::INFINITY);
+        assert!(checker.throttle_cf.is_none());
+        assert!(!checker.cf_checkers["lock"].memtable_init_speed);
+        assert_eq!(checker.cf_checkers["lock"].memtable_debt, 0.0);
+        assert_eq!(
+            checker.cf_checkers["lock"].last_num_memtables.get_count(),
+            sample_count_before
+        );
+
+        // Once unthrottled, ticks should not query engine memtable properties.
+        let queries_after_recovery = stub.memtable_queries();
+        checker.maybe_recover_memtable_throttle();
+        assert_eq!(stub.memtable_queries(), queries_after_recovery);
+    }
+
+    #[test]
+    fn test_flow_controller_memtable_singleton_thread_tick_recovery() {
+        let stub = EngineStub::new();
+        let (tx, rx) = mpsc::sync_channel(0);
+        let flow_controller = FlowController::Singleton(EngineFlowController::new(
+            &FlowControlConfig::default(),
+            stub.clone(),
+            rx,
+        ));
+
+        assert_eq!(flow_controller.consume(0, 2000), Duration::ZERO);
+        loop {
+            if flow_controller.total_bytes_consumed(0) == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        // Clear on_start_memtable, then trigger memtable_init.
+        stub.0.num_memtables.store(0, Ordering::Relaxed);
+        send_flow_info(&tx, 0);
+        stub.0.num_memtables.store(8, Ordering::Relaxed);
+        send_flow_info(&tx, 0);
+        send_flow_info(&tx, 0);
+        assert!(!flow_controller.is_unlimited(0));
+
+        // Drop live immutable memtable count to 0 without sending another flush.
+        stub.0.num_memtables.store(0, Ordering::Relaxed);
+        for _ in 0..30 {
+            if flow_controller.is_unlimited(0) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(flow_controller.is_unlimited(0));
+    }
+
+    #[test]
+    fn test_flow_controller_memtable_cross_cf_stale_sample_does_not_block_recovery() {
+        let (mut checker, stub, limiter) = new_multi_cf_checker(&["default", "lock", "write"]);
+
+        // Record a stale sample of 1 on write CF, then drop its live value to 0 without
+        // flushing.
+        stub.set_memtables("write", 1);
+        checker.on_memtable_change("write");
+        assert_eq!(
+            checker.cf_checkers["write"].last_num_memtables.get_recent(),
+            1
+        );
+        stub.set_memtables("write", 0);
+
+        // Lock CF enters memtable_init throttling.
+        stub.set_memtables("lock", 8);
+        checker.on_memtable_change("lock");
+        assert_ne!(limiter.speed_limit(), f64::INFINITY);
+        assert_eq!(checker.throttle_cf.as_deref(), Some("lock"));
+
+        // Lock CF flushes down to 0: write CF's stale recent=1 must not block release.
+        stub.set_memtables("lock", 0);
+        checker.on_memtable_change("lock");
+        assert_eq!(limiter.speed_limit(), f64::INFINITY);
+        assert!(checker.throttle_cf.is_none());
+        assert!(!checker.cf_checkers["lock"].memtable_init_speed);
+    }
+
+    #[test]
+    fn test_flow_controller_memtable_recovery_handoff_to_other_cf_and_l0() {
+        // Case 1: Handoff to another CF that still has real memtable pressure.
+        let (mut checker, stub, limiter) = new_multi_cf_checker(&["default", "lock", "write"]);
+        stub.set_memtables("lock", 8);
+        checker.on_memtable_change("lock");
+        assert_eq!(checker.throttle_cf.as_deref(), Some("lock"));
+
+        stub.set_memtables("write", 7);
+        stub.set_memtables("lock", 0);
+        checker.maybe_recover_memtable_throttle();
+        assert_ne!(limiter.speed_limit(), f64::INFINITY);
+        assert_eq!(checker.throttle_cf.as_deref(), Some("write"));
+        assert!(!checker.cf_checkers["lock"].memtable_init_speed);
+        assert!(checker.cf_checkers["write"].memtable_init_speed);
+
+        stub.set_memtables("write", 0);
+        checker.maybe_recover_memtable_throttle();
+        assert_eq!(limiter.speed_limit(), f64::INFINITY);
+        assert!(checker.throttle_cf.is_none());
+        assert!(!checker.cf_checkers["write"].memtable_init_speed);
+
+        // Case 2: Handoff to L0 throttling when another CF still has live L0 pressure.
+        stub.set_memtables("lock", 8);
+        checker.on_memtable_change("lock");
+        assert_eq!(checker.throttle_cf.as_deref(), Some("lock"));
+
+        stub.set_l0("default", 25);
+        stub.set_memtables("lock", 0);
+        checker.maybe_recover_memtable_throttle();
+        assert_ne!(limiter.speed_limit(), f64::INFINITY);
+        assert_eq!(checker.throttle_cf.as_deref(), Some("default"));
+        assert!(!checker.cf_checkers["lock"].memtable_init_speed);
+        assert!(!checker.cf_checkers["default"].memtable_init_speed);
+
+        // Under L0-only throttling, memtable tick must not query memtables or release
+        // L0.
+        let queries_under_l0 = stub.memtable_queries();
+        checker.maybe_recover_memtable_throttle();
+        assert_eq!(stub.memtable_queries(), queries_under_l0);
+        assert_ne!(limiter.speed_limit(), f64::INFINITY);
+
+        // Once default CF's L0 drops below threshold, on_l0_change releases throttling.
+        stub.set_l0("default", 5);
+        checker.collect_l0_consumption_stats("default", 1024);
+        checker.on_l0_change("default".to_string());
+        assert_eq!(limiter.speed_limit(), f64::INFINITY);
+        assert!(checker.throttle_cf.is_none());
+    }
+
+    #[test]
+    fn test_flow_controller_l0_takeover_clears_old_memtable_state() {
+        let (mut checker, stub, limiter) = new_multi_cf_checker(&["default", "lock"]);
+
+        stub.set_memtables("lock", 8);
+        checker.on_memtable_change("lock");
+        stub.set_memtables("lock", 9);
+        checker.on_memtable_change("lock");
+        assert_eq!(checker.throttle_cf.as_deref(), Some("lock"));
+        assert!(checker.cf_checkers["lock"].memtable_init_speed);
+        assert!(checker.cf_checkers["lock"].memtable_debt > 0.0);
+
+        // A CF below l0_files_threshold (20) must not steal throttle_cf even if >
+        // old_max + 4.
+        stub.set_l0("default", 10);
+        checker.collect_l0_production_stats("default", 1024);
+        checker.on_l0_change("default".to_string());
+        assert_eq!(checker.throttle_cf.as_deref(), Some("lock"));
+        assert!(checker.cf_checkers["lock"].memtable_init_speed);
+
+        // A CF above l0_files_threshold takes over and clears the old CF's memtable
+        // flags.
+        stub.set_l0("default", 25);
+        checker.collect_l0_production_stats("default", 1024);
+        checker.on_l0_change("default".to_string());
+        assert_eq!(checker.throttle_cf.as_deref(), Some("default"));
+        assert!(!checker.cf_checkers["lock"].memtable_init_speed);
+        assert_eq!(checker.cf_checkers["lock"].memtable_debt, 0.0);
+        assert_ne!(limiter.speed_limit(), f64::INFINITY);
+
+        // When default L0 recovers, throttling clears completely with no stale lock
+        // state.
+        stub.set_l0("default", 5);
+        checker.collect_l0_consumption_stats("default", 1024);
+        checker.on_l0_change("default".to_string());
+        assert_eq!(limiter.speed_limit(), f64::INFINITY);
+        assert!(checker.throttle_cf.is_none());
+        assert!(!checker.cf_checkers["lock"].memtable_init_speed);
+    }
+
+    #[test]
+    fn test_flow_controller_reset_statistics_clears_memtable_throttle_state() {
+        let (mut checker, stub, limiter) = new_multi_cf_checker(&["default", "lock"]);
+
+        stub.set_memtables("lock", 8);
+        checker.on_memtable_change("lock");
+        stub.set_memtables("lock", 9);
+        checker.on_memtable_change("lock");
+        checker.last_speed = 12345.0;
+        assert_ne!(limiter.speed_limit(), f64::INFINITY);
+        assert_eq!(checker.throttle_cf.as_deref(), Some("lock"));
+        assert!(checker.cf_checkers["lock"].memtable_init_speed);
+        assert!(checker.cf_checkers["lock"].memtable_debt > 0.0);
+
+        checker.reset_statistics();
+
+        assert_eq!(limiter.speed_limit(), f64::INFINITY);
+        assert!(checker.throttle_cf.is_none());
+        assert_eq!(checker.last_speed, 0.0);
+        assert!(!checker.cf_checkers["lock"].memtable_init_speed);
+        assert_eq!(checker.cf_checkers["lock"].memtable_debt, 0.0);
+        assert_eq!(
+            checker.cf_checkers["lock"].last_num_memtables.get_count(),
+            0
+        );
+
+        let (_, cf_throttle_flags) = checker.update_statistics();
+        assert_eq!(cf_throttle_flags.get("lock"), Some(&0));
+        assert_eq!(cf_throttle_flags.get("default"), Some(&0));
     }
 }

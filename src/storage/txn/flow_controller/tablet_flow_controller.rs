@@ -255,6 +255,7 @@ impl FlowInfoDispatcher {
                             let mut total_rate = 0.0;
                             let mut cf_throttle_flags = HashMap::default();
                             for checker in (*checkers).values_mut() {
+                                checker.maybe_recover_memtable_throttle();
                                 let (rate, tablet_cf_throttle_flags) = checker.update_statistics();
                                 total_rate += rate;
                                 for (key, val) in tablet_cf_throttle_flags {
@@ -632,5 +633,45 @@ mod tests {
             &tx,
             region_id,
         );
+    }
+
+    #[test]
+    fn test_tablet_flow_controller_memtable_tick_recovery() {
+        let (_dir, flow_controller, tx, reg) = create_tablet_flow_controller();
+        let region_id = 5_u64;
+        let tablet_suffix = 5_u64;
+        let tablet_context = TabletContext::with_infinite_region(region_id, Some(tablet_suffix));
+        let mut cached = reg.load(tablet_context, false).unwrap();
+        let stub = cached.latest().unwrap().clone();
+        tx.send(FlowInfo::Created(region_id)).unwrap();
+        tx.send(FlowInfo::L0Intra("default".to_string(), 0, region_id))
+            .unwrap();
+
+        assert_eq!(flow_controller.consume(region_id, 2000), Duration::ZERO);
+        loop {
+            if flow_controller.total_bytes_consumed(region_id) == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        // Pass on_start_memtable, then trigger memtable_init on the tablet checker.
+        stub.0.num_memtables.store(0, Ordering::Relaxed);
+        send_flow_info(&tx, region_id);
+        stub.0.num_memtables.store(8, Ordering::Relaxed);
+        send_flow_info(&tx, region_id);
+        send_flow_info(&tx, region_id);
+        assert!(!flow_controller.is_unlimited(region_id));
+
+        // Drop live immutable memtable count to 0 without sending another flush;
+        // tablet dispatcher tick should actively recover throttling.
+        stub.0.num_memtables.store(0, Ordering::Relaxed);
+        for _ in 0..30 {
+            if flow_controller.is_unlimited(region_id) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(flow_controller.is_unlimited(region_id));
     }
 }
