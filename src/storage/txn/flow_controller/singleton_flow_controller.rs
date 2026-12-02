@@ -1126,10 +1126,20 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
                     return;
                 }
             }
-            let checker = self.cf_checkers.get_mut(cf).unwrap();
-            if checker.memtable_debt != 0.0 {
-                let speed = self.limiter.speed_limit() + checker.memtable_debt * 1024.0 * 1024.0;
-                checker.memtable_debt = 0.0;
+            let debt = self.cf_checkers[cf].memtable_debt;
+            if debt != 0.0 {
+                if debt > 0.0 {
+                    if let Some(other_cf) = self.find_memtable_pressure_cf(Some(cf)) {
+                        // Another CF still has live memtable pressure; defer refund by
+                        // transferring debt to it so protection is not relaxed prematurely
+                        // and the debt is refunded once that CF recovers.
+                        self.cf_checkers.get_mut(cf).unwrap().memtable_debt = 0.0;
+                        self.cf_checkers.get_mut(&other_cf).unwrap().memtable_debt += debt;
+                        return;
+                    }
+                }
+                self.cf_checkers.get_mut(cf).unwrap().memtable_debt = 0.0;
+                let speed = self.limiter.speed_limit() + debt * 1024.0 * 1024.0;
                 self.update_speed_limit(speed);
             }
         } else if is_throttled
@@ -2497,6 +2507,101 @@ pub(super) mod tests {
         checker.on_memtable_change("lock");
         assert_eq!(checker.cf_checkers["lock"].memtable_debt, 0.0);
         assert!((limiter.speed_limit() - l0_speed).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_flow_controller_l0_memtable_debt_refund_respects_other_cf_live_pressure() {
+        let l0_speed = 512.0 * 1024.0;
+
+        // Case 1: write CF still has live memtable pressure (7 >= 5) when lock CF
+        // recovers to 0; lock CF's debt must transfer to write CF rather than
+        // relaxing the shared limiter prematurely, and refund once write recovers.
+        {
+            let (mut checker, stub, limiter) = new_multi_cf_checker(&["default", "lock", "write"]);
+            checker.write_flow_recorder = Smoother::default();
+            checker.write_flow_recorder.observe(l0_speed as u64);
+
+            // Seed prior memtable samples: lock=3, write=4.
+            stub.set_memtables("lock", 3);
+            checker.on_memtable_change("lock");
+            stub.set_memtables("write", 4);
+            checker.on_memtable_change("write");
+
+            // Start L0 throttling on default CF at 512 KiB/s.
+            stub.set_l0("default", 25);
+            checker.collect_l0_production_stats("default", 1024);
+            checker.on_l0_change("default".to_string());
+            assert_eq!(checker.throttle_cf.as_deref(), Some("default"));
+            assert!((limiter.speed_limit() - l0_speed).abs() < f64::EPSILON);
+
+            // lock flushes at 8 (avg 5.5 > 5) -> slows limiter to 16 KiB/s, debt = 496
+            // KiB/s.
+            stub.set_memtables("lock", 8);
+            checker.on_memtable_change("lock");
+            assert!((limiter.speed_limit() - MIN_THROTTLE_SPEED).abs() < f64::EPSILON);
+            assert!(checker.cf_checkers["lock"].memtable_debt > 0.0);
+
+            // write flushes at 7 (avg 5.5 > 5) -> skipped because live lock(8) > write(7).
+            stub.set_memtables("write", 7);
+            checker.on_memtable_change("write");
+            assert!((limiter.speed_limit() - MIN_THROTTLE_SPEED).abs() < f64::EPSILON);
+            assert_eq!(checker.cf_checkers["write"].memtable_debt, 0.0);
+
+            // lock flushes at 0 while write still has live 7: limiter must stay at 16 KiB/s
+            // and debt transfers from lock to write.
+            stub.set_memtables("lock", 0);
+            checker.on_memtable_change("lock");
+            assert!((limiter.speed_limit() - MIN_THROTTLE_SPEED).abs() < f64::EPSILON);
+            assert_eq!(checker.cf_checkers["lock"].memtable_debt, 0.0);
+            assert!(checker.cf_checkers["write"].memtable_debt > 0.0);
+
+            // Another write flush at 7 keeps throttling active at 16 KiB/s.
+            checker.on_memtable_change("write");
+            assert!((limiter.speed_limit() - MIN_THROTTLE_SPEED).abs() < f64::EPSILON);
+
+            // Once write actually drops to 0 and flushes, the transferred debt is refunded.
+            stub.set_memtables("write", 0);
+            checker.on_memtable_change("write");
+            assert_eq!(checker.cf_checkers["write"].memtable_debt, 0.0);
+            assert!((limiter.speed_limit() - l0_speed).abs() < 1e-6);
+        }
+
+        // Case 2 (control): write CF only has a stale historical sample of 7 while
+        // its live memtable count has already dropped to 0; lock CF recovery must
+        // refund immediately instead of being blocked by the stale sample.
+        {
+            let (mut checker, stub, limiter) = new_multi_cf_checker(&["default", "lock", "write"]);
+            checker.write_flow_recorder = Smoother::default();
+            checker.write_flow_recorder.observe(l0_speed as u64);
+
+            stub.set_memtables("lock", 3);
+            checker.on_memtable_change("lock");
+            stub.set_memtables("write", 4);
+            checker.on_memtable_change("write");
+
+            stub.set_l0("default", 25);
+            checker.collect_l0_production_stats("default", 1024);
+            checker.on_l0_change("default".to_string());
+
+            stub.set_memtables("lock", 8);
+            checker.on_memtable_change("lock");
+            assert!((limiter.speed_limit() - MIN_THROTTLE_SPEED).abs() < f64::EPSILON);
+
+            stub.set_memtables("write", 7);
+            checker.on_memtable_change("write");
+            assert_eq!(
+                checker.cf_checkers["write"].last_num_memtables.get_recent(),
+                7
+            );
+
+            // Live write drops to 0 without flushing, leaving stale recent=7.
+            stub.set_memtables("write", 0);
+            stub.set_memtables("lock", 0);
+            checker.on_memtable_change("lock");
+            assert_eq!(checker.cf_checkers["lock"].memtable_debt, 0.0);
+            assert_eq!(checker.cf_checkers["write"].memtable_debt, 0.0);
+            assert!((limiter.speed_limit() - l0_speed).abs() < 1e-6);
+        }
     }
 
     #[test]
