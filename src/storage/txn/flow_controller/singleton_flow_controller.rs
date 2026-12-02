@@ -1327,6 +1327,11 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
     pub fn dec(&self) -> u32 {
         self.rc.fetch_sub(1, Ordering::SeqCst)
     }
+
+    #[cfg(test)]
+    pub(super) fn observe_write_flow_for_test(&mut self, rate: u64) {
+        self.write_flow_recorder.observe(rate);
+    }
 }
 
 #[cfg(test)]
