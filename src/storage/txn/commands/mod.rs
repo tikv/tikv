@@ -661,6 +661,8 @@ impl Command {
         match self {
             // Async-commit recovery can decide the transaction from the returned locks alone.
             Self::CheckSecondaryLocks(_) => ReadIndex,
+            // TiDB counts FlashbackNotPrepared from this scan as a completed region.
+            Self::FlashbackToVersionReadPhase(_) => ReadIndex,
             Self::ResolveLockReadPhase(cmd) if cmd.gc_batch => ConfirmWithoutWrite,
             // A MaxTS reader may use MinCommitTSPushed to skip a lock without any MVCC write.
             Self::CheckTxnStatus(cmd) if cmd.caller_start_ts.is_max() => ConfirmWithoutWrite,
@@ -680,7 +682,6 @@ impl Command {
             | Self::RawCompareAndSwap(_) => ConfirmWithoutWrite,
             Self::CheckTxnStatus(_)
             | Self::ResolveLockReadPhase(_)
-            | Self::FlashbackToVersionReadPhase(_)
             | Self::FlashbackToVersion(_)
             | Self::MvccByKey(_)
             | Self::MvccByStartTs(_)

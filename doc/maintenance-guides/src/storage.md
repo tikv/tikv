@@ -141,6 +141,9 @@ High-risk contracts:
 - With TSO lease enabled, a region-wide pessimistic rollback that scans a
   local snapshot must confirm the snapshot term before reporting an empty
   scan as success. A nonempty scan carries that term into the rollback write.
+- With TSO lease enabled, Flashback read phases take a Safe ReadIndex snapshot
+  before scanning. TiDB counts a Region as complete when the execution scan
+  returns `FlashbackNotPrepared`, which skips the `FinishFlashback` proposal.
 - Lock-wait requeueing must check cancellation while holding the queue shard
   lock, but release that lock before waiting for a cancellation error or
   invoking a callback. The cancellation sender needs the same shard lock.

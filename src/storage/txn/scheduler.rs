@@ -2983,8 +2983,12 @@ mod tests {
                 ConfirmWithoutWrite,
             ),
             (
+                TypedCommand::from(kvrpcpb::PrepareFlashbackToVersionRequest::default()).cmd,
+                ReadIndex,
+            ),
+            (
                 TypedCommand::from(kvrpcpb::FlashbackToVersionRequest::default()).cmd,
-                LocalLeader,
+                ReadIndex,
             ),
             (
                 TypedCommand::from(kvrpcpb::CheckSecondaryLocksRequest::default()).cmd,
