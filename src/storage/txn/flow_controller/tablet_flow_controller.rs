@@ -160,124 +160,129 @@ impl FlowInfoDispatcher {
                     }
 
                     let msg = flow_info_receiver.recv_deadline(deadline);
-                    match msg.clone() {
-                        Ok(FlowInfo::L0(_cf, _, region_id))
-                        | Ok(FlowInfo::L0Intra(_cf, _, region_id))
-                        | Ok(FlowInfo::Flush(_cf, _, region_id)) => {
-                            let mut checkers = flow_checkers.as_ref().write().unwrap();
-                            if let Some(checker) = checkers.get_mut(&region_id) {
-                                checker.on_flow_info_msg(msg);
-                            }
-                        }
-                        Ok(FlowInfo::Compaction(cf, region_id)) => {
-                            if !config.value().enable {
-                                continue;
-                            }
-                            let mut checkers = flow_checkers.as_ref().write().unwrap();
-                            if let Some(checker) = checkers.get_mut(&region_id) {
-                                let current_pending_bytes =
-                                    checker.on_pending_compaction_bytes_change(cf.clone());
-                                pending_compaction_checker.report_pending_compaction_bytes(
-                                    region_id,
-                                    cf.clone(),
-                                    current_pending_bytes,
-                                );
-                                pending_compaction_checker.on_pending_compaction_bytes_change(cf);
-                            }
-                        }
-                        Ok(FlowInfo::BeforeUnsafeDestroyRange(region_id))
-                        | Ok(FlowInfo::AfterUnsafeDestroyRange(region_id)) => {
-                            let mut checkers = flow_checkers.as_ref().write().unwrap();
-                            if let Some(checker) = checkers.get_mut(&region_id) {
-                                checker.on_flow_info_msg(msg);
-                            }
-                        }
-                        Ok(FlowInfo::Created(region_id)) => {
-                            let mut checkers = flow_checkers.as_ref().write().unwrap();
-                            let current_count = checkers.len();
-                            match checkers.entry(region_id) {
-                                HashMapEntry::Occupied(e) => {
-                                    let val = e.into_mut();
-                                    val.inc();
-                                    val
+                    let timed_out = matches!(msg, Err(RecvTimeoutError::Timeout));
+                    if !timed_out {
+                        match msg.clone() {
+                            Ok(FlowInfo::L0(_cf, _, region_id))
+                            | Ok(FlowInfo::L0Intra(_cf, _, region_id))
+                            | Ok(FlowInfo::Flush(_cf, _, region_id)) => {
+                                let mut checkers = flow_checkers.as_ref().write().unwrap();
+                                if let Some(checker) = checkers.get_mut(&region_id) {
+                                    checker.on_flow_info_msg(msg);
                                 }
-                                HashMapEntry::Vacant(e) => {
-                                    let engine = TabletFlowFactorStore::new(registry.clone());
-                                    let mut v = limiters.as_ref().write().unwrap();
-                                    let discard_ratio = Arc::new(AtomicU32::new(0));
-                                    let limiter = v.entry(region_id).or_insert((
-                                        Arc::new(
-                                            <Limiter>::builder(f64::INFINITY)
-                                                .refill(Duration::from_millis(1))
-                                                .build(),
-                                        ),
-                                        discard_ratio,
-                                    ));
+                            }
+                            Ok(FlowInfo::Compaction(cf, region_id)) => {
+                                if config.value().enable {
+                                    let mut checkers = flow_checkers.as_ref().write().unwrap();
+                                    if let Some(checker) = checkers.get_mut(&region_id) {
+                                        let current_pending_bytes =
+                                            checker.on_pending_compaction_bytes_change(cf.clone());
+                                        pending_compaction_checker.report_pending_compaction_bytes(
+                                            region_id,
+                                            cf.clone(),
+                                            current_pending_bytes,
+                                        );
+                                        pending_compaction_checker
+                                            .on_pending_compaction_bytes_change(cf);
+                                    }
+                                }
+                            }
+                            Ok(FlowInfo::BeforeUnsafeDestroyRange(region_id))
+                            | Ok(FlowInfo::AfterUnsafeDestroyRange(region_id)) => {
+                                let mut checkers = flow_checkers.as_ref().write().unwrap();
+                                if let Some(checker) = checkers.get_mut(&region_id) {
+                                    checker.on_flow_info_msg(msg);
+                                }
+                            }
+                            Ok(FlowInfo::Created(region_id)) => {
+                                let mut checkers = flow_checkers.as_ref().write().unwrap();
+                                let current_count = checkers.len();
+                                match checkers.entry(region_id) {
+                                    HashMapEntry::Occupied(e) => {
+                                        let val = e.into_mut();
+                                        val.inc();
+                                        val
+                                    }
+                                    HashMapEntry::Vacant(e) => {
+                                        let engine = TabletFlowFactorStore::new(registry.clone());
+                                        let mut v = limiters.as_ref().write().unwrap();
+                                        let discard_ratio = Arc::new(AtomicU32::new(0));
+                                        let limiter = v.entry(region_id).or_insert((
+                                            Arc::new(
+                                                <Limiter>::builder(f64::INFINITY)
+                                                    .refill(Duration::from_millis(1))
+                                                    .build(),
+                                            ),
+                                            discard_ratio,
+                                        ));
+                                        info!(
+                                            "add FlowChecker";
+                                            "region_id" => region_id,
+                                            "current_count" => current_count,
+                                        );
+                                        e.insert(FlowChecker::new_with_region_id(
+                                            region_id,
+                                            config.clone(),
+                                            engine,
+                                            limiter.1.clone(),
+                                            limiter.0.clone(),
+                                        ))
+                                    }
+                                };
+                            }
+                            Ok(FlowInfo::Destroyed(region_id)) => {
+                                let mut remove_limiter = false;
+                                let current_count: usize;
+                                {
+                                    let mut checkers = flow_checkers.as_ref().write().unwrap();
+                                    current_count = checkers.len();
+                                    if let Some(checker) = checkers.get(&region_id) {
+                                        // if the previous value is 1, then the updated reference
+                                        // count will be 0
+                                        if checker.dec() == 1 {
+                                            checkers.remove(&region_id);
+                                            remove_limiter = true;
+                                        }
+                                    }
+                                }
+                                if remove_limiter {
+                                    limiters.as_ref().write().unwrap().remove(&region_id);
+                                    pending_compaction_checker.on_region_destroy(&region_id);
                                     info!(
-                                        "add FlowChecker";
+                                        "remove FlowChecker";
                                         "region_id" => region_id,
                                         "current_count" => current_count,
                                     );
-                                    e.insert(FlowChecker::new_with_region_id(
-                                        region_id,
-                                        config.clone(),
-                                        engine,
-                                        limiter.1.clone(),
-                                        limiter.0.clone(),
-                                    ))
-                                }
-                            };
-                        }
-                        Ok(FlowInfo::Destroyed(region_id)) => {
-                            let mut remove_limiter = false;
-                            let current_count: usize;
-                            {
-                                let mut checkers = flow_checkers.as_ref().write().unwrap();
-                                current_count = checkers.len();
-                                if let Some(checker) = checkers.get(&region_id) {
-                                    // if the previous value is 1, then the updated reference count
-                                    // will be 0
-                                    if checker.dec() == 1 {
-                                        checkers.remove(&region_id);
-                                        remove_limiter = true;
-                                    }
                                 }
                             }
-                            if remove_limiter {
-                                limiters.as_ref().write().unwrap().remove(&region_id);
-                                pending_compaction_checker.on_region_destroy(&region_id);
-                                info!(
-                                    "remove FlowChecker";
-                                    "region_id" => region_id,
-                                    "current_count" => current_count,
-                                );
+                            Err(RecvTimeoutError::Timeout) => unreachable!(),
+                            Err(e) => {
+                                error!("failed to receive compaction info {:?}", e);
                             }
                         }
-                        Err(RecvTimeoutError::Timeout) => {
-                            let mut checkers = flow_checkers.as_ref().write().unwrap();
-                            let mut total_rate = 0.0;
-                            let mut cf_throttle_flags = HashMap::default();
-                            for checker in (*checkers).values_mut() {
-                                checker.maybe_recover_memtable_throttle();
-                                let (rate, tablet_cf_throttle_flags) = checker.update_statistics();
-                                total_rate += rate;
-                                for (key, val) in tablet_cf_throttle_flags {
-                                    if let Some(value) = cf_throttle_flags.get_mut(key) {
-                                        *value += val;
-                                    } else {
-                                        cf_throttle_flags.insert(key, val);
-                                    }
+                    }
+
+                    if timed_out || std::time::Instant::now() >= deadline {
+                        let mut checkers = flow_checkers.as_ref().write().unwrap();
+                        let mut total_rate = 0.0;
+                        let mut cf_throttle_flags = HashMap::default();
+                        for checker in (*checkers).values_mut() {
+                            checker.maybe_recover_memtable_throttle();
+                            let (rate, tablet_cf_throttle_flags) = checker.update_statistics();
+                            total_rate += rate;
+                            for (key, val) in tablet_cf_throttle_flags {
+                                if let Some(value) = cf_throttle_flags.get_mut(key) {
+                                    *value += val;
+                                } else {
+                                    cf_throttle_flags.insert(key, val);
                                 }
                             }
-                            SCHED_WRITE_FLOW_GAUGE.set(total_rate as i64);
-                            for (cf, val) in cf_throttle_flags {
-                                SCHED_THROTTLE_CF_GAUGE.with_label_values(&[cf]).set(val);
-                            }
-                            deadline = std::time::Instant::now() + TICK_DURATION;
                         }
-                        Err(e) => {
-                            error!("failed to receive compaction info {:?}", e);
+                        SCHED_WRITE_FLOW_GAUGE.set(total_rate as i64);
+                        for (cf, val) in cf_throttle_flags {
+                            SCHED_THROTTLE_CF_GAUGE.with_label_values(&[cf]).set(val);
                         }
+                        deadline = std::time::Instant::now() + TICK_DURATION;
                     }
                 }
             })
@@ -675,6 +680,84 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+        assert!(flow_controller.is_unlimited(region_id));
+    }
+
+    #[test]
+    fn test_tablet_flow_controller_memtable_busy_queue_tick_recovery() {
+        use std::sync::atomic::AtomicBool;
+
+        let (tx, rx) = mpsc::sync_channel(1024);
+        let temp_dir = tempfile::tempdir().unwrap();
+        let stub = EngineStub::new();
+        let factory = Box::new(SingletonFactory::new(stub.clone()));
+        let reg = TabletRegistry::new(factory, temp_dir.path()).unwrap();
+        let flow_controller = FlowController::Tablet(TabletFlowController::new(
+            &FlowControlConfig::default(),
+            reg.clone(),
+            rx,
+        ));
+
+        let region_id = 5_u64;
+        let tablet_context = TabletContext::with_infinite_region(region_id, Some(region_id));
+        reg.load(tablet_context, false).unwrap();
+        tx.send(FlowInfo::Created(region_id)).unwrap();
+        tx.send(FlowInfo::L0Intra("default".to_string(), 0, region_id))
+            .unwrap();
+
+        // Clear on_start_memtable and wait until Created + 0-memtable flush
+        // + write-flow tick have all been processed before storing 8.
+        stub.0.num_memtables.store(0, Ordering::Relaxed);
+        send_flow_info(&tx, region_id);
+        for _ in 0..30 {
+            assert_eq!(flow_controller.consume(region_id, 2000), Duration::ZERO);
+            if flow_controller.total_bytes_consumed(region_id) > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(flow_controller.total_bytes_consumed(region_id) > 0);
+        loop {
+            if flow_controller.total_bytes_consumed(region_id) == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        // Trigger memtable_init on region 5.
+        stub.0.num_memtables.store(8, Ordering::Relaxed);
+        send_flow_info(&tx, region_id);
+        send_flow_info(&tx, region_id);
+        for _ in 0..30 {
+            if !flow_controller.is_unlimited(region_id) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!flow_controller.is_unlimited(region_id));
+
+        // Drop live memtable count to 0 while flooding events for another region
+        // so recv_deadline never returns Timeout.
+        stub.0.num_memtables.store(0, Ordering::Relaxed);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = stop.clone();
+        let tx_clone = tx.clone();
+        let flooder = std::thread::spawn(move || {
+            while !stop_clone.load(Ordering::Relaxed) {
+                let _ = tx_clone.try_send(FlowInfo::L0Intra("default".to_string(), 0, 999));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+
+        for _ in 0..30 {
+            if flow_controller.is_unlimited(region_id) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        stop.store(true, Ordering::Relaxed);
+        flooder.join().unwrap();
+
         assert!(flow_controller.is_unlimited(region_id));
     }
 }
