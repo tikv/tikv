@@ -1406,3 +1406,82 @@ fn test_read_index_cache_region_transfer_leader() {
         assert!(get_region_read_index_safe_ts(&cluster, i, region.get_id()) <= ts1.into_inner());
     }
 }
+
+/// A read handled on a peer in the same message batch as the vote response
+/// that makes it leader, i.e. before the Ready carrying the role change. Raft
+/// can't serve it, because the leader has not committed in its term. The read
+/// queue drops it when the role change is handled, so raft must not keep it
+/// and answer it after the commit: the read queue would panic with
+/// "unexpected uuid detected".
+#[test_case(test_raftstore::new_node_cluster)]
+#[test_case(test_raftstore_v2::new_node_cluster)]
+fn test_read_on_new_leader_before_role_change_is_handled() {
+    let mut cluster = new_cluster(0, 3);
+    configure_for_lease_read(&mut cluster.cfg, Some(50), Some(10_000));
+    cluster.cfg.raft_store.hibernate_regions = false;
+    let pd_client = Arc::clone(&cluster.pd_client);
+    pd_client.disable_default_operator();
+
+    let r = cluster.run_conf_change();
+    pd_client.must_add_peer(r, new_peer(2, 2));
+    pd_client.must_add_peer(r, new_peer(3, 3));
+    cluster.must_put(b"k1", b"v1");
+    must_get_equal(&cluster.get_engine(2), b"k1", b"v1");
+    must_get_equal(&cluster.get_engine(3), b"k1", b"v1");
+    cluster.must_transfer_leader(r, new_peer(2, 2));
+    cluster.must_put(b"k1", b"v1");
+
+    // Hold the vote responses sent to peer 1.
+    let held = Arc::new(Mutex::new(Vec::new()));
+    cluster.sim.wl().add_recv_filter(
+        1,
+        Box::new(
+            RegionPacketFilter::new(r, 1)
+                .direction(Direction::Recv)
+                .msg_type(MessageType::MsgRequestVoteResponse)
+                .reserve_dropped(Arc::clone(&held)),
+        ),
+    );
+    cluster.transfer_leader(r, new_peer(1, 1));
+    for _ in 0..200 {
+        if !held.lock().unwrap().is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!held.lock().unwrap().is_empty(), "no vote response held");
+
+    let region = cluster.get_region(b"k1");
+    let mut req = new_request(
+        region.get_id(),
+        region.get_region_epoch().clone(),
+        vec![new_get_cmd(b"k1")],
+        false,
+    );
+    req.mut_header().set_peer(new_peer(1, 1));
+
+    // Deliver the vote responses and the read to peer 1 in one batch.
+    let router = cluster.sim.wl().get_router(1).unwrap();
+    fail::cfg("pause_on_peer_collect_message", "pause").unwrap();
+    cluster.sim.wl().clear_recv_filters(1);
+    for raft_msg in std::mem::take(&mut *held.lock().unwrap()) {
+        #[allow(clippy::useless_conversion)]
+        router.send_raft_message(raft_msg.into()).unwrap();
+    }
+    let mut rx = async_command_on_node(&mut cluster, 1, req);
+    thread::sleep(Duration::from_millis(300));
+    fail::remove("pause_on_peer_collect_message");
+
+    // The read fails at once; the client retries it.
+    let resp = block_on_timeout(rx.as_mut(), Duration::from_secs(5)).unwrap();
+    assert!(
+        resp.get_header().get_error().has_stale_command(),
+        "{:?}",
+        resp
+    );
+
+    // The peer keeps working after its first commit of the term.
+    thread::sleep(Duration::from_secs(1));
+    cluster.must_put(b"k2", b"v2");
+    must_get_equal(&cluster.get_engine(1), b"k2", b"v2");
+}

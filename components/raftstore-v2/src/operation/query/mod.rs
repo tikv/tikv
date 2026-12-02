@@ -275,7 +275,25 @@ impl<EK: KvEngine, ER: RaftEngine> Peer<EK, ER> {
                 continue;
             }
 
-            assert!(read.read_index.is_some());
+            // The response of this read index request is lost as well, but it
+            // carries no lock checking request (e.g. a replica read that is
+            // not under SI, or a raw read), so the branch above doesn't cover
+            // it. It can't borrow the read index of a later request either,
+            // see `advance_replica_reads`. Resend it.
+            if read.read_index.is_none() {
+                info!(
+                    self.logger,
+                    "re-propose read index request because the response is lost";
+                    "lock_checking" => false,
+                );
+                let mut cmds = read.take_cmds();
+                RAFT_READ_INDEX_PENDING_COUNT.sub(cmds.len() as i64);
+                for (req, ch, _) in cmds.drain(..) {
+                    self.send_read_command(ctx, RaftRequest::new(req, ch));
+                }
+                continue;
+            }
+
             let is_read_index_request = read.cmds().len() == 1
                 && read.cmds()[0].0.get_requests().len() == 1
                 && read.cmds()[0].0.get_requests()[0].get_cmd_type() == CmdType::ReadIndex;

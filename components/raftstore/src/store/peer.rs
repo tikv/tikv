@@ -2187,7 +2187,21 @@ where
         let from_id = m.get_from();
         let has_snap_task = self.get_store().has_gen_snap_task();
         let pre_commit_index = self.raft_group.raft.raft_log.committed;
+        // A leader that has not committed in its term can't serve a read index
+        // request. Raft keeps a forwarded one until that commit, unless it
+        // already holds the same request or has no room left.
+        let read_index_not_ready = msg_type == MessageType::MsgReadIndex
+            && from_id != INVALID_ID
+            && from_id != self.peer_id()
+            && self.is_leader()
+            && !self.raft_group.raft.commit_to_current_term();
+        let pre_postponed = self.raft_group.raft.pending_read_index_messages.len();
         self.raft_group.step(m)?;
+        if read_index_not_ready
+            && self.raft_group.raft.pending_read_index_messages.len() == pre_postponed
+        {
+            ctx.raft_metrics.message_dropped.read_index_not_ready.inc();
+        }
         self.report_commit_log_duration(pre_commit_index, &mut ctx.raft_metrics);
 
         let mut for_balance = false;
@@ -3816,7 +3830,26 @@ where
                 continue;
             }
 
-            assert!(read.read_index.is_some());
+            // The response of this read index request is lost as well, but it
+            // carries no lock checking request (e.g. a replica read that is
+            // not under SI, or a raw read), so the branch above doesn't cover
+            // it. It can't borrow the read index of a later request either,
+            // see `advance_replica_reads`. Resend it.
+            if read.read_index.is_none() {
+                info!(
+                    "re-propose read index request because the response is lost";
+                    "region_id" => self.region_id,
+                    "peer_id" => self.peer_id(),
+                    "lock_checking" => false,
+                );
+                let mut cmds = read.take_cmds();
+                RAFT_READ_INDEX_PENDING_COUNT.sub(cmds.len() as i64);
+                for (req, cb, _) in cmds.drain(..) {
+                    self.send_read_command(ctx, RaftCommand::new(req, cb));
+                }
+                continue;
+            }
+
             let is_read_index_request = read.cmds().len() == 1
                 && read.cmds()[0].0.get_requests().len() == 1
                 && read.cmds()[0].0.get_requests()[0].get_cmd_type() == CmdType::ReadIndex;
