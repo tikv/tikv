@@ -751,24 +751,14 @@ mod tests {
             &mut pending_compaction_checker,
         );
 
-        // Seed foreground write flow via one expired tick.
-        limiters.read().unwrap()[&region_id]
-            .0
-            .consume_duration(2000);
-        std::thread::sleep(Duration::from_millis(5));
-        deadline = std::time::Instant::now() - Duration::from_secs(1);
-        tx.send(FlowInfo::L0Intra("default".to_string(), 0, 999))
-            .unwrap();
-        FlowInfoDispatcher::poll_once(
-            &rx,
-            &mut deadline,
-            &reg,
-            &flow_checkers,
-            &limiters,
-            &config,
-            &mut pending_compaction_checker,
-        );
-        deadline = std::time::Instant::now() + Duration::from_secs(60);
+        // Seed foreground write flow directly to avoid depending on coarse
+        // monotonic clock resolution across platforms.
+        flow_checkers
+            .write()
+            .unwrap()
+            .get_mut(&region_id)
+            .unwrap()
+            .observe_write_flow_for_test(2000);
 
         // Trigger memtable_init on region 5.
         stub.0.num_memtables.store(8, Ordering::Relaxed);
