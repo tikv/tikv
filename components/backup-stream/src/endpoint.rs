@@ -18,7 +18,7 @@ use error_code::ErrorCodeExt;
 use futures::{FutureExt, TryFutureExt, stream::AbortHandle};
 use kvproto::{
     brpb::{StreamBackupError, StreamBackupTaskInfo},
-    metapb::{Region, RegionEpoch},
+    metapb::Region,
 };
 use pd_client::PdClient;
 use raft::StateRole;
@@ -519,10 +519,11 @@ where
         let mut resolver = match subs.get_subscription_of(region_id) {
             Some(rts) => rts,
             None => {
-                debug!("the region isn't registered (no resolver found) but sent to backup_batch, maybe stale."; "region_id" => %region_id);
-                // Sadly, we know nothing about the epoch in this context. Thankfully this is a
-                // local error and won't be sent to outside.
-                return Err(Error::ObserveCanceled(region_id, RegionEpoch::new()));
+                debug!("the region isn't registered (no resolver found) but sent to backup_batch, recording data without tracking locks."; "region_id" => %region_id);
+                // There is no resolver to track locks in, but the data is committed and
+                // may not be re-captured by a later scan (which may start from an
+                // inherited resolved ts), so keep it.
+                return ApplyEvents::from_cmd_batch(batch, None);
             }
         };
         // Stale data is acceptable, while stale locks may block the checkpoint
@@ -537,13 +538,18 @@ where
         //              ...then the lock would get an eternal life in the resolver :|
         //                 (Before we refreshing the resolver for this region again)
         // ```
+        //
+        // A batch of a superseded handle can only be dropped if the new scan
+        // re-captures its data, and the scan starts after the resolved ts it
+        // inherited, which may be above the batch's commits. So its data is
+        // still recorded; only its locks are not tracked. The overlap with the
+        // scan is harmless: the duplicated events are identical.
         if batch.pitr_id != resolver.value().handle.id {
-            debug!("stale command"; "region_id" => %region_id, "now" => ?resolver.value().handle.id, "remote" => ?batch.pitr_id);
-            return Err(Error::ObserveCanceled(region_id, RegionEpoch::new()));
+            debug!("stale command, recording data without tracking locks"; "region_id" => %region_id, "now" => ?resolver.value().handle.id, "remote" => ?batch.pitr_id);
+            return ApplyEvents::from_cmd_batch(batch, None);
         }
 
-        let kvs = ApplyEvents::from_cmd_batch(batch, resolver.value_mut().resolver())?;
-        Ok(kvs)
+        ApplyEvents::from_cmd_batch(batch, Some(resolver.value_mut().resolver()))
     }
 
     fn backup_batch(&self, batch: CmdBatch, work: Work) {
@@ -1720,5 +1726,128 @@ where
 
     fn run(&mut self, task: Task) {
         self.run_task(task)
+    }
+}
+
+#[cfg(test)]
+mod record_batch_tests {
+    use dashmap::DashMap;
+    use kvproto::raft_cmdpb::{CmdType, PutRequest, RaftCmdRequest, RaftCmdResponse, Request};
+    use raftstore::coprocessor::{Cmd, CmdObserveInfo, RegionInfoAccessor};
+    use tikv::storage::txn::txn_status_cache::TxnStatusCache;
+    use txn_types::{Lock, LockType};
+
+    use super::*;
+    use crate::metadata::store::SlashEtcStore;
+
+    const REGION_ID: u64 = 1;
+    const LOCK_START_TS: u64 = 10;
+
+    type TestEndpoint = Endpoint<
+        SlashEtcStore,
+        RegionInfoAccessor,
+        engine_test::kv::KvTestEngine,
+        test_pd_client::TestPdClient,
+    >;
+
+    fn tracer() -> SubscriptionTracer {
+        SubscriptionTracer(
+            Arc::new(DashMap::new()),
+            Arc::new(TxnStatusCache::new_for_test()),
+        )
+    }
+
+    fn register(subs: &SubscriptionTracer, handle: &ObserveHandle) {
+        let mut region = Region::default();
+        region.set_id(REGION_ID);
+        subs.register_region(&region, handle.clone(), None);
+    }
+
+    fn put(cf: &str, key: &[u8], value: Vec<u8>) -> Request {
+        let mut put = PutRequest::default();
+        put.set_cf(cf.to_owned());
+        put.set_key(key.to_vec());
+        put.set_value(value);
+        let mut req = Request::default();
+        req.set_cmd_type(CmdType::Put);
+        req.set_put(put);
+        req
+    }
+
+    /// A batch tagged with `handle` holding one data write and one lock.
+    fn batch_of(handle: &ObserveHandle) -> CmdBatch {
+        let lock = Lock::new(
+            LockType::Put,
+            b"pk".to_vec(),
+            TimeStamp::new(LOCK_START_TS),
+            100,
+            None,
+            TimeStamp::zero(),
+            1,
+            TimeStamp::zero(),
+            false,
+        );
+        let mut request = RaftCmdRequest::default();
+        request.set_requests(
+            vec![
+                put("default", b"k", b"v".to_vec()),
+                put("lock", b"k", lock.to_bytes()),
+            ]
+            .into(),
+        );
+        let info =
+            CmdObserveInfo::from_handle(ObserveHandle::new(), ObserveHandle::new(), handle.clone());
+        let mut batch = CmdBatch::new(&info, REGION_ID);
+        batch.push(
+            &info,
+            REGION_ID,
+            Cmd::new(1, 1, request, RaftCmdResponse::default()),
+        );
+        batch
+    }
+
+    fn tracked_lock(subs: &SubscriptionTracer) -> Option<TimeStamp> {
+        let mut sub = subs.get_subscription_of(REGION_ID).unwrap();
+        sub.value_mut()
+            .resolver()
+            .sample_far_lock()
+            .map(|(ts, _)| ts)
+    }
+
+    #[test]
+    fn test_matching_handle_records_data_and_tracks_locks() {
+        let subs = tracer();
+        let handle = ObserveHandle::new();
+        register(&subs, &handle);
+
+        let events = TestEndpoint::record_batch(subs.clone(), batch_of(&handle)).unwrap();
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(tracked_lock(&subs), Some(TimeStamp::new(LOCK_START_TS)));
+    }
+
+    /// Dropping a batch of a superseded handle would lose data the new scan
+    /// may not re-capture (it can start above the batch's commits), but its
+    /// locks must not reach the new resolver.
+    #[test]
+    fn test_stale_handle_records_data_without_tracking_locks() {
+        let subs = tracer();
+        let old = ObserveHandle::new();
+        let current = ObserveHandle::new();
+        register(&subs, &current);
+
+        let events = TestEndpoint::record_batch(subs.clone(), batch_of(&old)).unwrap();
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(tracked_lock(&subs), None);
+    }
+
+    #[test]
+    fn test_unregistered_region_records_data() {
+        let subs = tracer();
+
+        let events = TestEndpoint::record_batch(subs, batch_of(&ObserveHandle::new())).unwrap();
+
+        assert_eq!(events.len(), 1);
     }
 }
