@@ -684,7 +684,7 @@ mod tests {
     fn test_tablet_flow_controller_memtable_busy_queue_tick_recovery() {
         use std::sync::atomic::AtomicBool;
 
-        let (tx, rx) = mpsc::sync_channel(1024);
+        let (tx, rx) = mpsc::sync_channel(64);
         let temp_dir = tempfile::tempdir().unwrap();
         let stub = EngineStub::new();
         let factory = Box::new(SingletonFactory::new(stub.clone()));
@@ -733,16 +733,23 @@ mod tests {
         }
         assert!(!flow_controller.is_unlimited(region_id));
 
-        // Drop live memtable count to 0 while flooding events for another region
-        // so recv_deadline never returns Timeout.
+        // Drop live memtable count to 0 while maintaining a continuous non-empty
+        // backlog for another region so recv_deadline never returns Timeout.
         stub.0.num_memtables.store(0, Ordering::Relaxed);
+        for _ in 0..64 {
+            let _ = tx.try_send(FlowInfo::L0Intra("default".to_string(), 0, 999));
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let stop_clone = stop.clone();
         let tx_clone = tx.clone();
         let flooder = std::thread::spawn(move || {
             while !stop_clone.load(Ordering::Relaxed) {
-                let _ = tx_clone.try_send(FlowInfo::L0Intra("default".to_string(), 0, 999));
-                std::thread::sleep(Duration::from_millis(1));
+                if tx_clone
+                    .try_send(FlowInfo::L0Intra("default".to_string(), 0, 999))
+                    .is_err()
+                {
+                    std::thread::yield_now();
+                }
             }
         });
 

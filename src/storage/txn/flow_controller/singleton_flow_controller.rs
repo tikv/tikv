@@ -622,13 +622,24 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
             .map(|(cf, _)| cf)
     }
 
+    fn find_l0_pressure_cf(&self, exclude_cf: Option<&str>) -> Option<String> {
+        let l0_files_threshold = self.config_tracker.value().l0_files_threshold;
+        self.cf_checkers
+            .iter()
+            .filter(|(cf, c)| Some(cf.as_str()) != exclude_cf && !c.on_start_l0_files)
+            .filter_map(|(cf, _)| {
+                let n = self.engine.num_files_at_level(self.region_id, cf, 0);
+                (n > l0_files_threshold).then(|| (cf.clone(), n))
+            })
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+            .map(|(cf, _)| cf)
+    }
+
     fn recover_from_memtable_throttle(&mut self, recovered_cf: &str) {
         if let Some(cf_checker) = self.cf_checkers.get_mut(recovered_cf) {
             cf_checker.memtable_init_speed = false;
             cf_checker.memtable_debt = 0.0;
         }
-
-        let l0_files_threshold = self.config_tracker.value().l0_files_threshold;
 
         // Check live immutable memtable counts on other CFs so a stale sample
         // cannot block recovery, while genuine pressure on another CF can take
@@ -644,18 +655,7 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
 
         // If any CF (including the recovering CF whose memtables just flushed)
         // has live L0 pressure, hand off the shared limiter to L0 throttling.
-        let next_l0_cf = self
-            .cf_checkers
-            .iter()
-            .filter(|(_, c)| !c.on_start_l0_files)
-            .filter_map(|(cf, _)| {
-                let n = self.engine.num_files_at_level(self.region_id, cf, 0);
-                (n > l0_files_threshold).then(|| (cf.clone(), n))
-            })
-            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
-            .map(|(cf, _)| cf);
-
-        if let Some(l0_cf) = next_l0_cf {
+        if let Some(l0_cf) = self.find_l0_pressure_cf(None) {
             self.throttle_cf = Some(l0_cf);
             return;
         }
@@ -1163,23 +1163,20 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
                 }
             }
             // should throttle
-            let checker = self.cf_checkers.get_mut(cf).unwrap();
+            let old_speed = self.limiter.speed_limit();
             let diff = match num_memtables.cmp(&prev) {
-                std::cmp::Ordering::Greater => {
-                    checker.memtable_debt += 1.0;
-                    -1.0
-                }
-                std::cmp::Ordering::Less => {
-                    checker.memtable_debt -= 1.0;
-                    1.0
-                }
-                std::cmp::Ordering::Equal => {
-                    // keep, do nothing
-                    0.0
-                }
+                std::cmp::Ordering::Greater => -1.0,
+                std::cmp::Ordering::Less => 1.0,
+                std::cmp::Ordering::Equal => 0.0,
             };
-            let throttle = self.limiter.speed_limit() + diff * 1024.0 * 1024.0;
-            self.update_speed_limit(throttle);
+            let target_speed = old_speed + diff * 1024.0 * 1024.0;
+            // Record only the effective delta after MIN_THROTTLE_SPEED clamping so
+            // refunding debt later cannot raise an active L0 limit above its original
+            // value.
+            let applied_speed = target_speed.max(MIN_THROTTLE_SPEED);
+            let actual_delta_mb = (old_speed - applied_speed) / (1024.0 * 1024.0);
+            self.cf_checkers.get_mut(cf).unwrap().memtable_debt += actual_delta_mb;
+            self.update_speed_limit(target_speed);
         } else if !is_throttled {
             self.update_speed_limit(f64::INFINITY);
         }
@@ -1311,6 +1308,10 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
                     .get_mut(&memtable_cf)
                     .unwrap()
                     .memtable_init_speed = true;
+                return;
+            }
+            if let Some(l0_cf) = self.find_l0_pressure_cf(Some(&cf)) {
+                self.throttle_cf = Some(l0_cf);
                 return;
             }
             f64::INFINITY
@@ -2321,6 +2322,8 @@ pub(super) mod tests {
     #[test]
     fn test_flow_controller_l0_takeover_clears_old_memtable_state() {
         let (mut checker, stub, limiter) = new_multi_cf_checker(&["default", "lock"]);
+        checker.write_flow_recorder = Smoother::default();
+        checker.write_flow_recorder.observe(10 * 1024 * 1024);
 
         stub.set_memtables("lock", 8);
         checker.on_memtable_change("lock");
@@ -2412,7 +2415,7 @@ pub(super) mod tests {
         use std::sync::atomic::AtomicBool;
 
         let stub = EngineStub::new();
-        let (tx, rx) = mpsc::sync_channel(1024);
+        let (tx, rx) = mpsc::sync_channel(64);
         let flow_controller = FlowController::Singleton(EngineFlowController::new(
             &FlowControlConfig::default(),
             stub.clone(),
@@ -2443,16 +2446,23 @@ pub(super) mod tests {
         }
         assert!(!flow_controller.is_unlimited(0));
 
-        // Drop live memtable count to 0 and keep the FlowInfo channel continuously
-        // busy with unrelated no-op events so recv_deadline never hits Timeout.
+        // Drop live memtable count to 0 and maintain a continuous non-empty
+        // backlog in the FlowInfo channel so recv_deadline never hits Timeout.
         stub.0.num_memtables.store(0, Ordering::Relaxed);
+        for _ in 0..64 {
+            let _ = tx.try_send(FlowInfo::L0Intra("default".to_string(), 0, 0));
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let stop_clone = stop.clone();
         let tx_clone = tx.clone();
         let flooder = std::thread::spawn(move || {
             while !stop_clone.load(Ordering::Relaxed) {
-                let _ = tx_clone.try_send(FlowInfo::L0Intra("default".to_string(), 0, 0));
-                std::thread::sleep(Duration::from_millis(1));
+                if tx_clone
+                    .try_send(FlowInfo::L0Intra("default".to_string(), 0, 0))
+                    .is_err()
+                {
+                    std::thread::yield_now();
+                }
             }
         });
 
@@ -2469,8 +2479,75 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn test_flow_controller_l0_recovery_handoff_to_other_cf_l0() {
+        let (mut checker, stub, limiter) = new_multi_cf_checker(&["default", "lock", "write"]);
+
+        // Lock CF enters memtable_init, then drops to 0 while default has 30 L0
+        // files and write has 25 L0 files (threshold = 20).
+        stub.set_memtables("lock", 8);
+        checker.on_memtable_change("lock");
+        assert_eq!(checker.throttle_cf.as_deref(), Some("lock"));
+
+        stub.set_l0("default", 30);
+        stub.set_l0("write", 25);
+        stub.set_memtables("lock", 0);
+        checker.maybe_recover_memtable_throttle();
+        assert_ne!(limiter.speed_limit(), f64::INFINITY);
+        assert_eq!(checker.throttle_cf.as_deref(), Some("default"));
+
+        // Default L0 drops below threshold while write still has 25 live L0 files:
+        // throttling must hand off to write CF instead of setting INFINITY.
+        stub.set_l0("default", 5);
+        checker.collect_l0_consumption_stats("default", 1024);
+        checker.on_l0_change("default".to_string());
+        assert_ne!(limiter.speed_limit(), f64::INFINITY);
+        assert_eq!(checker.throttle_cf.as_deref(), Some("write"));
+
+        // Once write L0 also drops below threshold, throttling releases cleanly.
+        stub.set_l0("write", 5);
+        checker.collect_l0_consumption_stats("write", 1024);
+        checker.on_l0_change("write".to_string());
+        assert_eq!(limiter.speed_limit(), f64::INFINITY);
+        assert!(checker.throttle_cf.is_none());
+    }
+
+    #[test]
+    fn test_flow_controller_memtable_debt_tracks_actual_clamped_delta() {
+        let (mut checker, stub, limiter) = new_multi_cf_checker(&["default", "lock"]);
+        let l0_speed = 512.0 * 1024.0;
+        checker.write_flow_recorder = Smoother::default();
+        checker.write_flow_recorder.observe(l0_speed as u64);
+
+        // Start L0 throttling on default CF at 512 KiB/s.
+        stub.set_l0("default", 25);
+        checker.collect_l0_production_stats("default", 1024);
+        checker.on_l0_change("default".to_string());
+        assert_eq!(checker.throttle_cf.as_deref(), Some("default"));
+        assert!((limiter.speed_limit() - l0_speed).abs() < f64::EPSILON);
+
+        // Lock CF triggers memtable slowdown steps while already below 1 MiB/s:
+        // limiter clamps to MIN_THROTTLE_SPEED (16 KiB/s), so actual reduction is
+        // only 496 KiB/s (not 1 MiB/s).
+        stub.set_memtables("lock", 8);
+        checker.on_memtable_change("lock");
+        assert!((limiter.speed_limit() - MIN_THROTTLE_SPEED).abs() < f64::EPSILON);
+        stub.set_memtables("lock", 9);
+        checker.on_memtable_change("lock");
+        assert!((limiter.speed_limit() - MIN_THROTTLE_SPEED).abs() < f64::EPSILON);
+
+        // When lock CF recovers on tick, refunding memtable_debt must restore
+        // the original 512 KiB/s L0 limit rather than overshooting to > 1 MiB/s.
+        stub.set_memtables("lock", 0);
+        checker.maybe_recover_memtable_throttle();
+        assert_eq!(checker.cf_checkers["lock"].memtable_debt, 0.0);
+        assert!((limiter.speed_limit() - l0_speed).abs() < 1e-6);
+    }
+
+    #[test]
     fn test_flow_controller_reset_statistics_clears_memtable_throttle_state() {
         let (mut checker, stub, limiter) = new_multi_cf_checker(&["default", "lock"]);
+        checker.write_flow_recorder = Smoother::default();
+        checker.write_flow_recorder.observe(10 * 1024 * 1024);
 
         stub.set_memtables("lock", 8);
         checker.on_memtable_change("lock");
