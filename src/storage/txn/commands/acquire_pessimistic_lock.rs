@@ -13,7 +13,7 @@ use crate::storage::{
     lock_manager::{LockManager, WaitTimeout},
     mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, MvccTxn, SnapshotReader},
     txn::{
-        Error, ErrorInner, Result, acquire_pessimistic_lock,
+        Error, Result, acquire_pessimistic_lock,
         commands::{
             Command, CommandExt, ReaderWithStats, ReleasedLocks, ResponsePolicy, TypedCommand,
             WriteCommand, WriteContext, WriteResult, WriteResultLockInfo,
@@ -80,13 +80,6 @@ impl CommandExt for AcquirePessimisticLock {
 
 impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock {
     fn process_write(self, snapshot: S, context: WriteContext<'_, L>) -> Result<WriteResult> {
-        if self.allow_lock_with_conflict && self.keys.len() > 1 {
-            // Currently multiple keys with `allow_lock_with_conflict` set is not supported.
-            return Err(Error::from(ErrorInner::Other(box_err!(
-                "multiple keys in a single request with allowed_lock_with_conflict set is not allowed"
-            ))));
-        }
-
         let (start_ts, ctx, keys) = (self.start_ts, self.ctx, self.keys);
         let mut txn = MvccTxn::new(start_ts, context.concurrency_manager);
         let mut reader = ReaderWithStats::new(
