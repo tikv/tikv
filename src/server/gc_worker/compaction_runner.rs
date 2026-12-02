@@ -135,6 +135,10 @@ pub struct CompactionCandidate {
     pub mvcc_versions_scanned: u64, /* Average MVCC versions scanned per request from online
                                      * traffic (indicates read overhead) */
     pub region: Region,
+    /// Breaks score ties randomly. Many Regions can share a score, such as
+    /// `UNMEASURED_RECLAIMABLE_SCORE`, and without this the bounded heap would
+    /// keep the same first Regions in key order every round.
+    pub tiebreak: u64,
 }
 
 /// Converts estimated reclaimable bytes to MiB-sized score units. Keeping the
@@ -145,7 +149,7 @@ const RECLAIMABLE_BYTES_PER_SCORE: f64 = 1024.0 * 1024.0;
 /// Base score of an admitted candidate whose range properties show no
 /// reclaimable bytes, e.g. a Region smaller than one range-properties sample.
 /// It equals the score of one reclaimable byte, so the Region stays a candidate
-/// but ranks below every Region with measured reclaimable bytes.
+/// but ranks below every Region with a larger measured estimate.
 const UNMEASURED_RECLAIMABLE_SCORE: f64 = 1.0 / RECLAIMABLE_BYTES_PER_SCORE;
 
 /// Minimum interval between split-failure-triggered full-store scans. Hints are
@@ -397,7 +401,7 @@ fn estimate_reclaimable_bytes(
 
 impl PartialEq for CompactionCandidate {
     fn eq(&self, other: &Self) -> bool {
-        self.score == other.score
+        self.cmp(other) == std::cmp::Ordering::Equal
     }
 }
 
@@ -405,14 +409,41 @@ impl Eq for CompactionCandidate {}
 
 impl PartialOrd for CompactionCandidate {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        self.score.partial_cmp(&other.score)
+        Some(self.cmp(other))
     }
 }
 
 impl Ord for CompactionCandidate {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.partial_cmp(other).unwrap_or(std::cmp::Ordering::Equal)
+        self.score
+            .partial_cmp(&other.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| self.tiebreak.cmp(&other.tiebreak))
     }
+}
+
+/// Keeps the `capacity` highest-ranked candidates in `heap`.
+fn push_bounded_candidate(
+    heap: &mut BinaryHeap<Reverse<CompactionCandidate>>,
+    candidate: CompactionCandidate,
+    capacity: usize,
+) {
+    if heap.len() < capacity {
+        heap.push(Reverse(candidate));
+    } else if heap.peek().is_some_and(|lowest| candidate > lowest.0) {
+        heap.pop();
+        heap.push(Reverse(candidate));
+    }
+}
+
+/// Whether an SST's write-CF bytes in a Region can't be estimated. Range
+/// properties size only Puts, so a tombstone-only SST has no bytes.
+fn sst_bytes_unmeasurable(
+    num_entries: u64,
+    has_range_properties: bool,
+    num_mvcc_versions: Option<u64>,
+) -> bool {
+    !has_range_properties || (num_entries > 0 && num_mvcc_versions == Some(0))
 }
 
 /// Handle for managing compaction runner
@@ -455,6 +486,12 @@ pub struct CompactionRunner<S: GcSafePointProvider, R: RegionInfoProvider, E: Kv
 /// `UNMEASURED_RECLAIMABLE_SCORE`. A positive estimate is used even when it
 /// misses some SSTs: it is a lower bound in the same units as other Regions,
 /// while the version count is SST-wide and would outrank them.
+///
+/// Known limitation: tombstones have no size in range properties, so their
+/// bytes count only through the SST-wide share of measured Put bytes. With the
+/// compaction filter disabled, a Region whose keys are all deleted inside SSTs
+/// that also hold Puts for other keys measures no bytes and gets
+/// `UNMEASURED_RECLAIMABLE_SCORE`, however many tombstones it has.
 fn calculate_compaction_score(
     num_tombstones: u64,
     num_discardable: u64,
@@ -774,16 +811,7 @@ impl<S: GcSafePointProvider, R: RegionInfoProvider + 'static, E: KvEngine>
             match self.evaluate_range_candidate(&region, gc_safe_point, config) {
                 Ok(Some(candidate)) => {
                     regions_meeting_threshold += 1;
-                    if candidates_heap.len() < heap_capacity {
-                        // Heap not full, add candidate
-                        candidates_heap.push(Reverse(candidate));
-                    } else if let Some(top) = candidates_heap.peek() {
-                        // Heap is full, check if new candidate has higher score than the lowest
-                        if candidate.score > top.0.score {
-                            candidates_heap.pop(); // Remove lowest score
-                            candidates_heap.push(Reverse(candidate)); // Add new candidate
-                        }
-                    }
+                    push_bounded_candidate(&mut candidates_heap, candidate, heap_capacity);
                 }
                 Ok(None) => {} // No compaction needed
                 Err(e) => {
@@ -1055,17 +1083,20 @@ impl<S: GcSafePointProvider, R: RegionInfoProvider + 'static, E: KvEngine>
             num_total_entries += num_entries;
             let user_properties = table_prop.get_user_collected_properties();
 
-            match user_properties.approximate_size_and_keys(&start_key, &end_key) {
-                Some((size, _)) => write_cf_bytes = write_cf_bytes.saturating_add(size as u64),
-                None => missing_range_properties = true,
+            let range_size = user_properties
+                .approximate_size_and_keys(&start_key, &end_key)
+                .map(|(size, _)| size as u64);
+            let mvcc_properties = user_properties.get_mvcc_properties();
+            if sst_bytes_unmeasurable(
+                num_entries,
+                range_size.is_some(),
+                mvcc_properties.as_ref().map(|p| p.num_versions),
+            ) {
+                missing_range_properties = true;
             }
+            write_cf_bytes = write_cf_bytes.saturating_add(range_size.unwrap_or(0));
 
-            if let Some(mvcc_properties) = user_properties.get_mvcc_properties() {
-                // Range properties size only Puts, so a tombstone-only SST has no bytes.
-                if num_entries > 0 && mvcc_properties.num_versions == 0 {
-                    missing_range_properties = true;
-                }
-
+            if let Some(mvcc_properties) = mvcc_properties {
                 // Collect MVCC stats
                 num_rows += mvcc_properties.num_rows;
                 num_total_default_puts += mvcc_properties.num_default_puts;
@@ -1164,6 +1195,7 @@ impl<S: GcSafePointProvider, R: RegionInfoProvider + 'static, E: KvEngine>
                 estimated_reclaimable_bytes,
                 mvcc_versions_scanned,
                 region: region.clone(),
+                tiebreak: rand::random(),
             }))
         } else {
             Ok(None)
@@ -1547,5 +1579,56 @@ mod tests {
             ),
             u64::MAX
         );
+    }
+
+    fn test_candidate(region_id: u64, score: f64, tiebreak: u64) -> CompactionCandidate {
+        let mut region = Region::default();
+        region.set_id(region_id);
+        CompactionCandidate {
+            score,
+            num_tombstones: 0,
+            num_discardable: 0,
+            num_total_entries: 0,
+            num_rows: 0,
+            estimated_reclaimable_bytes: 0,
+            mvcc_versions_scanned: 0,
+            region,
+            tiebreak,
+        }
+    }
+
+    #[test]
+    fn test_bounded_heap_breaks_score_ties_by_tiebreak() {
+        // Region 1 comes first in key order but must not hold its slot against
+        // a later Region with the same score.
+        let mut heap = BinaryHeap::new();
+        for (region_id, tiebreak) in [(1, 10), (2, 30), (3, 20)] {
+            push_bounded_candidate(
+                &mut heap,
+                test_candidate(region_id, UNMEASURED_RECLAIMABLE_SCORE, tiebreak),
+                1,
+            );
+        }
+        assert_eq!(heap.peek().unwrap().0.region.get_id(), 2);
+
+        // A higher score still wins over any tiebreak.
+        push_bounded_candidate(&mut heap, test_candidate(4, 1.0, 0), 1);
+        assert_eq!(heap.peek().unwrap().0.region.get_id(), 4);
+        push_bounded_candidate(&mut heap, test_candidate(5, 0.5, u64::MAX), 1);
+        assert_eq!(heap.peek().unwrap().0.region.get_id(), 4);
+    }
+
+    #[test]
+    fn test_sst_bytes_unmeasurable() {
+        // An SST with Puts and range properties can be measured.
+        assert!(!sst_bytes_unmeasurable(10, true, Some(4)));
+        // Range properties are missing, e.g. in an SST written by an old version.
+        assert!(sst_bytes_unmeasurable(10, false, Some(4)));
+        assert!(sst_bytes_unmeasurable(10, false, None));
+        // Every entry is a RocksDB tombstone, which range properties don't size.
+        assert!(sst_bytes_unmeasurable(10, true, Some(0)));
+        // An empty SST or one without MVCC properties has nothing unmeasured.
+        assert!(!sst_bytes_unmeasurable(0, true, Some(0)));
+        assert!(!sst_bytes_unmeasurable(10, true, None));
     }
 }

@@ -143,15 +143,20 @@ High-risk service contracts:
   units as other Regions, while the version count is SST-wide. An admitted
   Region with range properties but no reclaimable bytes, such as one smaller
   than a range-properties sample, gets the base score of one reclaimable byte,
-  so it stays a candidate but ranks below Regions with measured reclaimable
-  bytes. A Region with no garbage scores zero, even when zero thresholds admit
-  it. With the compaction filter enabled, that includes a Region whose only
-  garbage is tombstones, which may come from keys outside it in a shared SST.
-  Known limitation: one unmeasurable SST, such as a tombstone-only SST, switches
-  the whole Region to the version-count fallback, which still uses the SST-wide
-  counts of its other SSTs. When `mvcc-read-aware-enabled` is set, the final
-  score adds `mvcc_versions_scanned * mvcc-read-weight` to the base score and can
-  raise it.
+  so it stays a candidate but ranks below Regions with a larger measured
+  estimate. Candidates with equal scores are kept in random order, so such
+  Regions take turns instead of the first ones in key order winning every round.
+  A Region with no garbage scores zero, even when zero thresholds admit it.
+  With the compaction filter enabled, a Region whose only garbage is tombstones,
+  which may come from keys outside it in a shared SST, also gets a zero base
+  score. Known limitations: one unmeasurable SST, such as a tombstone-only SST,
+  switches the whole Region to the version-count fallback, which still uses the
+  SST-wide counts of its other SSTs. Range properties don't size tombstones, so
+  with the compaction filter disabled, a Region whose keys are all deleted inside
+  SSTs that also hold other keys' Puts gets the one-byte base score. When
+  `mvcc-read-aware-enabled` is set, the final score adds
+  `mvcc_versions_scanned * mvcc-read-weight` to the base score of any Region
+  with tombstones or discardable versions, so it can raise a zero base score.
   The default byte threshold is 384 MiB, aligned with the default
   `coprocessor.region-max-size`; it remains an independent GC setting and
   should be tuned separately for custom Region sizes. Candidates admitted through
