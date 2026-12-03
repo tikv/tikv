@@ -142,14 +142,19 @@ High-risk contracts:
     `on_start_l0_files`) and hand off when real pressure remains. L0 recovery
     re-checks live L0 counts (including on zero-byte `L0Intra` events for the
     active L0 owner) and prefers L0-to-L0 handoff before memtable handoff.
-  - Under L0-owned throttling, `memtable_debt` records the post-clamp delta,
-    bounds memtable speedups by outstanding debt, defers/transfers refunds
-    while another startup-eligible CF still has live memtable pressure, refunds
-    on any unpressured memtable event, active L0 update, or tick once live
-    memtable pressure clears across all eligible CFs, and is folded back into
-    `last_speed` before L0 releases to unlimited. Finite memtable rate
-    adjustments are clamped to `[MIN_THROTTLE_SPEED, MAX_THROTTLE_SPEED]` so
-    a speedup at the cap cannot clear throttle ownership.
+  - Under L0-owned throttling, the controller tracks the L0 baseline
+    (`l0_speed_limit`) separately from the effective limiter so L0 slowdowns
+    are preserved even while memtable pressure clamps the effective rate to
+    `MIN_THROTTLE_SPEED`. `memtable_debt` records the post-clamp delta, bounds
+    memtable speedups by outstanding debt (and avoids consuming debt while
+    another startup-eligible CF still has live memtable pressure), defers or
+    transfers refunds while another startup-eligible CF still has live memtable
+    pressure, refunds on unpressured memtable events, the normal `on_l0_change`
+    slowdown path, or periodic ticks once live memtable pressure clears across
+    all eligible CFs, and uses the tracked L0 baseline for `last_speed` when L0
+    releases to unlimited. Finite memtable rate adjustments are clamped to
+    `[MIN_THROTTLE_SPEED, MAX_THROTTLE_SPEED]` (and bounded by `l0_speed_limit`
+    under L0 ownership) so a speedup at the cap cannot clear throttle ownership.
   - Online disable (`reset_statistics`) clears throttle ownership, memtable
     flags/debt/history, and L0 `last_speed`.
 
