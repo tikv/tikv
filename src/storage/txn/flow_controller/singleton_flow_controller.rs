@@ -740,11 +740,44 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
         self.recover_from_l0_throttle(cf);
     }
 
-    /// Actively checks for recovery on the periodic tick only when
-    /// memtable-initiated throttling is active, avoiding unnecessary engine
-    /// property queries, avoiding event-side mutations from
-    /// `on_memtable_change`/`on_l0_change`, and leaving L0-owned limiter
-    /// speed untouched.
+    /// Refunds outstanding positive `memtable_debt` back into an active
+    /// L0-owned limiter once no startup-eligible CF has live memtable pressure.
+    /// Does nothing (and performs zero engine queries) when no CF holds
+    /// positive debt or when the limiter is idle or `memtable_init`-owned.
+    fn maybe_refund_l0_memtable_debt(&mut self) {
+        if self.limiter.speed_limit() == f64::INFINITY
+            || self.active_memtable_throttle_cf().is_some()
+        {
+            return;
+        }
+        let total_debt: f64 = self
+            .cf_checkers
+            .values()
+            .map(|c| c.memtable_debt.max(0.0))
+            .sum();
+        if total_debt <= 0.0 {
+            return;
+        }
+        if self.find_memtable_pressure_cf(None).is_some() {
+            return;
+        }
+        for cf_checker in self.cf_checkers.values_mut() {
+            if cf_checker.memtable_debt > 0.0 {
+                cf_checker.memtable_debt = 0.0;
+            }
+        }
+        let speed =
+            (self.limiter.speed_limit() + total_debt * 1024.0 * 1024.0).min(MAX_THROTTLE_SPEED);
+        self.update_speed_limit(speed);
+    }
+
+    /// Actively checks for recovery on the periodic tick when throttling is
+    /// active:
+    /// - For `memtable_init`-owned limiters, polls live immutable memtables on
+    ///   the owner CF and releases/hands off once pressure clears.
+    /// - For L0-owned limiters, checks live memtable pressure only when
+    ///   positive `memtable_debt` is pending, refunding it once no eligible CF
+    ///   has live memtable pressure (otherwise performing zero engine queries).
     pub(super) fn maybe_recover_memtable_throttle(&mut self) {
         let control_cfg = self.config_tracker.value().clone();
         if !control_cfg.enable || self.limiter.speed_limit() == f64::INFINITY {
@@ -762,6 +795,8 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
             if !Self::has_memtable_pressure(num_memtables, memtables_threshold) {
                 self.recover_from_memtable_throttle(&owner_cf);
             }
+        } else {
+            self.maybe_refund_l0_memtable_debt();
         }
     }
 
@@ -1195,21 +1230,26 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
                 }
             }
             let debt = self.cf_checkers[cf].memtable_debt;
-            if debt != 0.0 {
-                if debt > 0.0 {
-                    if let Some(other_cf) = self.find_memtable_pressure_cf(Some(cf)) {
-                        // Another CF still has live memtable pressure; defer refund by
-                        // transferring debt to it so protection is not relaxed prematurely
-                        // and the debt is refunded once that CF recovers.
-                        self.cf_checkers.get_mut(cf).unwrap().memtable_debt = 0.0;
-                        self.cf_checkers.get_mut(&other_cf).unwrap().memtable_debt += debt;
-                        return;
-                    }
+            if debt > 0.0 {
+                if let Some(other_cf) = self.find_memtable_pressure_cf(Some(cf)) {
+                    // Another CF still has live memtable pressure; defer refund by
+                    // transferring debt to it so protection is not relaxed prematurely
+                    // and the debt is refunded once that CF recovers.
+                    self.cf_checkers.get_mut(cf).unwrap().memtable_debt = 0.0;
+                    self.cf_checkers.get_mut(&other_cf).unwrap().memtable_debt += debt;
+                    return;
                 }
+            } else if debt < 0.0 {
                 self.cf_checkers.get_mut(cf).unwrap().memtable_debt = 0.0;
-                let speed = self.limiter.speed_limit() + debt * 1024.0 * 1024.0;
+                let speed =
+                    (self.limiter.speed_limit() + debt * 1024.0 * 1024.0).min(MAX_THROTTLE_SPEED);
                 self.update_speed_limit(speed);
+                return;
             }
+            // Under L0-owned throttling, recheck any outstanding positive debt
+            // across all CFs (including debt previously transferred to another CF)
+            // and refund it once no eligible CF has live memtable pressure.
+            self.maybe_refund_l0_memtable_debt();
         } else if is_throttled
             && (self.cf_checkers[cf].memtable_init_speed || should_start_throttle)
         {
@@ -1241,18 +1281,19 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
                 }
                 std::cmp::Ordering::Equal => 0.0,
             };
-            let target_speed = old_speed + diff * 1024.0 * 1024.0;
-            // Record only the effective delta after MIN_THROTTLE_SPEED clamping so
-            // refunding debt later cannot raise an active L0 limit above its original
-            // value.
-            let applied_speed = target_speed.max(MIN_THROTTLE_SPEED);
+            // Clamp finite memtable adjustments to [MIN_THROTTLE_SPEED,
+            // MAX_THROTTLE_SPEED] before recording debt and updating the limiter so
+            // a speedup at the maximum rate does not clear throttle ownership, while
+            // recording only the effective delta actually applied.
+            let applied_speed =
+                (old_speed + diff * 1024.0 * 1024.0).clamp(MIN_THROTTLE_SPEED, MAX_THROTTLE_SPEED);
             let actual_delta_mb = (old_speed - applied_speed) / (1024.0 * 1024.0);
             if checker.memtable_init_speed {
                 checker.memtable_debt += actual_delta_mb;
             } else {
                 checker.memtable_debt = (checker.memtable_debt + actual_delta_mb).max(0.0);
             }
-            self.update_speed_limit(target_speed);
+            self.update_speed_limit(applied_speed);
         } else if !is_throttled {
             self.update_speed_limit(f64::INFINITY);
         }
@@ -1385,6 +1426,7 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
             };
             if x < f64::EPSILON { f64::INFINITY } else { x }
         } else if is_throttled && should_throttle {
+            self.maybe_refund_l0_memtable_debt();
             self.limiter.speed_limit() * K_INC_SLOWDOWN_RATIO
         } else if is_throttled && !should_throttle {
             self.recover_from_l0_throttle(&cf);
@@ -2480,8 +2522,9 @@ pub(super) mod tests {
         let l0_speed = 512.0 * 1024.0;
 
         // Case 1: clamped slowdown delta does not inflate on repeated clamped steps,
-        // periodic tick under L0 is a zero-query no-op, and flush restores exact L0
-        // baseline without overshoot.
+        // L0 tick performs zero engine queries when no memtable debt is pending,
+        // keeps debt deferred while live memtable pressure remains, and flush
+        // restores exact L0 baseline without overshoot.
         {
             let (mut checker, stub, limiter) =
                 new_multi_cf_checker_with_flow(&["default", "lock"], l0_speed as u64);
@@ -2490,6 +2533,12 @@ pub(super) mod tests {
             checker.collect_l0_production_stats("default", 1024);
             checker.on_l0_change("default".to_string());
             assert_eq!(checker.throttle_cf.as_deref(), Some("default"));
+            assert!((limiter.speed_limit() - l0_speed).abs() < f64::EPSILON);
+
+            // With zero pending memtable debt, L0 tick performs 0 memtable queries.
+            let queries_before_tick = stub.memtable_queries();
+            checker.maybe_recover_memtable_throttle();
+            assert_eq!(stub.memtable_queries(), queries_before_tick);
             assert!((limiter.speed_limit() - l0_speed).abs() < f64::EPSILON);
 
             // Clamps to MIN_THROTTLE_SPEED (16 KiB/s), recording 496 KiB/s debt (not 1
@@ -2501,18 +2550,22 @@ pub(super) mod tests {
             checker.on_memtable_change("lock");
             assert!((limiter.speed_limit() - MIN_THROTTLE_SPEED).abs() < f64::EPSILON);
 
-            // Under L0-owned throttling, periodic tick must not query memtables or alter
-            // the L0 limiter.
-            stub.set_memtables("lock", 0);
-            let queries_before_tick = stub.memtable_queries();
+            // While lock still has live memtable pressure (9 >= 5), tick keeps debt
+            // deferred at 16 KiB/s.
             checker.maybe_recover_memtable_throttle();
-            assert_eq!(stub.memtable_queries(), queries_before_tick);
             assert!((limiter.speed_limit() - MIN_THROTTLE_SPEED).abs() < f64::EPSILON);
+            assert!(checker.cf_checkers["lock"].memtable_debt > 0.0);
 
-            // Event-path flush restores exact 512 KiB/s baseline.
+            // Event-path flush restores exact 512 KiB/s baseline, and subsequent ticks
+            // return to zero memtable queries.
+            stub.set_memtables("lock", 0);
             checker.on_memtable_change("lock");
             assert_eq!(checker.cf_checkers["lock"].memtable_debt, 0.0);
             assert!((limiter.speed_limit() - l0_speed).abs() < 1e-6);
+
+            let queries_after_refund = stub.memtable_queries();
+            checker.maybe_recover_memtable_throttle();
+            assert_eq!(stub.memtable_queries(), queries_after_refund);
         }
 
         // Case 2: memtable Less speedup is bounded by outstanding debt so debt reaches
@@ -2950,6 +3003,130 @@ pub(super) mod tests {
             assert_eq!(checker.throttle_cf.as_deref(), Some("default"));
             assert!((limiter.speed_limit() - MAX_THROTTLE_SPEED).abs() < f64::EPSILON);
         }
+    }
+
+    #[test]
+    fn test_flow_controller_l0_transferred_debt_recovers_without_recipient_flush() {
+        let l0_speed = 512.0 * 1024.0;
+
+        // Helper setup: default L0 at 512 KiB/s, lock slows to 16 KiB/s (496 KiB/s
+        // debt), then lock drains to 0 while write has 7 live memtables -> debt
+        // transfers to write.
+        let setup_transferred_debt = || {
+            let (mut checker, stub, limiter) =
+                new_multi_cf_checker_with_flow(&["default", "lock", "write"], l0_speed as u64);
+
+            stub.set_l0("default", 25);
+            checker.collect_l0_production_stats("default", 1024);
+            checker.on_l0_change("default".to_string());
+            assert!((limiter.speed_limit() - l0_speed).abs() < f64::EPSILON);
+
+            stub.set_memtables("lock", 3);
+            checker.on_memtable_change("lock");
+            stub.set_memtables("lock", 8);
+            checker.on_memtable_change("lock");
+            assert!((limiter.speed_limit() - MIN_THROTTLE_SPEED).abs() < f64::EPSILON);
+
+            stub.set_memtables("write", 7);
+            stub.set_memtables("lock", 0);
+            checker.on_memtable_change("lock");
+            assert_eq!(checker.cf_checkers["lock"].memtable_debt, 0.0);
+            assert!(checker.cf_checkers["write"].memtable_debt > 0.0);
+            assert!((limiter.speed_limit() - MIN_THROTTLE_SPEED).abs() < f64::EPSILON);
+            (checker, stub, limiter)
+        };
+
+        // Case 1: online config raises memtables_threshold 5 -> 10 so write (7) no
+        // longer qualifies; a later lock flush refunds write's transferred debt even
+        // though lock's own debt is 0 and write never flushes.
+        {
+            let (mut checker, _stub, limiter) = setup_transferred_debt();
+            checker
+                .config_tracker
+                .update(|cfg| {
+                    cfg.memtables_threshold = 10;
+                    Ok::<(), String>(())
+                })
+                .unwrap();
+
+            checker.on_memtable_change("lock");
+            assert_eq!(checker.cf_checkers["write"].memtable_debt, 0.0);
+            assert!((limiter.speed_limit() - l0_speed).abs() < 1e-6);
+        }
+
+        // Case 2: without any further flush from lock or write, periodic tick keeps
+        // debt deferred while write still qualifies (7 >= 5), and refunds it once
+        // threshold rises to 10 (or write drains silently).
+        {
+            let (mut checker, stub, limiter) = setup_transferred_debt();
+            checker.maybe_recover_memtable_throttle();
+            assert!(checker.cf_checkers["write"].memtable_debt > 0.0);
+            assert!((limiter.speed_limit() - MIN_THROTTLE_SPEED).abs() < f64::EPSILON);
+
+            checker
+                .config_tracker
+                .update(|cfg| {
+                    cfg.memtables_threshold = 10;
+                    Ok::<(), String>(())
+                })
+                .unwrap();
+            checker.maybe_recover_memtable_throttle();
+            assert_eq!(checker.cf_checkers["write"].memtable_debt, 0.0);
+            assert!((limiter.speed_limit() - l0_speed).abs() < 1e-6);
+
+            let queries_after_refund = stub.memtable_queries();
+            checker.maybe_recover_memtable_throttle();
+            assert_eq!(stub.memtable_queries(), queries_after_refund);
+        }
+    }
+
+    #[test]
+    fn test_flow_controller_memtable_speedup_capped_at_max_throttle_speed() {
+        let (mut checker, stub, limiter) =
+            new_multi_cf_checker_with_flow(&["default", "lock"], MAX_THROTTLE_SPEED as u64);
+
+        // lock enters memtable_init at MAX_THROTTLE_SPEED (200 MiB/s) with 9 live
+        // memtables, default L0 takes over (keeping 200 MiB/s), and then default L0
+        // recovers and hands the 200 MiB/s limiter back to lock CF.
+        stub.set_memtables("lock", 9);
+        checker.on_memtable_change("lock");
+        assert_eq!(checker.throttle_cf.as_deref(), Some("lock"));
+        assert!((limiter.speed_limit() - MAX_THROTTLE_SPEED).abs() < f64::EPSILON);
+
+        stub.set_l0("default", 25);
+        checker.collect_l0_production_stats("default", 1024);
+        checker.on_l0_change("default".to_string());
+        assert_eq!(checker.throttle_cf.as_deref(), Some("default"));
+
+        limiter.set_speed_limit(MAX_THROTTLE_SPEED);
+        stub.set_l0("default", 5);
+        checker.collect_l0_consumption_stats("default", 1024);
+        checker.on_l0_change("default".to_string());
+        assert_eq!(checker.throttle_cf.as_deref(), Some("lock"));
+        assert!(checker.cf_checkers["lock"].memtable_init_speed);
+        assert!((limiter.speed_limit() - MAX_THROTTLE_SPEED).abs() < f64::EPSILON);
+
+        // Lock drops 9 -> 8 (still >= 5): +1 MiB/s request must cap at
+        // MAX_THROTTLE_SPEED instead of clearing throttle ownership to INFINITY.
+        stub.set_memtables("lock", 8);
+        checker.on_memtable_change("lock");
+        assert_eq!(checker.throttle_cf.as_deref(), Some("lock"));
+        assert!(checker.cf_checkers["lock"].memtable_init_speed);
+        assert!((limiter.speed_limit() - MAX_THROTTLE_SPEED).abs() < f64::EPSILON);
+
+        // A valid increase below the cap (198 -> 199 MiB/s) still succeeds.
+        limiter.set_speed_limit(198.0 * 1024.0 * 1024.0);
+        stub.set_memtables("lock", 7);
+        checker.on_memtable_change("lock");
+        assert_eq!(checker.throttle_cf.as_deref(), Some("lock"));
+        assert!((limiter.speed_limit() - 199.0 * 1024.0 * 1024.0).abs() < f64::EPSILON);
+
+        // Explicit release below threshold still sets INFINITY cleanly.
+        stub.set_memtables("lock", 0);
+        checker.on_memtable_change("lock");
+        assert_eq!(limiter.speed_limit(), f64::INFINITY);
+        assert!(checker.throttle_cf.is_none());
+        assert!(!checker.cf_checkers["lock"].memtable_init_speed);
     }
 
     #[test]
