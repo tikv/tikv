@@ -133,11 +133,17 @@ High-risk contracts:
   - Periodic tick recovery (`maybe_recover_memtable_throttle`) only polls live
     immutable memtable counts for limiters actively owned by `memtable_init`
     (leaving L0-owned limiters untouched). Before releasing to unlimited,
-    memtable and L0 recovery paths check live pressure on other CFs/L0 and hand
-    off when real pressure remains.
-  - Under L0-owned throttling, `memtable_debt` records the post-clamp delta and
-    defers/transfers flush-path refunds while another CF still has live memtable
-    pressure.
+    memtable and L0 recovery paths check live pressure on other CFs that have
+    passed the relevant startup eligibility check (memtable recovery and debt
+    transfers exclude CFs still in `on_start_memtable`; L0 selection excludes
+    CFs still in `on_start_l0_files`) and hand off when real pressure remains.
+    L0 recovery re-checks live L0 counts (including on zero-byte `L0Intra`
+    events for the active L0 owner) and prefers L0-to-L0 handoff before
+    memtable handoff.
+  - Under L0-owned throttling, `memtable_debt` records the post-clamp delta,
+    bounds memtable speedups by outstanding debt, defers/transfers flush-path
+    refunds while another startup-eligible CF still has live memtable pressure,
+    and is folded back into `last_speed` before L0 releases to unlimited.
   - Online disable (`reset_statistics`) clears throttle ownership, memtable
     flags/debt/history, and L0 `last_speed`.
 

@@ -783,6 +783,7 @@ mod tests {
         tx.send(FlowInfo::L0Intra("default".to_string(), 0, 999))
             .unwrap();
         deadline = std::time::Instant::now() - Duration::from_secs(1);
+        let before_poll = std::time::Instant::now();
 
         FlowInfoDispatcher::poll_once(
             &rx,
@@ -800,6 +801,6 @@ mod tests {
             limiters.read().unwrap()[&region_id].0.speed_limit(),
             f64::INFINITY
         );
-        assert!(deadline > std::time::Instant::now());
+        assert!(deadline > before_poll);
     }
 }
