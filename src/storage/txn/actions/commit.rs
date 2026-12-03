@@ -54,6 +54,7 @@ pub fn commit<S: Snapshot>(
     fail_point!("commit", |err| Err(
         crate::storage::mvcc::txn::make_txn_error(err, &key, reader.start_ts,).into()
     ));
+    tikv_util::antithesis::txn_commit();
 
     // Check for pending lock modifications first. This is important when
     // processing multiple sub-locks of the same key in a single batch (e.g.,
@@ -166,6 +167,7 @@ pub fn commit<S: Snapshot>(
     }
 
     txn.put_write(key.clone(), commit_ts, write.as_ref().to_bytes());
+    tikv_util::antithesis::txn_committed(key.as_encoded(), reader.start_ts.into_inner());
     match shared_locks {
         Some(shared_locks) => {
             if shared_locks.is_empty() {

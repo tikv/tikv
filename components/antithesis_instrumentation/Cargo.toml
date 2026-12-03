@@ -1,0 +1,16 @@
+# Vendored from antithesis-instrumentation 0.1.1 (MIT), ported to edition 2021
+# because the upstream crate needs edition 2024 and this toolchain predates it.
+[package]
+name = "antithesis-instrumentation"
+version = "0.1.1"
+edition = "2021"
+publish = false
+build = "build.rs"
+links = "antithesis_instrumentation"
+license = "MIT"
+
+[lib]
+name = "antithesis_instrumentation"
+
+[build-dependencies]
+cc = "1"

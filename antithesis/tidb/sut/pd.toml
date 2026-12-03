@@ -1,0 +1,12 @@
+[log]
+level = "warn"
+
+[replication]
+max-replicas = 3
+
+[schedule]
+# Keep the pre-split one-row regions apart, and let PD move many replicas at once.
+merge-schedule-limit = 0
+scheduler-max-waiting-operator = 256
+max-snapshot-count = 256
+max-pending-peer-count = 256

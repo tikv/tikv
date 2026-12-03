@@ -38,6 +38,7 @@ use crate::sys::thread::StdThreadBuildWrapper;
 
 #[macro_use]
 pub mod log;
+pub mod antithesis;
 pub mod buffer_vec;
 pub mod codec;
 pub mod config;

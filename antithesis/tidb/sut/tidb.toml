@@ -1,0 +1,7 @@
+# At warn, every write conflict and deadlock logs several long lines: about
+# 150 MB an hour per TiDB under this workload, against Antithesis's output cap.
+[log]
+level = "error"
+
+[instance]
+tidb_slow_log_threshold = 10000

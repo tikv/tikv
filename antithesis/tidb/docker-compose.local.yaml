@@ -1,0 +1,26 @@
+# Local-loop override: the SDK writes assertions and setup-complete to a file.
+services:
+  driver:
+    environment:
+      ANTITHESIS_SDK_LOCAL_OUTPUT: /tmp/sdk.jsonl
+      ANTITHESIS_ASSERTION_CATALOG: /driver/catalog.json
+  # Data on RAM disks, as in the Antithesis sandbox: fsync on Docker's virtual
+  # disk otherwise caps the whole cluster at about a thousand commits a second.
+  tikv1:
+    tmpfs: ["/data"]
+    environment:
+      ANTITHESIS_SDK_LOCAL_OUTPUT: /tmp/sdk.jsonl
+  tikv2:
+    tmpfs: ["/data"]
+  tikv3:
+    tmpfs: ["/data"]
+  tikv4:
+    tmpfs: ["/data"]
+  tikv5:
+    tmpfs: ["/data"]
+  pd1:
+    tmpfs: ["/data"]
+  pd2:
+    tmpfs: ["/data"]
+  pd3:
+    tmpfs: ["/data"]

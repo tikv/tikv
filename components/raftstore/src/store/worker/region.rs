@@ -311,6 +311,7 @@ where
     /// Applies snapshot data of the Region.
     fn apply_snap(&mut self, region_id: u64, peer_id: u64, abort: Arc<AtomicUsize>) -> Result<()> {
         info!("begin apply snap data"; "region_id" => region_id, "peer_id" => peer_id);
+        let _antithesis = tikv_util::antithesis::snap_apply(region_id);
         fail_point!("region_apply_snap", |_| { Ok(()) });
         fail_point!("region_apply_snap_io_err", |_| {
             Err(crate::store::SnapError::Other(box_err!("io error")))

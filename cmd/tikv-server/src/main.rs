@@ -4,6 +4,7 @@
 
 use std::{path::Path, process};
 
+use antithesis_instrumentation as _;
 use clap::{crate_authors, App, Arg};
 use crypto::fips;
 use serde_json::{Map, Value};
@@ -14,6 +15,7 @@ use tikv::{
 };
 
 fn main() {
+    tikv_util::antithesis::init();
     // OpenSSL FIPS mode should be enabled at the very start.
     fips::maybe_enable();
 

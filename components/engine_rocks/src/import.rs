@@ -57,10 +57,15 @@ impl ImportExt for RocksEngine {
         // flushed it avoids blocking writers while doing the flush. The
         // return value here just indicates whether the fallback path requiring
         // the manual memtable flush was taken.
+        let seq_before = self.as_inner().get_latest_sequence_number();
         let did_memtable_flush = self
             .as_inner()
             .ingest_external_file_optimized(cf, &opts.0, files)
             .map_err(r2e)?;
+        tikv_util::antithesis::ingested(
+            allow_write,
+            self.as_inner().get_latest_sequence_number() > seq_before,
+        );
         let time_cost = now.saturating_elapsed_secs();
         if did_memtable_flush {
             INGEST_EXTERNAL_FILE_TIME_HISTOGRAM

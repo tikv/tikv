@@ -1,0 +1,66 @@
+# Local-only override: run every container natively on an ARM host, with local
+# image names so the amd64 images for Antithesis are left alone.
+services:
+  pd1:
+    platform: linux/arm64
+    image: tidb-bank-sut:arm64-local
+    build:
+      args:
+        TIKV_IMAGE: tikv-antithesis-build:v8.5.6-arm64
+  pd2:
+    platform: linux/arm64
+    image: tidb-bank-sut:arm64-local
+    build:
+      args:
+        TIKV_IMAGE: tikv-antithesis-build:v8.5.6-arm64
+  pd3:
+    platform: linux/arm64
+    image: tidb-bank-sut:arm64-local
+    build:
+      args:
+        TIKV_IMAGE: tikv-antithesis-build:v8.5.6-arm64
+  tikv1:
+    platform: linux/arm64
+    image: tidb-bank-sut:arm64-local
+    build:
+      args:
+        TIKV_IMAGE: tikv-antithesis-build:v8.5.6-arm64
+  tikv2:
+    platform: linux/arm64
+    image: tidb-bank-sut:arm64-local
+    build:
+      args:
+        TIKV_IMAGE: tikv-antithesis-build:v8.5.6-arm64
+  tikv3:
+    platform: linux/arm64
+    image: tidb-bank-sut:arm64-local
+    build:
+      args:
+        TIKV_IMAGE: tikv-antithesis-build:v8.5.6-arm64
+  tikv4:
+    platform: linux/arm64
+    image: tidb-bank-sut:arm64-local
+    build:
+      args:
+        TIKV_IMAGE: tikv-antithesis-build:v8.5.6-arm64
+  tikv5:
+    platform: linux/arm64
+    image: tidb-bank-sut:arm64-local
+    build:
+      args:
+        TIKV_IMAGE: tikv-antithesis-build:v8.5.6-arm64
+  tidb1:
+    platform: linux/arm64
+    image: tidb-bank-sut:arm64-local
+    build:
+      args:
+        TIKV_IMAGE: tikv-antithesis-build:v8.5.6-arm64
+  tidb2:
+    platform: linux/arm64
+    image: tidb-bank-sut:arm64-local
+    build:
+      args:
+        TIKV_IMAGE: tikv-antithesis-build:v8.5.6-arm64
+  driver:
+    platform: linux/arm64
+    image: tidb-bank-driver:arm64-local

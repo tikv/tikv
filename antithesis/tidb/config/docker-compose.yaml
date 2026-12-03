@@ -1,0 +1,74 @@
+# TiDB v8.5.6: 3 PD, 5 TiKV, 2 TiDB, and the bank driver. Five stores with three
+# replicas, so PD moves replicas between stores and each move is a snapshot.
+# No restart policies: Antithesis restarts the containers it kills.
+x-sut: &sut
+  image: registry.example.com/tidb-bank-sut:ad-hoc
+  platform: linux/amd64
+  build:
+    context: ..
+    dockerfile: sut/Dockerfile
+
+services:
+  pd1:
+    <<: *sut
+    container_name: pd1
+    hostname: pd1
+    command: ["start-pd.sh", "pd1"]
+  pd2:
+    <<: *sut
+    container_name: pd2
+    hostname: pd2
+    command: ["start-pd.sh", "pd2"]
+  pd3:
+    <<: *sut
+    container_name: pd3
+    hostname: pd3
+    command: ["start-pd.sh", "pd3"]
+
+  tikv1:
+    <<: *sut
+    container_name: tikv1
+    hostname: tikv1
+    command: ["start-tikv.sh", "tikv1"]
+  tikv2:
+    <<: *sut
+    container_name: tikv2
+    hostname: tikv2
+    command: ["start-tikv.sh", "tikv2"]
+  tikv3:
+    <<: *sut
+    container_name: tikv3
+    hostname: tikv3
+    command: ["start-tikv.sh", "tikv3"]
+  tikv4:
+    <<: *sut
+    container_name: tikv4
+    hostname: tikv4
+    command: ["start-tikv.sh", "tikv4"]
+  tikv5:
+    <<: *sut
+    container_name: tikv5
+    hostname: tikv5
+    command: ["start-tikv.sh", "tikv5"]
+
+  tidb1:
+    <<: *sut
+    container_name: tidb1
+    hostname: tidb1
+    command: ["start-tidb.sh", "tidb1"]
+  tidb2:
+    <<: *sut
+    container_name: tidb2
+    hostname: tidb2
+    command: ["start-tidb.sh", "tidb2"]
+
+  driver:
+    container_name: driver
+    hostname: driver
+    platform: linux/amd64
+    build:
+      context: ..
+      dockerfile: driver/Dockerfile
+    image: registry.example.com/tidb-bank-driver:ad-hoc
+    environment:
+      TIDB_NODES: tidb1:4000,tidb2:4000
