@@ -919,14 +919,22 @@ fn test_replica_read_late_read_index_resp_after_queue_cleared() {
     assert_eq!(resp.get_responses()[0].get_get().get_value(), b"v2");
 }
 
+/// The dropped message counter is global to the process. The two variants of
+/// `test_replica_read_retry_on_new_leader_not_committed_in_term` take this
+/// lock so that one can't count the messages of the other.
+static READ_INDEX_NOT_READY_COUNTER_LOCK: Mutex<()> = Mutex::new(());
+
 /// A leader that has not committed in its term keeps one copy of a forwarded
-/// read index request. A retry of the same request is counted as a dropped
-/// message, and the read is still answered once the leader commits.
-///
-/// The counter is global to the process, so this only checks that it grows.
+/// read index request. Every retry of the same request is counted as a dropped
+/// message, the kept copy is not, and the read is still answered once the
+/// leader commits.
 #[test_case(test_raftstore::new_node_cluster)]
 #[test_case(test_raftstore_v2::new_node_cluster)]
 fn test_replica_read_retry_on_new_leader_not_committed_in_term() {
+    // Declared first, so it is released after the cluster has stopped.
+    let _guard = READ_INDEX_NOT_READY_COUNTER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let dropped = || {
         raftstore::store::metrics::STORE_RAFT_DROPPED_MESSAGE_COUNTER_VEC
             .with_label_values(&["read_index_not_ready"])
@@ -964,17 +972,55 @@ fn test_replica_read_retry_on_new_leader_not_committed_in_term() {
     cluster.must_transfer_leader(r, new_peer(2, 2));
     sleep_ms(200);
 
+    // Count the read index requests that reach the leader.
+    let received = Arc::new(AtomicUsize::new(0));
+    let received2 = Arc::clone(&received);
+    cluster.sim.wl().add_recv_filter(
+        2,
+        Box::new(
+            RegionPacketFilter::new(r, 2)
+                .direction(Direction::Recv)
+                .msg_type(MessageType::MsgReadIndex)
+                .when(Arc::new(AtomicBool::new(false)))
+                .set_msg_callback(Arc::new(move |_| {
+                    received2.fetch_add(1, Ordering::SeqCst);
+                })),
+        ),
+    );
+
     let before = dropped();
     let region = cluster.get_region(b"k1");
     let resp = async_read_on_peer(&mut cluster, new_peer(3, 3), region, b"k1", true, true);
-    // The local metrics are flushed every 10s.
+    // Wait for the request and at least two retries.
+    for _ in 0..100 {
+        if received.load(Ordering::SeqCst) >= 3 {
+            break;
+        }
+        sleep_ms(50);
+    }
+    // Stop the retries, and let the leader handle what it has received.
+    cluster.sim.wl().add_send_filter(
+        3,
+        Box::new(
+            RegionPacketFilter::new(r, 3)
+                .direction(Direction::Send)
+                .msg_type(MessageType::MsgReadIndex),
+        ),
+    );
+    sleep_ms(300);
+    let received = received.load(Ordering::SeqCst);
+    assert!(received >= 3, "the follower didn't retry: {}", received);
+
+    // The leader keeps the first request and counts the others. The local
+    // metrics are flushed every 10s.
+    let expected = received as u64 - 1;
     for _ in 0..150 {
-        if dropped() > before {
+        if dropped() - before >= expected {
             break;
         }
         sleep_ms(100);
     }
-    assert!(dropped() > before, "retries were not counted");
+    assert_eq!(dropped() - before, expected);
 
     // Let the leader commit in its term.
     cluster.sim.wl().clear_recv_filters(2);
