@@ -130,20 +130,26 @@ High-risk contracts:
     (`FlowInfoDispatcher::poll_once`) event loops evaluate the tick deadline
     even when the `FlowInfo` queue is non-empty, so busy queues cannot starve
     periodic recovery.
-  - Periodic tick recovery (`maybe_recover_memtable_throttle`) only polls live
-    immutable memtable counts for limiters actively owned by `memtable_init`
-    (leaving L0-owned limiters untouched). Before releasing to unlimited,
-    memtable and L0 recovery paths check live pressure on other CFs that have
-    passed the relevant startup eligibility check (memtable recovery and debt
-    transfers exclude CFs still in `on_start_memtable`; L0 selection excludes
-    CFs still in `on_start_l0_files`) and hand off when real pressure remains.
-    L0 recovery re-checks live L0 counts (including on zero-byte `L0Intra`
-    events for the active L0 owner) and prefers L0-to-L0 handoff before
-    memtable handoff.
+  - Periodic tick recovery (`maybe_recover_memtable_throttle`) polls live
+    immutable memtable counts for limiters actively owned by `memtable_init`,
+    and under L0-owned throttling only polls live memtable counts when positive
+    `memtable_debt` is pending (performing zero engine queries otherwise) so
+    deferred or transferred debt is refunded once no eligible CF has live
+    pressure. Before releasing to unlimited, memtable and L0 recovery paths
+    check live pressure on other CFs that have passed the relevant startup
+    eligibility check (memtable recovery and debt transfers exclude CFs still
+    in `on_start_memtable`; L0 selection excludes CFs still in
+    `on_start_l0_files`) and hand off when real pressure remains. L0 recovery
+    re-checks live L0 counts (including on zero-byte `L0Intra` events for the
+    active L0 owner) and prefers L0-to-L0 handoff before memtable handoff.
   - Under L0-owned throttling, `memtable_debt` records the post-clamp delta,
-    bounds memtable speedups by outstanding debt, defers/transfers flush-path
-    refunds while another startup-eligible CF still has live memtable pressure,
-    and is folded back into `last_speed` before L0 releases to unlimited.
+    bounds memtable speedups by outstanding debt, defers/transfers refunds
+    while another startup-eligible CF still has live memtable pressure, refunds
+    on any unpressured memtable event, active L0 update, or tick once live
+    memtable pressure clears across all eligible CFs, and is folded back into
+    `last_speed` before L0 releases to unlimited. Finite memtable rate
+    adjustments are clamped to `[MIN_THROTTLE_SPEED, MAX_THROTTLE_SPEED]` so
+    a speedup at the cap cannot clear throttle ownership.
   - Online disable (`reset_statistics`) clears throttle ownership, memtable
     flags/debt/history, and L0 `last_speed`.
 
