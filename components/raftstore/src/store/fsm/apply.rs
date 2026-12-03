@@ -2608,6 +2608,7 @@ where
         );
 
         PEER_ADMIN_CMD_COUNTER.batch_split.all.inc();
+        tikv_util::antithesis::region_split(self.region_id());
 
         let mut derived = self.region.clone();
         validate_batch_split(req, &derived)?;

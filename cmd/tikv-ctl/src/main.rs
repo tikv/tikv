@@ -19,6 +19,7 @@ use std::{
     u64,
 };
 
+use antithesis_instrumentation as _;
 use collections::HashMap;
 use compact_log_backup::{
     exec_hooks::{self as compact_log_hooks, skip_small_compaction::SkipSmallCompaction},

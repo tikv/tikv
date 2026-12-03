@@ -103,6 +103,8 @@ pub fn check_txn_status_lock_exists(
     verify_is_primary: bool,
     rollback_if_not_exist: bool,
 ) -> Result<(TxnStatus, Option<ReleasedLock>)> {
+    let stale_lock =
+        tikv_util::antithesis::lock_checked(primary_key.as_encoded(), lock.ts.into_inner());
     if verify_is_primary && !primary_key.is_encoded_from(&lock.primary) {
         // If the resolving lock is a prewrite lock and the current lock is a
         // pessimistic lock, the primary key in the prewrite lock must be valid.
@@ -183,6 +185,9 @@ pub fn check_txn_status_lock_exists(
                 "caller_start_ts" => caller_start_ts,
             );
         }
+        if stale_lock {
+            tikv_util::antithesis::stale_lock_rolled_back(lock.ts.into_inner());
+        }
         let released = rollback_lock(txn, reader, primary_key, &lock, is_pessimistic_txn, true)?;
         MVCC_CHECK_TXN_STATUS_COUNTER_VEC.rollback.inc();
         return Ok((TxnStatus::TtlExpire, released));
@@ -204,6 +209,9 @@ pub fn check_txn_status_lock_exists(
 
         txn.put_lock(primary_key, &lock, false);
         MVCC_CHECK_TXN_STATUS_COUNTER_VEC.update_ts.inc();
+        if stale_lock {
+            tikv_util::antithesis::stale_lock_rewritten(lock.ts.into_inner());
+        }
     }
 
     // As long as the primary lock's min_commit_ts > caller_start_ts, locks belong
@@ -214,6 +222,7 @@ pub fn check_txn_status_lock_exists(
         // We don't push forward lock's min_commit_ts and the point get can ignore the lock
         // next time because it's not committed yet.
         || caller_start_ts.is_max();
+    tikv_util::antithesis::lock_conflict(min_commit_ts_pushed);
 
     Ok((TxnStatus::uncommitted(lock, min_commit_ts_pushed), None))
 }
@@ -306,6 +315,7 @@ pub fn rollback_lock(
     is_pessimistic_txn: bool,
     collapse_rollback: bool,
 ) -> Result<Option<ReleasedLock>> {
+    tikv_util::antithesis::lock_rollback();
     // Lock is never shared in the current branch's architecture - shared locks use
     // SharedLocks type
     let overlapped_write = match reader.get_txn_commit_record(&key)? {

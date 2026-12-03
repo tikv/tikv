@@ -1,0 +1,64 @@
+# Sized for the Antithesis sandbox, which has about 10 GB of RAM for everything.
+memory-usage-limit = "1GB"
+
+[log]
+level = "warn"
+
+[storage]
+# The default reserves 5 GB with a placeholder file; the sandbox disk is small.
+reserve-space = "0MB"
+reserve-raft-space = "0MB"
+
+[storage.block-cache]
+capacity = "64MB"
+
+[raft-engine]
+memory-limit = "128MB"
+# The sandbox disk is RAM, shared with the 10 GB: keep obsolete raft logs small.
+purge-threshold = "256MB"
+target-file-size = "32MB"
+enable-log-recycle = false
+
+[rocksdb]
+max-open-files = 4096
+max-total-wal-size = "128MB"
+
+[rocksdb.defaultcf]
+write-buffer-size = "16MB"
+level0-slowdown-writes-trigger = 400
+level0-stop-writes-trigger = 800
+
+[rocksdb.writecf]
+write-buffer-size = "16MB"
+# TiKV holds back snapshot applies while this CF has more level-0 files than
+# half the slowdown trigger, and every ingest adds one. The default of 20
+# caps ingests at the speed of compaction.
+level0-slowdown-writes-trigger = 400
+level0-stop-writes-trigger = 800
+
+[rocksdb.lockcf]
+write-buffer-size = "8MB"
+level0-slowdown-writes-trigger = 400
+level0-stop-writes-trigger = 800
+
+[raftdb]
+max-open-files = 4096
+
+[server]
+grpc-concurrency = 2
+# Default 2MB: smaller snapshots are applied as plain writes. Zero sends every
+# snapshot through SST ingestion.
+snap-min-ingest-size = "0KB"
+
+[readpool.unified]
+max-thread-count = 4
+
+[raftstore]
+store-pool-size = 2
+# More apply threads means more separate writes to the kv engine per second,
+# and the ingest race needs a write to be published inside a very short window.
+apply-pool-size = 8
+# Discard raft logs early, so a replica that falls behind needs a snapshot.
+raft-log-gc-count-limit = 100
+raft-log-gc-size-limit = "1MB"
+snap-generator-pool-size = 8

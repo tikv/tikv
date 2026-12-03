@@ -32,6 +32,7 @@ test-engines-panic = [
 nortcheck = ["engine_rocks/nortcheck"]
 
 [dependencies]
+antithesis-instrumentation = { path = "../../components/antithesis_instrumentation" }
 api_version = { workspace = true }
 base64 = "0.13.0"
 clap = { workspace = true }
