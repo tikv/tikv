@@ -253,7 +253,9 @@ Read admission and accounting:
 - Each priority tracks a monotonic reference VT from committed service.
   Before its first dispatch in this pool, an idle group starts at least at
   the current reference. On later arrivals an idle group can retain up to
-  one second of equivalent service lag, converted to VT at its current weight.
+  `readpool.unified.max-idle-service-lag` of equivalent service, converted to
+  VT at its current weight. The default is `1s`. Setting `0ms` brings the
+  group up to the reference after accounting for remote service.
   The window is independent of the cooperative time slice and of how long the
   group was idle. The group must have no queued work at any priority and no active
   dispatch. Enqueue rechecks the reference after admission. Synchronous
@@ -261,7 +263,7 @@ Read admission and accounting:
 - The internal scheduler task ID identifies one live task for lookup and
   cancellation. The reusable MLFQ history task ID tracks accumulated task time
   across priorities of the same group.
-- CPU ratio, per-RG base capacity, precharge, and time slice are startup
+- CPU ratio, per-RG base capacity, precharge, idle service lag, and time slice are startup
   settings. Global capacity follows configured workers times tasks per worker;
   online changes update the queue shared by existing handles.
 - The atomic queued-nonempty hint is only for YATP preemption. Publish its

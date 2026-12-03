@@ -25,9 +25,6 @@ use super::{
 // Fixed-point weighted nanoseconds, separate from the CPU gate's token units.
 // Scaling preserves small charges even when a group has a very large weight.
 const VT_SCALE: u128 = 1 << 32;
-// Maximum service lag a previously dispatched RG may keep when it becomes
-// runnable again. Convert to VT at its current weight during placement.
-const MAX_IDLE_SERVICE_LAG: Duration = Duration::from_secs(1);
 // A group at this weight receives the configured base task cap. Smaller
 // weights scale it down, subject to the floor and the configured maximum.
 const GROUP_CAP_BASE_WEIGHT: u128 = 10_000;
@@ -70,7 +67,12 @@ impl GroupState {
         self.ready_priorities == 0 && self.active_dispatches == 0
     }
 
-    fn account_arrival(&mut self, reference_vt: u128, remote_cost: Duration) {
+    fn account_arrival(
+        &mut self,
+        reference_vt: u128,
+        remote_cost: Duration,
+        idle_lag_at_weight_one: u128,
+    ) {
         let needs_placement = self.committed_vt < reference_vt && self.is_idle();
         if !needs_placement && remote_cost.is_zero() {
             return;
@@ -84,7 +86,7 @@ impl GroupState {
         if needs_placement {
             // Remote service counts toward closing the gap before placement.
             let floor = if self.has_dispatched {
-                reference_vt.saturating_sub(weighted_vt(MAX_IDLE_SERVICE_LAG, weight))
+                reference_vt.saturating_sub(idle_lag_at_weight_one / u128::from(weight))
             } else {
                 reference_vt
             };
@@ -139,6 +141,8 @@ struct State {
     // The placement reference for a group waking at this priority. A permanently
     // starved lower priority must not hold back new groups at a higher one.
     reference_vt: [u128; PRIORITY_SLOTS],
+    // Precompute the fixed-point numerator once. A group's weight may change.
+    idle_lag_at_weight_one: u128,
     // Owns live TaskRecords even while their tasks wait outside the runnable queue.
     records: HashMap<u64, Arc<TaskRecord>>,
     // Only queued tasks: scheduler id -> (group queue, MLFQ level, enqueue sequence).
@@ -211,9 +215,10 @@ impl State {
             "task enqueued twice"
         );
         let reference_vt = self.reference_vt[id.0 as usize];
+        let idle_lag_at_weight_one = self.idle_lag_at_weight_one;
         self.update_group(id.1, |group| {
             if !continuation {
-                group.account_arrival(reference_vt, Duration::ZERO);
+                group.account_arrival(reference_vt, Duration::ZERO, idle_lag_at_weight_one);
             }
             group.edit_queue(id.0, |q| q.push(level, sequence, entry));
         });
@@ -312,6 +317,7 @@ impl Scheduler {
             ready: BTreeSet::new(),
             committed_index: Default::default(),
             reference_vt: [0; PRIORITY_SLOTS],
+            idle_lag_at_weight_one: weighted_vt(config.max_idle_service_lag, 1),
             records: HashMap::new(),
             locations: HashMap::new(),
             next_id: 1,
@@ -393,9 +399,10 @@ impl Scheduler {
         };
         let priority = effective_priority(policy, override_priority);
         let reference_vt = s.reference_vt[priority as usize];
+        let idle_lag_at_weight_one = s.idle_lag_at_weight_one;
         s.get_or_create_group_state(policy);
         s.update_group(policy.id(), |group| {
-            group.account_arrival(reference_vt, cost);
+            group.account_arrival(reference_vt, cost, idle_lag_at_weight_one);
         });
     }
 
@@ -679,6 +686,9 @@ mod tests {
         }
     }
     fn queue(weights: &[u64]) -> Arc<FairQueue> {
+        queue_with_idle_lag(weights, DEFAULT_MAX_IDLE_SERVICE_LAG)
+    }
+    fn queue_with_idle_lag(weights: &[u64], max_idle_service_lag: Duration) -> Arc<FairQueue> {
         let provider = Provider(
             weights
                 .iter()
@@ -697,6 +707,7 @@ mod tests {
                 cpu_ratio: 1.0,
                 cpu_refill_interval: DEFAULT_CPU_REFILL_INTERVAL,
                 slice_precharge: Duration::from_micros(500),
+                max_idle_service_lag,
                 max_time_slice: Duration::from_millis(1),
             },
         )
@@ -872,17 +883,21 @@ mod tests {
     }
 
     #[test]
-    fn returning_group_keeps_at_most_one_second_of_service_lag() {
+    fn returning_group_keeps_at_most_the_configured_service_lag() {
         // Group 1 starts with 400 ms of service. At half its weight, each
         // millisecond served to group 0 advances the reference by twice as much.
-        for (peer_ms, remote_ms, expected_ms) in [
-            (100, 0, 400),       // A 200 ms gap fits within the window.
-            (800, 0, 1_000),     // A 1.6 s gap is capped at 1 s.
-            (800, 300, 1_000),   // The remote cost closes only part of the excess.
-            (800, 1_100, 1_500), // Remote service brings the group within the window.
-            (800, 2_000, 2_400), // A group ahead of the reference keeps its service.
+        for (lag_ms, peer_ms, remote_ms, expected_ms) in [
+            (1_000, 100, 0, 400),       // A 200 ms gap fits within the window.
+            (1_000, 800, 0, 1_000),     // A 1.6 s gap is capped at 1 s.
+            (1_000, 800, 300, 1_000),   // Remote cost closes only part of the excess.
+            (1_000, 800, 1_100, 1_500), // Remote service brings the group within the window.
+            (1_000, 800, 2_000, 2_400), // A group ahead of the reference keeps its service.
+            (50, 100, 0, 550),          // Keep only the last 50 ms of the 200 ms gap.
+            (50, 100, 160, 560),        // The remaining 40 ms fit.
+            (0, 100, 0, 600),           // Return to the full reference.
+            (0, 100, 160, 600),         // Charge remote service before taking the floor.
         ] {
-            let q = queue(&[10_000, 20_000]);
+            let q = queue_with_idle_lag(&[10_000, 20_000], Duration::from_millis(lag_ms));
             let group = q.shared.provider.group("g1");
             q.push(task(&q, 1, 16, None).0);
             dispatch(&q, Duration::from_millis(400), false);
@@ -1136,6 +1151,7 @@ mod tests {
                 cpu_ratio: 1.0,
                 cpu_refill_interval: DEFAULT_CPU_REFILL_INTERVAL,
                 slice_precharge: Duration::from_micros(500),
+                max_idle_service_lag: DEFAULT_MAX_IDLE_SERVICE_LAG,
                 max_time_slice: Duration::from_millis(1),
             },
         );

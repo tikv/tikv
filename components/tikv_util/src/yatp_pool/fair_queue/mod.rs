@@ -49,6 +49,8 @@ use crate::resource_control::TaskMetadata;
 const MIN_PRIORITY: u32 = 1;
 const MAX_PRIORITY: u32 = 16;
 
+pub const DEFAULT_MAX_IDLE_SERVICE_LAG: Duration = Duration::from_secs(1);
+
 /// Stable identity provided by resource control. Metadata reloads update in
 /// place; deleting and recreating a group must allocate a new identity.
 pub struct GroupPolicy {
@@ -122,6 +124,8 @@ pub struct FairQueueConfig {
     /// Wall time reserved in VT at selection, reconciled at poll completion.
     /// This reservation does not consume CPU tokens.
     pub slice_precharge: Duration,
+    /// Maximum service lag a previously dispatched group can retain on waking.
+    pub max_idle_service_lag: Duration,
     /// Cooperative wall-time slice, observed at task yield points rather than
     /// enforced by interrupting arbitrary synchronous work.
     pub max_time_slice: Duration,
