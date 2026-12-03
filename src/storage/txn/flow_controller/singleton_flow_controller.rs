@@ -722,7 +722,7 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
             .sum();
         let l0_baseline_speed =
             (self.limiter.speed_limit() + pending_memtable_debt_bytes).min(MAX_THROTTLE_SPEED);
-        self.last_speed = l0_baseline_speed * K_DEC_SLOWDOWN_RATIO;
+        self.last_speed = (l0_baseline_speed * K_DEC_SLOWDOWN_RATIO).min(MAX_THROTTLE_SPEED);
         self.update_speed_limit(f64::INFINITY);
     }
 
@@ -3009,6 +3009,34 @@ pub(super) mod tests {
         assert_eq!(limiter.speed_limit(), f64::INFINITY);
         assert_eq!(checker.cf_checkers["write"].memtable_debt, 0.0);
         assert!((checker.last_speed - l0_speed * K_DEC_SLOWDOWN_RATIO).abs() < 1e-6);
+
+        // Also verify clamping after K_DEC_SLOWDOWN_RATIO: a 160 MiB/s limit with
+        // 1 MiB/s pending debt must clamp last_speed to MAX_THROTTLE_SPEED
+        // (200 MiB/s), not 201.25 MiB/s, so the next L0 episode actually throttles
+        // instead of being treated as unlimited.
+        let high_l0_speed = 160.0 * 1024.0 * 1024.0;
+        checker.last_speed = 0.0;
+        checker.write_flow_recorder = Smoother::default();
+        checker.write_flow_recorder.observe(high_l0_speed as u64);
+
+        stub.set_l0("default", 25);
+        checker.collect_l0_production_stats("default", 1024);
+        checker.on_l0_change("default".to_string());
+        assert!((limiter.speed_limit() - high_l0_speed).abs() < f64::EPSILON);
+
+        checker.cf_checkers.get_mut("lock").unwrap().memtable_debt = 1.0;
+        stub.set_l0("default", 5);
+        checker.collect_l0_consumption_stats("default", 1024);
+        checker.on_l0_change("default".to_string());
+        assert_eq!(limiter.speed_limit(), f64::INFINITY);
+        assert!((checker.last_speed - MAX_THROTTLE_SPEED).abs() < f64::EPSILON);
+
+        // Next L0 episode initializes at MAX_THROTTLE_SPEED and stays throttled.
+        stub.set_l0("default", 25);
+        checker.collect_l0_production_stats("default", 1024);
+        checker.on_l0_change("default".to_string());
+        assert_eq!(checker.throttle_cf.as_deref(), Some("default"));
+        assert!((limiter.speed_limit() - MAX_THROTTLE_SPEED).abs() < f64::EPSILON);
     }
 
     #[test]
