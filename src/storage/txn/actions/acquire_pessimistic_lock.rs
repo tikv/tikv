@@ -256,11 +256,9 @@ pub(crate) fn acquire_pessimistic_lock_with_lock_state<S: Snapshot>(
             Either::Right(mut shared_locks) => {
                 if !is_shared_lock_req {
                     if shared_locks.contains_start_ts(reader.start_ts) && !is_shared_lock_upgrade {
-                        return Err(ErrorInner::SharedLockLost {
-                            start_ts: reader.start_ts,
-                            key: key.to_raw()?,
-                        }
-                        .into());
+                        return Err(box_err!(
+                            "exclusive pessimistic lock on own shared lock requires is_shared_lock_upgrade"
+                        ));
                     }
                     if shared_locks.len() == 1 && shared_locks.contains_start_ts(reader.start_ts) {
                         let member = shared_locks.get_lock(&reader.start_ts)?.unwrap().clone();
@@ -3286,7 +3284,10 @@ pub mod tests {
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let key = b"explicit-upgrade-only";
         must_acquire_shared_pessimistic_lock(&mut engine, key, key, 10, 20, 3000);
-        assert!(request_exclusive_lock(&mut engine, key, key, 10, 40, false, false).is_err());
+        assert!(matches!(
+            request_exclusive_lock(&mut engine, key, key, 10, 40, false, false),
+            Err(MvccError(box ErrorInner::Other(_)))
+        ));
         assert!(load_shared_locks(&mut engine, key).contains_start_ts(10.into()));
         // The same history is allowed for an ordinary fresh X at a later f.
         let fresh = b"ordinary-new-x";
