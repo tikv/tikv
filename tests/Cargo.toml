@@ -15,6 +15,12 @@ name = "integrations"
 path = "integrations/mod.rs"
 required-features = ["testexport"]
 
+# This test changes process-global resource-metering switches.
+[[test]]
+name = "unary_cop_metering"
+path = "resource_metering/unary_cop.rs"
+required-features = ["testexport"]
+
 [[bench]]
 name = "raftstore"
 harness = false
