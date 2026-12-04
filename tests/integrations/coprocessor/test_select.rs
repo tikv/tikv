@@ -2,10 +2,10 @@
 
 use std::{cmp, thread, time::Duration};
 
-use engine_traits::CF_LOCK;
+use engine_traits::{CF_LOCK, CF_WRITE, MiscExt};
 use kvproto::{
     coprocessor::{Request, Response, StoreBatchTask, StoreBatchTaskResponse},
-    kvrpcpb::{Context, IsolationLevel},
+    kvrpcpb::{Context, ExecDetailsV2, IsolationLevel},
 };
 use protobuf::Message;
 use raftstore::store::Bucket;
@@ -312,6 +312,56 @@ fn test_scan_detail() {
         assert_eq!(scan_detail_v2.get_processed_versions(), 4);
         assert!(scan_detail_v2.get_processed_versions_size() > 0);
     }
+}
+
+#[test]
+fn test_unary_cop_block_reads() {
+    let mut db_cfg = tikv::config::DbConfig::default();
+    db_cfg.writecf.disable_block_cache = true;
+    db_cfg.writecf.cache_index_and_filter_blocks = false;
+    db_cfg.writecf.pin_l0_filter_and_index_blocks = false;
+    let engine = TestEngineBuilder::new().build_with_cfg(&db_cfg).unwrap();
+    let product = ProductTable::new();
+    let rows = [(1, Some("a"), 1), (2, Some("b"), 2)];
+    let (store, endpoint, _) = init_data_with_details(
+        Context::default(),
+        engine,
+        &product,
+        &rows,
+        true,
+        &Config::default(),
+    );
+    // Flush the inline values and index entries to SSTs before reading them.
+    store
+        .get_engine()
+        .get_rocksdb()
+        .flush_cf(CF_WRITE, true)
+        .unwrap();
+
+    let check_block_reads = |details: &ExecDetailsV2, expected_rows| {
+        assert!(details.has_time_detail_v2());
+        let scan = details.get_scan_detail_v2();
+        assert_eq!(scan.get_processed_versions(), expected_rows);
+        assert!(scan.get_rocksdb_block_read_count() > 0);
+        assert!(scan.get_rocksdb_block_read_byte() > 0);
+    };
+    let index_req = DagSelect::from_index(&product, &product["name"]).build();
+    let resp = handle_request(&endpoint, index_req);
+    check_block_reads(resp.get_exec_details_v2(), 2);
+
+    let mut table_req = DagSelect::from(&product)
+        .key_ranges(vec![product.get_record_range_one(1)])
+        .build();
+    let mut child = StoreBatchTask::default();
+    child.set_task_id(7);
+    child.mut_ranges().push(product.get_record_range_one(2));
+    table_req.mut_tasks().push(child);
+    let resp = handle_request(&endpoint, table_req);
+    check_block_reads(resp.get_exec_details_v2(), 1);
+    assert_eq!(resp.get_batch_responses().len(), 1);
+    let child = &resp.get_batch_responses()[0];
+    assert_eq!(child.get_task_id(), 7);
+    check_block_reads(child.get_exec_details_v2(), 1);
 }
 
 #[test]
