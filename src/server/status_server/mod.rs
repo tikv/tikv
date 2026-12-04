@@ -77,6 +77,7 @@ use crate::{
 
 static TIMER_CANCELED: &str = "tokio timer canceled";
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_PENDING_TLS_HANDSHAKES: usize = 128;
 
 #[cfg(feature = "failpoints")]
 static MISSING_NAME: &[u8] = b"Missing param name";
@@ -1224,6 +1225,10 @@ impl TlsIncoming {
     }
 
     fn start_handshake(&mut self, stream: AddrStream) {
+        if self.handshakes.len() >= MAX_PENDING_TLS_HANDSHAKES {
+            warn!("too many pending TLS handshakes, closing connection"; "limit" => MAX_PENDING_TLS_HANDSHAKES);
+            return;
+        }
         let ssl = match Ssl::new(&self.context) {
             Ok(ssl) => ssl,
             Err(err) => {
