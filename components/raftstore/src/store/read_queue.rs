@@ -172,6 +172,11 @@ impl<C: ErrorCallback> ReadIndexQueue<C> {
         self.handled_cnt = 0;
     }
 
+    pub fn clear_on_role_change(&mut self, term: u64) {
+        self.ready_cnt = 0;
+        self.clear_uncommitted_on_role_change(term);
+    }
+
     pub fn clear_uncommitted_on_role_change(&mut self, term: u64) {
         let mut removed = 0;
         for mut read in self.reads.drain(self.ready_cnt..) {

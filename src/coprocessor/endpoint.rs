@@ -35,7 +35,7 @@ use tidb_query_common::{
     execute_stats::ExecSummary,
     storage::{FindRegionResult, RegionStorageAccessor, Result as StorageResult},
 };
-use tikv_kv::{ExtraRegionOverride, SnapshotExt};
+use tikv_kv::{ExtraRegionOverride, SnapshotExt, UnversionedRead};
 use tikv_util::{
     DeferContext,
     deadline::set_deadline_exceeded_busy_error,
@@ -393,7 +393,8 @@ impl<E: Engine> Endpoint<E> {
                     cache_match_version,
                     self.perf_level,
                     false,
-                );
+                )
+                .for_statistics();
                 with_tls_tracker(|tracker| {
                     tracker.req_info.request_type = RequestType::CoprocessorAnalyze;
                     tracker.req_info.start_ts = start_ts;
@@ -488,6 +489,11 @@ impl<E: Engine> Endpoint<E> {
     ) -> impl std::future::Future<Output = Result<E::IMSnap>> {
         let mut snap_ctx = SnapContext {
             pb_ctx: &ctx.context,
+            unversioned_read: if ctx.statistics && ctx.txn_start_ts.is_max() {
+                UnversionedRead::LocalLeader
+            } else {
+                UnversionedRead::ReadIndex
+            },
             start_ts: Some(ctx.txn_start_ts),
             allowed_in_flashback: ctx.allowed_in_flashback,
             ..Default::default()
@@ -1614,6 +1620,7 @@ impl<E: Engine> RegionStorageAccessor for ExtraSnapStoreAccessor<E> {
             // TODO: check the locks for the input key_ranges for replica-read if
             // it is supported in the future.
             key_ranges: Vec::default(),
+            unversioned_read: UnversionedRead::ReadIndex,
             extra_region_override: Some(ExtraRegionOverride {
                 region_id: region.get_id(),
                 region_epoch: region.get_region_epoch().clone(),

@@ -68,7 +68,7 @@ use txn_types::{CommitRole as TxnCommitRole, Key, TimeStamp};
 
 use crate::storage::{
     Result as StorageResult, Snapshot, Statistics,
-    kv::WriteData,
+    kv::{UnversionedRead, WriteData},
     lock_manager::{
         self, LockManager, LockWaitToken, WaitTimeout,
         lock_wait_context::LockWaitContextSharedState,
@@ -358,6 +358,7 @@ impl From<ResolveLockRequest> for TypedCommand<()> {
             .iter()
             .map(|key| Key::from_raw(key))
             .collect();
+        let gc_batch = req.get_start_version() == 0 && !req.get_txn_infos().is_empty();
         let txn_status = if req.get_start_version() > 0 {
             iter::once((
                 req.get_start_version().into(),
@@ -372,7 +373,7 @@ impl From<ResolveLockRequest> for TypedCommand<()> {
         };
 
         if resolve_keys.is_empty() {
-            ResolveLockReadPhase::new(txn_status, None, req.take_context())
+            ResolveLockReadPhase::new(txn_status, None, gc_batch, req.take_context())
         } else {
             let start_ts: TimeStamp = req.get_start_version().into();
             assert!(!start_ts.is_zero());
@@ -655,6 +656,40 @@ impl<S: Snapshot> Drop for ReaderWithStats<'_, S> {
 }
 
 impl Command {
+    pub(super) fn unversioned_read(&self) -> UnversionedRead {
+        use UnversionedRead::{ConfirmWithoutWrite, LocalLeader, ReadIndex};
+        match self {
+            // Async-commit recovery can decide the transaction from the returned locks alone.
+            Self::CheckSecondaryLocks(_) => ReadIndex,
+            // TiDB counts FlashbackNotPrepared from this scan as a completed region.
+            Self::FlashbackToVersionReadPhase(_) => ReadIndex,
+            Self::ResolveLockReadPhase(cmd) if cmd.gc_batch => ConfirmWithoutWrite,
+            // A MaxTS reader may use MinCommitTSPushed to skip a lock without any MVCC write.
+            Self::CheckTxnStatus(cmd) if cmd.caller_start_ts.is_max() => ConfirmWithoutWrite,
+            Self::Prewrite(_)
+            | Self::PrewritePessimistic(_)
+            | Self::AcquirePessimisticLock(_)
+            | Self::AcquirePessimisticLockResumed(_)
+            | Self::Cleanup(_)
+            | Self::Rollback(_)
+            | Self::ResolveLockLite(_)
+            | Self::Commit(_)
+            | Self::PessimisticRollback(_)
+            | Self::PessimisticRollbackReadPhase(_)
+            | Self::ResolveLock(_)
+            | Self::TxnHeartBeat(_)
+            | Self::Flush(_)
+            | Self::RawCompareAndSwap(_) => ConfirmWithoutWrite,
+            Self::CheckTxnStatus(_)
+            | Self::ResolveLockReadPhase(_)
+            | Self::FlashbackToVersion(_)
+            | Self::MvccByKey(_)
+            | Self::MvccByStartTs(_)
+            | Self::RawAtomicStore(_)
+            | Self::Pause(_) => LocalLeader,
+        }
+    }
+
     // These two are for backward compatibility, after some other refactors are done
     // we can remove Command totally and use `&dyn CommandExt` instead
     fn command_ext(&self) -> &dyn CommandExt {

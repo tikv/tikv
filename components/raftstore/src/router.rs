@@ -118,14 +118,40 @@ where
         .map_err(|e| handle_send_error(region_id, e))
 }
 
+/// How to serve a snapshot without a finite MVCC read version in TSO lease
+/// mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UnversionedRead {
+    #[default]
+    ReadIndex,
+    /// The caller accepts a local result, or has its own Raft barrier.
+    LocalLeader,
+    /// Confirm the term before replying without a Raft write.
+    ConfirmWithoutWrite,
+    /// An internal caller operating on the addressed replica, including
+    /// followers.
+    LocalPeer,
+}
+
+impl UnversionedRead {
+    pub fn allows_local_leader(self) -> bool {
+        matches!(self, Self::LocalLeader | Self::ConfirmWithoutWrite)
+    }
+}
+
 pub struct ReadContext {
     pub(crate) read_id: Option<ThreadReadId>,
     pub(crate) read_ts: Option<u64>,
+    pub unversioned_read: UnversionedRead,
 }
 
 impl ReadContext {
     pub fn new(read_id: Option<ThreadReadId>, read_ts: Option<u64>) -> Self {
-        ReadContext { read_id, read_ts }
+        ReadContext {
+            read_id,
+            read_ts,
+            unversioned_read: UnversionedRead::default(),
+        }
     }
 }
 

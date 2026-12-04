@@ -28,6 +28,10 @@ pub struct RegionSnapshotExt<'a, S: Snapshot> {
 
 impl<S: Snapshot> SnapshotExt for RegionSnapshotExt<'_, S> {
     #[inline]
+    fn unconfirmed_local_read(&self) -> bool {
+        self.snapshot.unconfirmed_local_read
+    }
+
     fn get_data_version(&self) -> Option<u64> {
         self.snapshot.get_data_version().ok()
     }

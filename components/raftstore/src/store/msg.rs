@@ -526,6 +526,11 @@ pub enum SignificantMsg<SK>
 where
     SK: Snapshot,
 {
+    ElectionTimestamp {
+        peer_id: u64,
+        generation: u64,
+        ts: u64,
+    },
     /// Reports whether the snapshot sending is successful or not.
     SnapshotStatus {
         region_id: u64,

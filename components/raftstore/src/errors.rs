@@ -49,6 +49,9 @@ pub enum Error {
     #[error("region {0} not found")]
     RegionNotFound(u64),
 
+    #[error("waiting for the PD timestamp of region {0} to pass its inherited lease bound")]
+    MaxTimestampNotSynced(u64),
+
     #[error("region {0} not initialized yet")]
     RegionNotInitialized(u64),
 
@@ -215,6 +218,9 @@ impl From<Error> for errorpb::Error {
             Error::StaleCommand => {
                 errorpb.set_stale_command(errorpb::StaleCommand::default());
             }
+            Error::MaxTimestampNotSynced(_) => {
+                errorpb.set_max_timestamp_not_synced(Default::default());
+            }
             Error::ReadIndexNotReady { reason, region_id } => {
                 errorpb
                     .mut_read_index_not_ready()
@@ -330,6 +336,7 @@ impl ErrorCodeExt for Error {
         match self {
             Error::ProposalInMergingMode(_) => error_code::raftstore::PROPOSAL_IN_MERGING_MODE,
             Error::ReadIndexNotReady { .. } => error_code::raftstore::READ_INDEX_NOT_READY,
+            Error::MaxTimestampNotSynced(_) => error_code::storage::MAX_TIMESTAMP_NOT_SYNCED,
             Error::RaftEntryTooLarge { .. } => error_code::raftstore::ENTRY_TOO_LARGE,
             Error::StoreNotMatch { .. } => error_code::raftstore::STORE_NOT_MATCH,
             Error::RegionNotFound(_) => error_code::raftstore::REGION_NOT_FOUND,

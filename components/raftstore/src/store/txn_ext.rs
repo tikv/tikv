@@ -25,6 +25,10 @@ pub struct TxnExt {
     /// marking the lowest bit.
     pub max_ts_sync_status: AtomicU64,
 
+    /// Latest published leader commit that the apply worker has not yet
+    /// reported applying. Zero means a new engine snapshot already covers it.
+    pub unapplied_leader_commit: AtomicU64,
+
     /// The in-memory pessimistic lock table of the peer.
     pub pessimistic_locks: RwLock<PeerPessimisticLocks>,
 }

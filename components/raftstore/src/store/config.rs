@@ -330,6 +330,10 @@ pub struct Config {
     #[online_config(hidden)]
     pub report_region_flow_interval: ReadableDuration,
 
+    /// Use PD timestamps for classic raftstore read leases and elections.
+    #[online_config(skip)]
+    pub enable_tso_lease: bool,
+
     // The lease provided by a successfully proposed and applied entry.
     pub raft_store_max_leader_lease: ReadableDuration,
 
@@ -694,6 +698,7 @@ impl Default for Config {
             // We should turn on this only in our tests.
             consistency_check_interval: ReadableDuration::secs(0),
             report_region_flow_interval: ReadableDuration::minutes(1),
+            enable_tso_lease: false,
             raft_store_max_leader_lease: ReadableDuration::secs(9),
             right_derive_when_split: true,
             #[cfg(any(test, feature = "testexport"))]
@@ -894,6 +899,9 @@ impl Config {
         region_bucket_size: ReadableSize,
         raft_kv_v2: bool,
     ) -> Result<()> {
+        if raft_kv_v2 && self.enable_tso_lease {
+            return Err(box_err!("enable-tso-lease requires classic raftstore"));
+        }
         if self.raft_heartbeat_ticks == 0 {
             return Err(box_err!("heartbeat tick must greater than 0"));
         }

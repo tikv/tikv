@@ -449,6 +449,20 @@ impl ConcurrencyManager {
         }
     }
 
+    /// A lease is based only on a timestamp allocated by PD. A request-supplied
+    /// max_ts or the drift allowance must never extend a Region's read
+    /// authority.
+    pub fn tso_lease_bound(&self, lease_ms: u64) -> Option<u64> {
+        let ts = self.max_ts_limit.load().exact;
+        if ts.is_zero() {
+            return None;
+        }
+        let delta = lease_ms.checked_mul(1 << txn_types::TSO_PHYSICAL_SHIFT_BITS)?;
+        ts.into_inner()
+            .checked_add(delta)
+            .filter(|&ts| ts < u64::MAX)
+    }
+
     /// Set the maximum allowed value for max_ts updates.
     /// The actual limit is calculated by adding a drift allowance to the
     /// provided timestamp to accommodate lag in TSO syncing.
@@ -890,6 +904,20 @@ mod tests {
             }
             assert_eq!(concurrency_manager.global_min_lock_ts(), Some(20.into()));
         }
+    }
+
+    #[test]
+    fn test_tso_lease_uses_only_allocated_timestamps() {
+        let cm = ConcurrencyManager::new_for_test(TimeStamp::compose(500, 3));
+        assert_eq!(cm.tso_lease_bound(10), None);
+        cm.set_max_ts_limit(TimeStamp::compose(100, 9));
+        assert_eq!(
+            cm.tso_lease_bound(10),
+            Some(TimeStamp::compose(110, 9).into_inner())
+        );
+        assert_eq!(cm.tso_lease_bound(u64::MAX), None);
+        cm.set_max_ts_limit(TimeStamp::new(u64::MAX - 1));
+        assert_eq!(cm.tso_lease_bound(1), None);
     }
 
     #[test]

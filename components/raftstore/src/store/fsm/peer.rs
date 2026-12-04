@@ -1813,6 +1813,20 @@ where
 
     fn on_significant_msg(&mut self, msg: Box<SignificantMsg<EK::Snapshot>>) {
         match *msg {
+            SignificantMsg::ElectionTimestamp {
+                peer_id,
+                generation,
+                ts,
+            } => {
+                if peer_id == self.fsm.peer_id() {
+                    self.fsm
+                        .peer
+                        .raft_group
+                        .raft
+                        .resume_campaign(generation, ts);
+                    self.fsm.has_ready = true;
+                }
+            }
             SignificantMsg::SnapshotStatus {
                 to_peer_id, status, ..
             } => {
@@ -1935,6 +1949,12 @@ where
         syncer: UnsafeRecoveryForceLeaderSyncer,
         failed_stores: HashSet<u64>,
     ) {
+        if self.ctx.cfg.enable_tso_lease {
+            // Forced votes cannot establish the quorum needed for a TSO election.
+            warn!("Unsafe recovery, force leader requires TSO leases to be disabled";
+                "region_id" => self.region_id(), "peer_id" => self.fsm.peer_id());
+            return;
+        }
         match self.fsm.peer.force_leader {
             Some(ForceLeaderState::PreForceLeader { .. }) => {
                 self.on_force_leader_fail();
@@ -2499,6 +2519,19 @@ where
     ///
     /// Returns false is no readiness is generated.
     pub fn collect_ready(&mut self) -> bool {
+        if !self.fsm.stopped && self.ctx.cfg.enable_tso_lease {
+            if let Some(generation) = self.fsm.peer.raft_group.raft.take_campaign_request() {
+                let task = PdTask::ElectionTimestamp {
+                    region_id: self.region_id(),
+                    peer_id: self.fsm.peer_id(),
+                    generation,
+                };
+                if let Err(err) = self.ctx.pd_scheduler.schedule(task) {
+                    warn!("failed to schedule election TSO"; "err" => %err);
+                    self.fsm.peer.raft_group.raft.resume_campaign(generation, 0);
+                }
+            }
+        }
         let has_ready = self.fsm.has_ready;
         self.fsm.has_ready = false;
         if !has_ready || self.fsm.stopped {
@@ -2816,6 +2849,13 @@ where
                 if self.fsm.peer.wait_data {
                     return;
                 }
+                // Install before a conf change enables a voter or a merge publishes
+                // the expanded range and schedules its max-ts refresh.
+                self.fsm
+                    .peer
+                    .raft_group
+                    .raft
+                    .inherit_tso_lease_floor(res.apply_state.tso_lease_floor);
                 self.on_ready_result(&mut res.exec_res, &res.metrics);
                 if self.fsm.stopped
                     || self.fsm.peer.pending_remove == Some(PendingRemoveReason::ReadyToDestroy)
@@ -2933,6 +2973,17 @@ where
             return;
         }
 
+        if self.ctx.cfg.enable_tso_lease
+            && self.fsm.peer.can_renew_tso_lease()
+            && !self.region().is_in_flashback
+            && !self.fsm.peer.is_in_force_leader()
+            && !self.fsm.peer.leader_lease().is_suspect()
+        {
+            let lease_ms = self.ctx.cfg.raft_store_max_leader_lease.as_millis();
+            if let Some(bound) = self.ctx.concurrency_manager.tso_lease_bound(lease_ms) {
+                self.fsm.has_ready |= self.fsm.peer.raft_group.raft.renew_tso_lease(bound);
+            }
+        }
         let current_time = *self.ctx.current_time.get_or_insert_with(monotonic_raw_now);
         if self.fsm.peer.need_renew_lease_at(self.ctx, current_time) {
             let mut cmd = new_read_index_request(
@@ -3189,7 +3240,25 @@ where
                 self.ctx.raft_metrics.message_dropped.stale_msg.inc();
                 return Ok(());
             }
-            self.fsm.peer.step(self.ctx, msg.take_message())
+            let mut raft_msg = msg.take_message();
+            if self.ctx.cfg.enable_tso_lease
+                && raft_msg.election_ts != 0
+                && matches!(
+                    msg_type,
+                    MessageType::MsgHeartbeat | MessageType::MsgTimeoutNow
+                )
+                && (self.ctx.self_disk_usage == DiskUsage::AlreadyFull
+                    || self.fsm.peer.maybe_reject_transfer_leader_msg(
+                        self.ctx,
+                        &raft_msg,
+                        peer_disk_usage,
+                    ))
+            {
+                // Preserve the heartbeat and its ReadIndex/renewal ACK, but do
+                // not advertise handoff readiness after local eligibility changed.
+                raft_msg.election_ts = 0;
+            }
+            self.fsm.peer.step(self.ctx, raft_msg)
         };
 
         stepped.set(result.is_ok());
@@ -4112,6 +4181,12 @@ where
             return;
         }
         if self.fsm.peer.is_leader() {
+            if self.ctx.cfg.enable_tso_lease
+                && self.fsm.peer.transfer_leader_state.awaiting_ack
+                    != Some((msg.log_term, msg.from))
+            {
+                return;
+            }
             let from = match self.fsm.peer.get_peer_from_cache(msg.get_from()) {
                 Some(p) => p,
                 None => return,
@@ -5348,6 +5423,7 @@ where
                 .set_region_epoch(sibling_region.get_region_epoch().clone());
             let mut admin = AdminRequest::default();
             admin.set_cmd_type(AdminCmdType::CommitMerge);
+            admin.tso_lease_floor = state.tso_lease_floor;
             admin
                 .mut_commit_merge()
                 .set_source(self.fsm.peer.region().clone());
@@ -6215,6 +6291,17 @@ where
             return Err(Error::NotLeader(region_id, leader));
         }
 
+        // A merge target can stay leader while acquiring the source key range.
+        // Wait for PD to pass both ranges' promises before serving the new
+        // range. Admin operations and follower replication can still progress.
+        if self.ctx.cfg.enable_tso_lease
+            && self.fsm.peer.is_leader()
+            && !msg.has_admin_request()
+            && !self.fsm.peer.txn_ext.is_max_ts_synced()
+        {
+            return Err(Error::MaxTimestampNotSynced(region_id));
+        }
+
         // Forbid requests when it's a witness unless it's transfer leader
         if self.fsm.peer.is_witness()
             && !(msg.has_admin_request()
@@ -6272,7 +6359,11 @@ where
             )));
         }
         // Check whether the term is stale.
-        if let Err(e) = util::check_term(msg.get_header(), self.fsm.peer.term()) {
+        if let Err(e) = util::check_request_term(
+            msg.get_header(),
+            self.fsm.peer.term(),
+            self.ctx.cfg.enable_tso_lease,
+        ) {
             self.ctx.raft_metrics.invalid_proposal.stale_command.inc();
             return Err(e);
         }

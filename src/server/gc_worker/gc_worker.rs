@@ -25,7 +25,7 @@ use futures::executor::block_on;
 use kvproto::{kvrpcpb::Context, metapb::Region};
 use pd_client::{FeatureGate, PdClient};
 use raftstore::coprocessor::{CoprocessorHost, RegionInfoProvider};
-use tikv_kv::{CfStatistics, CursorBuilder, Modify, SnapContext};
+use tikv_kv::{CfStatistics, CursorBuilder, Modify, SnapContext, UnversionedRead};
 use tikv_util::{
     Either,
     config::{Tracker, VersionTrack},
@@ -897,6 +897,7 @@ impl<E: Engine> GcRunnerCore<E> {
     fn get_snapshot(&mut self, store_id: u64, region: &Region) -> Result<<E as Engine>::Snap> {
         let ctx = init_snap_ctx(store_id, region);
         let snap_ctx = SnapContext {
+            unversioned_read: UnversionedRead::LocalPeer,
             pb_ctx: &ctx,
             ..Default::default()
         };

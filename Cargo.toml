@@ -204,10 +204,13 @@ test_util = { workspace = true }
 tokio = { version = "1.17", features = ["macros", "rt-multi-thread", "time"] }
 zipf = "6.1.0"
 
+[patch.'https://github.com/pingcap/kvproto.git']
+kvproto = { git = "https://github.com/exit-code-1/kvproto.git", rev = "527a90776e22cc13364fa1de32ce8347d97faa26" }
+
 [patch.crates-io]
 # TODO: remove this when new raft-rs is published.
-raft = { git = "https://github.com/tikv/raft-rs", branch = "master" }
-raft-proto = { git = "https://github.com/tikv/raft-rs", branch = "master" }
+raft = { git = "https://github.com/exit-code-1/raft-rs.git", rev = "5ebde1de535dc102af7a65d4f5a5c6de2a4ee726" }
+raft-proto = { git = "https://github.com/exit-code-1/raft-rs.git", rev = "5ebde1de535dc102af7a65d4f5a5c6de2a4ee726" }
 protobuf = { git = "https://github.com/pingcap/rust-protobuf", branch = "v2.8" }
 protobuf-codegen = { git = "https://github.com/pingcap/rust-protobuf", branch = "v2.8" }
 

@@ -1919,8 +1919,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         callback: Callback<T>,
     ) -> Result<()> {
         use crate::storage::txn::commands::{
-            AcquirePessimisticLock, AcquirePessimisticLockResumed, Flush, Prewrite,
-            PrewritePessimistic,
+            AcquirePessimisticLockResumed, Flush, Prewrite, PrewritePessimistic,
         };
 
         let cmd: Command = cmd.into();
@@ -1956,8 +1955,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 )?;
                 check_key_size!(keys, self.max_key_size, callback);
             }
-            Command::AcquirePessimisticLock(AcquirePessimisticLock { keys, .. }) => {
-                let keys = keys.iter().map(|k| k.0.as_encoded());
+            Command::AcquirePessimisticLock(lock) => {
+                let keys = lock.keys.iter().map(|k| k.0.as_encoded());
                 Self::check_api_version(
                     self.api_version,
                     cmd.ctx().api_version,
@@ -1965,6 +1964,13 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     keys.clone(),
                 )?;
                 check_key_size!(keys, self.max_key_size, callback);
+                if lock.allow_lock_with_conflict && lock.keys.len() > 1 {
+                    let err: TxnError = box_err!(
+                        "multiple keys in a single request with allowed_lock_with_conflict set is not allowed"
+                    );
+                    callback(Err(err.into()));
+                    return Ok(());
+                }
             }
             Command::AcquirePessimisticLockResumed(AcquirePessimisticLockResumed {
                 items, ..
@@ -9029,7 +9035,12 @@ mod tests {
                 );
                 storage
                     .sched_txn_command(
-                        commands::ResolveLockReadPhase::new(txn_status, None, Context::default()),
+                        commands::ResolveLockReadPhase::new(
+                            txn_status,
+                            None,
+                            false,
+                            Context::default(),
+                        ),
                         expect_ok_callback(tx.clone(), 0),
                     )
                     .unwrap();
@@ -10939,7 +10950,7 @@ mod tests {
         let h_committed = lock_blocked(&committed_keys, 76, 75, 76);
         storage
             .sched_txn_command(
-                commands::ResolveLockReadPhase::new(txn_status, None, Context::default()),
+                commands::ResolveLockReadPhase::new(txn_status, None, false, Context::default()),
                 expect_ok_callback(tx.clone(), 0),
             )
             .unwrap();
@@ -12633,6 +12644,7 @@ mod tests {
                         .into_iter()
                         .collect(),
                     None,
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx.clone(), 0),

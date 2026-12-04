@@ -212,6 +212,7 @@ pub struct ReqContextInner {
 
     /// The transaction start_ts of the request
     pub txn_start_ts: TimeStamp,
+    pub(super) statistics: bool,
 
     /// The set of timestamps of locks that can be bypassed during the reading
     /// because either they will be rolled back or their commit_ts > read
@@ -283,6 +284,7 @@ impl ReqContextInner {
             peer,
             is_desc_scan,
             txn_start_ts,
+            statistics: false,
             ranges,
             bypass_locks,
             access_locks,
@@ -370,6 +372,11 @@ impl ReqContext {
     #[cfg(test)]
     pub fn default_for_test() -> Self {
         ReqContextInner::default_for_test().into()
+    }
+
+    fn for_statistics(mut self) -> Self {
+        Arc::make_mut(&mut self.0).statistics = true;
+        self
     }
 
     pub fn build_task_id(&self) -> u64 {

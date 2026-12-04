@@ -431,6 +431,20 @@ pub fn check_term(header: &RaftRequestHeader, term: u64) -> Result<()> {
     }
 }
 
+/// An MVCC decision prepared on a local snapshot can only be proposed in
+/// the same term. Zero is used for requests that have not taken a snapshot.
+#[inline]
+pub fn check_request_term(header: &RaftRequestHeader, term: u64, tso_lease: bool) -> Result<()> {
+    if !tso_lease {
+        return check_term(header, term);
+    }
+    if header.get_term() == 0 || header.get_term() == term {
+        Ok(())
+    } else {
+        Err(Error::StaleCommand)
+    }
+}
+
 #[inline]
 pub fn check_peer_id(header: &RaftRequestHeader, peer_id: u64) -> Result<()> {
     if header.get_peer().get_id() == peer_id {
@@ -674,6 +688,11 @@ pub struct RemoteLease {
 }
 
 impl RemoteLease {
+    /// Explicit revocation also disconnects this handle from future renewals.
+    pub(super) fn is_revoked(&self) -> bool {
+        self.expired_time.load(AtomicOrdering::Acquire) == 0
+    }
+
     pub fn inspect(&self, ts: Option<Timespec>) -> LeaseState {
         let expired_time = self.expired_time.load(AtomicOrdering::Acquire);
         if ts.unwrap_or_else(monotonic_raw_now) < u64_to_timespec(expired_time) {
@@ -2468,6 +2487,16 @@ mod tests {
         header.mut_peer().set_id(1);
         check_peer_id(&header, 1).unwrap();
         check_peer_id(&header, 2).unwrap_err();
+    }
+
+    #[test]
+    fn test_tso_lease_prepared_request_term() {
+        let mut header = RaftRequestHeader::default();
+        check_request_term(&header, 8, true).unwrap();
+        header.set_term(7);
+        check_request_term(&header, 7, true).unwrap();
+        check_request_term(&header, 8, true).unwrap_err();
+        check_request_term(&header, 8, false).unwrap();
     }
 
     #[test]
