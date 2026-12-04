@@ -161,8 +161,9 @@ High-risk contracts:
     another startup-eligible CF still has live memtable pressure, refunds on
     unpressured memtable events, the normal `on_l0_change` slowdown path, or
     periodic ticks once live memtable pressure clears across all eligible CFs,
-    and uses the tracked `l0_speed_limit` baseline for `last_speed` when L0
-    releases to unlimited. Finite memtable rate adjustments are clamped to
+    and saves `last_speed` from the tracked `l0_speed_limit` baseline whenever
+    L0 pressure clears across all CFs (both before handing off to memtable and
+    before releasing to unlimited). Finite memtable rate adjustments are clamped to
     `[MIN_THROTTLE_SPEED, MAX_THROTTLE_SPEED]` (and bounded by `l0_speed_limit`
     under L0 ownership) so a speedup at the cap cannot clear throttle ownership.
   - Online disable (`reset_statistics`) clears throttle ownership, memtable
