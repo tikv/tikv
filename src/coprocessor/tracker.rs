@@ -545,8 +545,6 @@ impl<E: Engine> HeapSize for Tracker<E> {
 
 #[cfg(test)]
 mod tests {
-    mod unary;
-
     use std::{
         future::Future,
         pin::Pin,
