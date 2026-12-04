@@ -4245,6 +4245,7 @@ pub mod test_util {
             check_existence,
             false,
             false,
+            false,
             Context::default(),
         )
     }
@@ -4511,7 +4512,7 @@ mod tests {
         metapb::RegionEpoch,
     };
     use parking_lot::Mutex;
-    use tikv_util::config::ReadableSize;
+    use tikv_util::{config::ReadableSize, future::paired_future_callback};
     use tracker::INVALID_TRACKER_TOKEN;
     use txn_types::{LastChange, Mutation, PessimisticLock, SHORT_VALUE_MAX_LEN, WriteType};
 
@@ -4741,6 +4742,7 @@ mod tests {
             .process_write(
                 snapshot,
                 commands::WriteContext {
+                    lock_wait_queues: None,
                     lock_mgr: &MockLockManager::new(),
                     concurrency_manager: storage.concurrency_manager.clone(),
                     extra_op: ExtraOp::Noop,
@@ -8538,6 +8540,7 @@ mod tests {
                         false,
                         false,
                         false,
+                        false,
                         Context::default(),
                     ),
                     expect_ok_callback(tx.clone(), 0),
@@ -10658,6 +10661,7 @@ mod tests {
                     false,
                     false,
                     false,
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx, 0),
@@ -10747,6 +10751,7 @@ mod tests {
                             Some(WaitTimeout::Millis(5000)),
                             false,
                             (lock_ts + 1).into(),
+                            false,
                             false,
                             false,
                             false,
@@ -11343,6 +11348,7 @@ mod tests {
                     false,
                     false,
                     false,
+                    false,
                     Default::default(),
                 ),
                 expect_ok_callback(tx.clone(), 0),
@@ -11363,6 +11369,7 @@ mod tests {
                     None,
                     false,
                     0.into(),
+                    false,
                     false,
                     false,
                     false,
@@ -11602,6 +11609,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
                 Context::default(),
             ),
             pipelined_pessimistic_lock: true,
@@ -11627,6 +11635,7 @@ mod tests {
                 None,
                 false,
                 TimeStamp::new(12),
+                false,
                 false,
                 false,
                 false,
@@ -12203,6 +12212,1657 @@ mod tests {
                 Some(INVALID_KEY_MODE),
             );
         }
+    }
+
+    #[test]
+    fn test_upgrade_timeout_reopens_shared_reader_admission() {
+        let lock_mgr = MockLockManager::new();
+        let storage = TestStorageBuilderApiV1::new(lock_mgr.clone())
+            .build()
+            .unwrap();
+        let key = Key::from_raw(b"upgrade-timeout");
+        let request = |ts, shared| {
+            new_acquire_pessimistic_lock_command_with_pk_with_shared(
+                vec![(key.clone(), false, shared)],
+                None,
+                ts,
+                ts,
+                false,
+                false,
+            )
+        };
+        for ts in [10, 20] {
+            let (cb, f) = paired_future_callback();
+            storage.sched_txn_command(request(ts, true), cb).unwrap();
+            block_on(f).unwrap().unwrap().unwrap();
+        }
+        let mut upgrade = request(10, false);
+        let Command::AcquirePessimisticLock(cmd) = &mut upgrade.cmd else {
+            unreachable!()
+        };
+        cmd.is_shared_lock_upgrade = true;
+        let (cb, pending) = paired_future_callback();
+        storage.sched_txn_command(upgrade, cb).unwrap();
+        wait_for_lock_waiters(&lock_mgr, 1);
+        let upgrader = *lock_mgr.get_all_tokens().iter().next().unwrap();
+        let (tx, rx) = channel();
+        storage
+            .sched_txn_command(
+                request(30, true).lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                Box::new(move |r| tx.send(r).unwrap()),
+            )
+            .unwrap();
+        wait_for_lock_waiters(&lock_mgr, 2);
+        lock_mgr.simulate_timeout(upgrader);
+        assert!(extract_key_error(&block_on(pending).unwrap().unwrap_err()).has_locked());
+        let retry = rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            extract_key_error(&retry).get_conflict().get_reason(),
+            kvrpcpb::WriteConflictReason::PessimisticRetry
+        );
+        let (cb, f) = paired_future_callback();
+        storage
+            .sched_txn_command(request(30, true).lock_wait_timeout(None), cb)
+            .unwrap();
+        block_on(f).unwrap().unwrap().unwrap();
+    }
+
+    #[test]
+    fn test_upgrade_completes_without_reader_overtaking_during_retry() {
+        let lock_mgr = MockLockManager::new();
+        let mut storage = TestStorageBuilderApiV1::new(lock_mgr.clone())
+            .build()
+            .unwrap();
+        let raw_key = b"upgrade-reservation-handoff";
+        let key = Key::from_raw(raw_key);
+        let request = |ts, shared| {
+            new_acquire_pessimistic_lock_command_with_pk_with_shared(
+                vec![(key.clone(), false, shared)],
+                None,
+                ts,
+                ts,
+                false,
+                false,
+            )
+        };
+        let upgrade_request = |ts| {
+            let mut req = request(ts, false);
+            let Command::AcquirePessimisticLock(cmd) = &mut req.cmd else {
+                unreachable!()
+            };
+            cmd.is_shared_lock_upgrade = true;
+            req
+        };
+
+        // T1 (10) and T2 (20) hold shared locks on `key`.
+        for ts in [10, 20] {
+            let (cb, f) = paired_future_callback();
+            storage.sched_txn_command(request(ts, true), cb).unwrap();
+            block_on(f).unwrap().unwrap().unwrap();
+        }
+
+        // T1 starts upgrading and blocks behind T2.
+        let (up_cb, up_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                upgrade_request(10).lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                up_cb,
+            )
+            .unwrap();
+        wait_for_lock_waiters(&lock_mgr, 1);
+
+        // R1 (30) arrives and blocks behind the pending upgrader.
+        let (r1_tx, r1_rx) = channel();
+        storage
+            .sched_txn_command(
+                request(30, true).lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                Box::new(move |r| r1_tx.send(r).unwrap()),
+            )
+            .unwrap();
+        wait_for_lock_waiters(&lock_mgr, 2);
+
+        // T2 releases its shared lock, waking T1 with PessimisticRetry and installing
+        // T1's bounded upgrade reservation.
+        let (rb_cb, rb_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                commands::PessimisticRollback::new(
+                    vec![key.clone()],
+                    20.into(),
+                    20.into(),
+                    None,
+                    Context::default(),
+                ),
+                rb_cb,
+            )
+            .unwrap();
+        block_on(rb_f).unwrap().unwrap();
+
+        let retry = block_on(up_f).unwrap().unwrap_err();
+        assert_eq!(
+            extract_key_error(&retry).get_conflict().get_reason(),
+            kvrpcpb::WriteConflictReason::PessimisticRetry
+        );
+
+        // R1 must stay blocked during T1's reservation window.
+        r1_rx.recv_timeout(Duration::from_millis(40)).unwrap_err();
+
+        // A fresh NOWAIT reader R2 (40) must NOT overtake T1's reservation.
+        let (r2_cb, r2_f) = paired_future_callback();
+        storage
+            .sched_txn_command(request(40, true).lock_wait_timeout(None), r2_cb)
+            .unwrap();
+        assert!(extract_key_error(&block_on(r2_f).unwrap().unwrap().unwrap_err()).has_locked());
+
+        // A fresh waiting reader R3 (50) must stay queued instead of spin-retrying.
+        let (r3_tx, r3_rx) = channel();
+        storage
+            .sched_txn_command(
+                request(50, true).lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                Box::new(move |r| r3_tx.send(r).unwrap()),
+            )
+            .unwrap();
+        wait_for_lock_waiters(&lock_mgr, 3);
+        r3_rx.recv_timeout(Duration::from_millis(40)).unwrap_err();
+
+        // T1 retries its upgrade and completes S -> X cleanly.
+        let (up2_cb, up2_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                upgrade_request(10).lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                up2_cb,
+            )
+            .unwrap();
+        block_on(up2_f).unwrap().unwrap().unwrap();
+
+        let lock = txn::tests::must_pessimistic_locked(&mut storage.engine, raw_key, 10, 10);
+        assert_eq!(lock.shared_lock_upgrade_ts, 10.into());
+
+        // Both queued readers stay waiting on T1's exclusive lock until T1 releases it.
+        r1_rx.recv_timeout(Duration::from_millis(40)).unwrap_err();
+        r3_rx.recv_timeout(Duration::from_millis(40)).unwrap_err();
+
+        // Once T1 rolls back its exclusive lock, R1 and R3 wake as a shared group.
+        let (rb1_cb, rb1_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                commands::PessimisticRollback::new(
+                    vec![key.clone()],
+                    10.into(),
+                    10.into(),
+                    None,
+                    Context::default(),
+                ),
+                rb1_cb,
+            )
+            .unwrap();
+        block_on(rb1_f).unwrap().unwrap();
+
+        for rx in [&r1_rx, &r3_rx] {
+            let err = rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(
+                extract_key_error(&err).get_conflict().get_reason(),
+                kvrpcpb::WriteConflictReason::PessimisticRetry
+            );
+        }
+    }
+
+    #[test]
+    fn test_abandoned_upgrade_reservation_expires_and_reopens_shared_admission() {
+        let lock_mgr = MockLockManager::new();
+        let storage = TestStorageBuilderApiV1::new(lock_mgr.clone())
+            .build()
+            .unwrap();
+        let key = Key::from_raw(b"upgrade-reservation-abandoned");
+        let request = |ts, shared| {
+            new_acquire_pessimistic_lock_command_with_pk_with_shared(
+                vec![(key.clone(), false, shared)],
+                None,
+                ts,
+                ts,
+                false,
+                false,
+            )
+        };
+        for ts in [10, 20] {
+            let (cb, f) = paired_future_callback();
+            storage.sched_txn_command(request(ts, true), cb).unwrap();
+            block_on(f).unwrap().unwrap().unwrap();
+        }
+
+        // Cap the reservation window via the upgrader's own short wait timeout.
+        let mut upgrade = request(10, false);
+        let Command::AcquirePessimisticLock(cmd) = &mut upgrade.cmd else {
+            unreachable!()
+        };
+        cmd.is_shared_lock_upgrade = true;
+        let (up_cb, up_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                upgrade.lock_wait_timeout(Some(WaitTimeout::Millis(50))),
+                up_cb,
+            )
+            .unwrap();
+        wait_for_lock_waiters(&lock_mgr, 1);
+
+        let (r1_tx, r1_rx) = channel();
+        storage
+            .sched_txn_command(
+                request(30, true).lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                Box::new(move |r| r1_tx.send(r).unwrap()),
+            )
+            .unwrap();
+        wait_for_lock_waiters(&lock_mgr, 2);
+
+        // T2 releases its shared lock; T1 receives PessimisticRetry and abandons the
+        // retry while keeping its shared lock on disk.
+        let (rb_cb, rb_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                commands::PessimisticRollback::new(
+                    vec![key.clone()],
+                    20.into(),
+                    20.into(),
+                    None,
+                    Context::default(),
+                ),
+                rb_cb,
+            )
+            .unwrap();
+        block_on(rb_f).unwrap().unwrap();
+
+        let retry = block_on(up_f).unwrap().unwrap_err();
+        assert_eq!(
+            extract_key_error(&retry).get_conflict().get_reason(),
+            kvrpcpb::WriteConflictReason::PessimisticRetry
+        );
+
+        // After the bounded reservation expires, R1 wakes and shared admission reopens
+        // even though T1 still holds its shared lock.
+        let r1_err = r1_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("abandoned reservation should expire and wake blocked reader")
+            .unwrap_err();
+        assert_eq!(
+            extract_key_error(&r1_err).get_conflict().get_reason(),
+            kvrpcpb::WriteConflictReason::PessimisticRetry
+        );
+
+        let (cb, f) = paired_future_callback();
+        storage
+            .sched_txn_command(request(30, true).lock_wait_timeout(None), cb)
+            .unwrap();
+        block_on(f).unwrap().unwrap().unwrap();
+    }
+
+    #[test]
+    fn test_upgrade_absent_row_only_if_exists_releases_reservation_for_readers() {
+        let lock_mgr = MockLockManager::new();
+        let storage = TestStorageBuilderApiV1::new(lock_mgr.clone())
+            .build()
+            .unwrap();
+        let key = Key::from_raw(b"upgrade-only-if-exists-miss");
+        let request = |ts, shared| {
+            new_acquire_pessimistic_lock_command_with_pk_with_shared(
+                vec![(key.clone(), false, shared)],
+                None,
+                ts,
+                ts,
+                false,
+                false,
+            )
+        };
+        let upgrade_only_if_exists = |ts| {
+            let mut req = request(ts, false);
+            let Command::AcquirePessimisticLock(cmd) = &mut req.cmd else {
+                unreachable!()
+            };
+            cmd.is_shared_lock_upgrade = true;
+            cmd.return_values = true;
+            cmd.lock_only_if_exists = true;
+            req
+        };
+
+        for ts in [10, 20] {
+            let (cb, f) = paired_future_callback();
+            storage.sched_txn_command(request(ts, true), cb).unwrap();
+            block_on(f).unwrap().unwrap().unwrap();
+        }
+
+        let (up_cb, up_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                upgrade_only_if_exists(10).lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                up_cb,
+            )
+            .unwrap();
+        wait_for_lock_waiters(&lock_mgr, 1);
+
+        let (r1_tx, r1_rx) = channel();
+        storage
+            .sched_txn_command(
+                request(30, true).lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                Box::new(move |r| r1_tx.send(r).unwrap()),
+            )
+            .unwrap();
+        wait_for_lock_waiters(&lock_mgr, 2);
+
+        let (rb_cb, rb_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                commands::PessimisticRollback::new(
+                    vec![key.clone()],
+                    20.into(),
+                    20.into(),
+                    None,
+                    Context::default(),
+                ),
+                rb_cb,
+            )
+            .unwrap();
+        block_on(rb_f).unwrap().unwrap();
+
+        let retry = block_on(up_f).unwrap().unwrap_err();
+        assert_eq!(
+            extract_key_error(&retry).get_conflict().get_reason(),
+            kvrpcpb::WriteConflictReason::PessimisticRetry
+        );
+
+        // Retry completes without writing an exclusive lock because the row does not
+        // exist. This must release T1's reservation immediately and wake R1.
+        let (up2_cb, up2_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                upgrade_only_if_exists(10).lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                up2_cb,
+            )
+            .unwrap();
+        let results = block_on(up2_f).unwrap().unwrap().unwrap();
+        assert_eq!(results.0.len(), 1);
+        assert!(matches!(
+            results.0[0],
+            PessimisticLockKeyResult::Value(None)
+        ));
+
+        let r1_err = r1_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("non-writing upgrade completion should immediately wake blocked reader")
+            .unwrap_err();
+        assert_eq!(
+            extract_key_error(&r1_err).get_conflict().get_reason(),
+            kvrpcpb::WriteConflictReason::PessimisticRetry
+        );
+
+        let (cb, f) = paired_future_callback();
+        storage
+            .sched_txn_command(request(30, true).lock_wait_timeout(None), cb)
+            .unwrap();
+        block_on(f).unwrap().unwrap().unwrap();
+    }
+
+    #[test]
+    fn test_resumed_wait_error_does_not_clear_active_upgrade_reservation() {
+        let lock_mgr = MockLockManager::new();
+        let mut storage = TestStorageBuilderApiV1::new(lock_mgr.clone())
+            .wake_up_delay_duration(40)
+            .build()
+            .unwrap();
+        let raw_key = b"upgrade-resumed-err-synthetic-release";
+        let key = Key::from_raw(raw_key);
+        let request = |ts, shared| {
+            new_acquire_pessimistic_lock_command_with_pk_with_shared(
+                vec![(key.clone(), false, shared)],
+                None,
+                ts,
+                ts,
+                false,
+                false,
+            )
+        };
+        let upgrade_request = |ts| {
+            let mut req = request(ts, false);
+            let Command::AcquirePessimisticLock(cmd) = &mut req.cmd else {
+                unreachable!()
+            };
+            cmd.is_shared_lock_upgrade = true;
+            req
+        };
+
+        // T0 (5) holds an exclusive lock on `key`.
+        let (cb, f) = paired_future_callback();
+        storage.sched_txn_command(request(5, false), cb).unwrap();
+        block_on(f).unwrap().unwrap().unwrap();
+
+        // Queue a legacy waiter (6) and a resumable waiter (10) on `key`.
+        let (w1_tx, w1_rx) = channel();
+        storage
+            .sched_txn_command(
+                request(6, false).lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                Box::new(move |r| w1_tx.send(r).unwrap()),
+            )
+            .unwrap();
+        let mut resumable = request(10, false);
+        let Command::AcquirePessimisticLock(cmd) = &mut resumable.cmd else {
+            unreachable!()
+        };
+        cmd.allow_lock_with_conflict = true;
+        let (w2_tx, w2_rx) = channel();
+        storage
+            .sched_txn_command(
+                resumable.lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                Box::new(move |r| w2_tx.send(r).unwrap()),
+            )
+            .unwrap();
+        wait_for_lock_waiters(&lock_mgr, 2);
+
+        // T0 rolls back, waking legacy waiter (6) and scheduling delayed_notify_all
+        // (40ms) to wake resumable waiter (10) without inheriting `key`'s
+        // latch.
+        let (cb, f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                commands::PessimisticRollback::new(
+                    vec![key.clone()],
+                    5.into(),
+                    5.into(),
+                    None,
+                    Context::default(),
+                ),
+                cb,
+            )
+            .unwrap();
+        block_on(f).unwrap().unwrap();
+        let _ = w1_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Before the 40ms delayed resume fires, T1 (10) and T2 (20) acquire shared
+        // locks, T1 starts upgrading, and T2 releases so T1 gets a 200ms
+        // upgrade reservation.
+        for ts in [10, 20] {
+            let (cb, f) = paired_future_callback();
+            storage.sched_txn_command(request(ts, true), cb).unwrap();
+            block_on(f).unwrap().unwrap().unwrap();
+        }
+        let (up_cb, up_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                upgrade_request(10).lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                up_cb,
+            )
+            .unwrap();
+        wait_for_lock_waiters(&lock_mgr, 3);
+
+        let (cb, f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                commands::PessimisticRollback::new(
+                    vec![key.clone()],
+                    20.into(),
+                    20.into(),
+                    None,
+                    Context::default(),
+                ),
+                cb,
+            )
+            .unwrap();
+        block_on(f).unwrap().unwrap();
+        let retry = block_on(up_f).unwrap().unwrap_err();
+        assert_eq!(
+            extract_key_error(&retry).get_conflict().get_reason(),
+            kvrpcpb::WriteConflictReason::PessimisticRetry
+        );
+
+        // Wait for the delayed resumable request (10, non-upgrade) to run and fail with
+        // SharedLockLost, which emits a synthetic ReleasedLock without deleting
+        // CF_LOCK.
+        let resumed_res = w2_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("delayed resumable request should run")
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed_res.0.len(), 1);
+        assert!(matches!(
+            resumed_res.0[0],
+            PessimisticLockKeyResult::Failed(_)
+        ));
+
+        // T1's upgrade reservation must still be active: a NOWAIT reader must not join.
+        let (r_cb, r_f) = paired_future_callback();
+        storage
+            .sched_txn_command(request(40, true).lock_wait_timeout(None), r_cb)
+            .unwrap();
+        assert!(extract_key_error(&block_on(r_f).unwrap().unwrap().unwrap_err()).has_locked());
+
+        // T1's upgrade retry succeeds cleanly.
+        let (up2_cb, up2_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                upgrade_request(10).lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                up2_cb,
+            )
+            .unwrap();
+        block_on(up2_f).unwrap().unwrap().unwrap();
+        let lock = txn::tests::must_pessimistic_locked(&mut storage.engine, raw_key, 10, 10);
+        assert_eq!(lock.shared_lock_upgrade_ts, 10.into());
+    }
+
+    #[test]
+    fn test_full_unlock_with_resumable_only_if_exists_head_wakes_blocked_reader() {
+        let lock_mgr = MockLockManager::new();
+        let storage = TestStorageBuilderApiV1::new(lock_mgr.clone())
+            .build()
+            .unwrap();
+        let key = Key::from_raw(b"upgrade-unlock-resumable-only-if-exists");
+        let request = |ts, shared| {
+            new_acquire_pessimistic_lock_command_with_pk_with_shared(
+                vec![(key.clone(), false, shared)],
+                None,
+                ts,
+                ts,
+                false,
+                false,
+            )
+        };
+        let resumable_only_if_exists = |ts| {
+            let mut req = request(ts, false);
+            let Command::AcquirePessimisticLock(cmd) = &mut req.cmd else {
+                unreachable!()
+            };
+            cmd.allow_lock_with_conflict = true;
+            cmd.return_values = true;
+            cmd.lock_only_if_exists = true;
+            req
+        };
+
+        // T1 (10) and T2 (20) hold shared locks on an absent row.
+        for ts in [10, 20] {
+            let (cb, f) = paired_future_callback();
+            storage.sched_txn_command(request(ts, true), cb).unwrap();
+            block_on(f).unwrap().unwrap().unwrap();
+        }
+
+        // First attempt of exclusive waiter (5) converts the wrapper to shrink-only.
+        let (cb, f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                resumable_only_if_exists(5).lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                cb,
+            )
+            .unwrap();
+        assert!(extract_key_error(&block_on(f).unwrap().unwrap().unwrap_err()).has_locked());
+
+        // Second attempt queues the older resumable lock_only_if_exists waiter (5).
+        let (res_tx, res_rx) = channel();
+        storage
+            .sched_txn_command(
+                resumable_only_if_exists(5).lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                Box::new(move |r| res_tx.send(r).unwrap()),
+            )
+            .unwrap();
+        wait_for_lock_waiters(&lock_mgr, 1);
+
+        // T1 (10) starts upgrading, and R1 (30) blocks behind it.
+        let mut upgrade = request(10, false);
+        let Command::AcquirePessimisticLock(cmd) = &mut upgrade.cmd else {
+            unreachable!()
+        };
+        cmd.is_shared_lock_upgrade = true;
+        let (up_cb, up_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                upgrade.lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                up_cb,
+            )
+            .unwrap();
+        wait_for_lock_waiters(&lock_mgr, 2);
+
+        let (r1_tx, r1_rx) = channel();
+        storage
+            .sched_txn_command(
+                request(30, true).lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                Box::new(move |r| r1_tx.send(r).unwrap()),
+            )
+            .unwrap();
+        wait_for_lock_waiters(&lock_mgr, 3);
+
+        // T2 releases its shared lock -> installs T1's upgrade reservation.
+        let (cb, f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                commands::PessimisticRollback::new(
+                    vec![key.clone()],
+                    20.into(),
+                    20.into(),
+                    None,
+                    Context::default(),
+                ),
+                cb,
+            )
+            .unwrap();
+        block_on(f).unwrap().unwrap();
+        let retry = block_on(up_f).unwrap().unwrap_err();
+        assert_eq!(
+            extract_key_error(&retry).get_conflict().get_reason(),
+            kvrpcpb::WriteConflictReason::PessimisticRetry
+        );
+
+        // T1 rolls back instead of retrying -> full unlock pops resumable head (5),
+        // which finds the row absent and acquires no lock. R1 (30) must still wake.
+        let (cb, f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                commands::PessimisticRollback::new(
+                    vec![key.clone()],
+                    10.into(),
+                    10.into(),
+                    None,
+                    Context::default(),
+                ),
+                cb,
+            )
+            .unwrap();
+        block_on(f).unwrap().unwrap();
+
+        let res_outcome = res_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("resumable head should finish")
+            .unwrap()
+            .unwrap();
+        assert_eq!(res_outcome.0.len(), 1);
+        assert!(matches!(
+            res_outcome.0[0],
+            PessimisticLockKeyResult::Value(None)
+        ));
+
+        let r1_err = r1_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocked reader must wake after absent-row resumable head completes")
+            .unwrap_err();
+        assert_eq!(
+            extract_key_error(&r1_err).get_conflict().get_reason(),
+            kvrpcpb::WriteConflictReason::PessimisticRetry
+        );
+
+        let (cb, f) = paired_future_callback();
+        storage
+            .sched_txn_command(request(30, true).lock_wait_timeout(None), cb)
+            .unwrap();
+        block_on(f).unwrap().unwrap().unwrap();
+    }
+
+    #[test]
+    fn test_multi_key_upgrade_second_upgrader_releases_earlier_reservation() {
+        let _metric_guard =
+            crate::storage::lock_manager::lock_waiting_queue::LOCK_UPGRADE_CONFLICT_METRIC_TEST_MUTEX
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let lock_mgr = MockLockManager::new();
+        let storage = TestStorageBuilderApiV1::new(lock_mgr.clone())
+            .build()
+            .unwrap();
+        let key_a = Key::from_raw(b"upgrade-multi-a");
+        let key_b = Key::from_raw(b"upgrade-multi-b");
+        let request = |keys: Vec<Key>, ts, shared| {
+            new_acquire_pessimistic_lock_command_with_pk_with_shared(
+                keys.into_iter().map(|k| (k, false, shared)).collect(),
+                Some(b"upgrade-multi-a"),
+                ts,
+                ts,
+                false,
+                false,
+            )
+        };
+        let upgrade_request = |keys: Vec<Key>, ts| {
+            let mut req = request(keys, ts, false);
+            let Command::AcquirePessimisticLock(cmd) = &mut req.cmd else {
+                unreachable!()
+            };
+            cmd.is_shared_lock_upgrade = true;
+            req
+        };
+
+        // T1 (10) and T2 (20) hold shared locks on both A and B.
+        for ts in [10, 20] {
+            let (cb, f) = paired_future_callback();
+            storage
+                .sched_txn_command(request(vec![key_a.clone(), key_b.clone()], ts, true), cb)
+                .unwrap();
+            block_on(f).unwrap().unwrap().unwrap();
+        }
+
+        // T1 waits to upgrade A, R_A (30) blocks behind T1 on A, and T2 waits to
+        // upgrade B.
+        let (up_a_cb, up_a_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                upgrade_request(vec![key_a.clone()], 10)
+                    .lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                up_a_cb,
+            )
+            .unwrap();
+        wait_for_lock_waiters(&lock_mgr, 1);
+
+        let (ra_tx, ra_rx) = channel();
+        storage
+            .sched_txn_command(
+                request(vec![key_a.clone()], 30, true)
+                    .lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                Box::new(move |r| ra_tx.send(r).unwrap()),
+            )
+            .unwrap();
+        wait_for_lock_waiters(&lock_mgr, 2);
+
+        let (up_b_tx, _up_b_rx) = channel();
+        storage
+            .sched_txn_command(
+                upgrade_request(vec![key_b.clone()], 20)
+                    .lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                Box::new(move |r| up_b_tx.send(r).unwrap()),
+            )
+            .unwrap();
+        wait_for_lock_waiters(&lock_mgr, 3);
+
+        // T2 releases A -> T1 wakes and gets a 200ms reservation on A.
+        let (cb, f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                commands::PessimisticRollback::new(
+                    vec![key_a.clone()],
+                    20.into(),
+                    20.into(),
+                    None,
+                    Context::default(),
+                ),
+                cb,
+            )
+            .unwrap();
+        block_on(f).unwrap().unwrap();
+        let retry = block_on(up_a_f).unwrap().unwrap_err();
+        assert_eq!(
+            extract_key_error(&retry).get_conflict().get_reason(),
+            kvrpcpb::WriteConflictReason::PessimisticRetry
+        );
+
+        // T1 retries upgrading [A, B]; B rejects with SecondUpgrader at queue
+        // admission.
+        let (multi_cb, multi_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                upgrade_request(vec![key_a.clone(), key_b.clone()], 10)
+                    .lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                multi_cb,
+            )
+            .unwrap();
+        let err = block_on(multi_f).unwrap().unwrap_err();
+        assert_eq!(
+            extract_key_error(&err)
+                .get_lock_upgrade_conflict()
+                .get_reason(),
+            kvrpcpb::LockUpgradeConflictReason::SecondUpgrader
+        );
+
+        // A's reservation must be released immediately rather than waiting for expiry.
+        let (nowait_cb, nowait_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                request(vec![key_a.clone()], 40, true).lock_wait_timeout(None),
+                nowait_cb,
+            )
+            .unwrap();
+        block_on(nowait_f).unwrap().unwrap().unwrap();
+
+        let ra_err = ra_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reader on A should wake immediately after multi-key rejection on B")
+            .unwrap_err();
+        assert_eq!(
+            extract_key_error(&ra_err).get_conflict().get_reason(),
+            kvrpcpb::WriteConflictReason::PessimisticRetry
+        );
+    }
+
+    #[test]
+    fn test_multi_key_upgrade_duplicate_and_nowait_preserve_earlier_reservation() {
+        let _metric_guard =
+            crate::storage::lock_manager::lock_waiting_queue::LOCK_UPGRADE_CONFLICT_METRIC_TEST_MUTEX
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let lock_mgr = MockLockManager::new();
+        let mut storage = TestStorageBuilderApiV1::new(lock_mgr.clone())
+            .build()
+            .unwrap();
+        let key_a = Key::from_raw(b"upgrade-dup-a");
+        let key_b = Key::from_raw(b"upgrade-dup-b");
+        let request = |keys: Vec<Key>, ts, shared| {
+            new_acquire_pessimistic_lock_command_with_pk_with_shared(
+                keys.into_iter().map(|k| (k, false, shared)).collect(),
+                Some(b"upgrade-dup-a"),
+                ts,
+                ts,
+                false,
+                false,
+            )
+        };
+        let upgrade_request = |keys: Vec<Key>, ts| {
+            let mut req = request(keys, ts, false);
+            let Command::AcquirePessimisticLock(cmd) = &mut req.cmd else {
+                unreachable!()
+            };
+            cmd.is_shared_lock_upgrade = true;
+            req
+        };
+
+        // T1 (10) and T2 (20) hold shared locks on both A and B.
+        for ts in [10, 20] {
+            let (cb, f) = paired_future_callback();
+            storage
+                .sched_txn_command(request(vec![key_a.clone(), key_b.clone()], ts, true), cb)
+                .unwrap();
+            block_on(f).unwrap().unwrap().unwrap();
+        }
+
+        // T1 waits to upgrade A, then T2 releases A -> installs T1's reservation on A.
+        let (up_a_cb, up_a_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                upgrade_request(vec![key_a.clone()], 10)
+                    .lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                up_a_cb,
+            )
+            .unwrap();
+        wait_for_lock_waiters(&lock_mgr, 1);
+
+        let (cb, f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                commands::PessimisticRollback::new(
+                    vec![key_a.clone()],
+                    20.into(),
+                    20.into(),
+                    None,
+                    Context::default(),
+                ),
+                cb,
+            )
+            .unwrap();
+        block_on(f).unwrap().unwrap();
+        let retry = block_on(up_a_f).unwrap().unwrap_err();
+        assert_eq!(
+            extract_key_error(&retry).get_conflict().get_reason(),
+            kvrpcpb::WriteConflictReason::PessimisticRetry
+        );
+
+        // Request #1: T1 retries [A, B] and enters pending_upgrader on B while keeping
+        // A reserved.
+        let (req1_cb, req1_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                upgrade_request(vec![key_a.clone(), key_b.clone()], 10)
+                    .lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                req1_cb,
+            )
+            .unwrap();
+        wait_for_lock_waiters(&lock_mgr, 2);
+
+        // Duplicate waiting copy gets DuplicateInFlight on B; A must remain reserved.
+        let (dup_cb, dup_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                upgrade_request(vec![key_a.clone(), key_b.clone()], 10)
+                    .lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                dup_cb,
+            )
+            .unwrap();
+        let dup_err = block_on(dup_f).unwrap().unwrap_err();
+        assert_eq!(
+            extract_key_error(&dup_err)
+                .get_lock_upgrade_conflict()
+                .get_reason(),
+            kvrpcpb::LockUpgradeConflictReason::DuplicateInFlight
+        );
+
+        // Concurrent NOWAIT copy fails on B; A must still remain reserved.
+        let (nowait_up_cb, nowait_up_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                upgrade_request(vec![key_a.clone(), key_b.clone()], 10).lock_wait_timeout(None),
+                nowait_up_cb,
+            )
+            .unwrap();
+        assert!(
+            extract_key_error(&block_on(nowait_up_f).unwrap().unwrap().unwrap_err()).has_locked()
+        );
+
+        // Compatible NOWAIT reader on A is still blocked by T1's active reservation.
+        let (r_cb, r_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                request(vec![key_a.clone()], 40, true).lock_wait_timeout(None),
+                r_cb,
+            )
+            .unwrap();
+        assert!(extract_key_error(&block_on(r_f).unwrap().unwrap().unwrap_err()).has_locked());
+
+        // T2 releases B -> wakes Request #1 -> T1 upgrades both A and B cleanly.
+        let (cb, f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                commands::PessimisticRollback::new(
+                    vec![key_b.clone()],
+                    20.into(),
+                    20.into(),
+                    None,
+                    Context::default(),
+                ),
+                cb,
+            )
+            .unwrap();
+        block_on(f).unwrap().unwrap();
+        let retry_b = block_on(req1_f).unwrap().unwrap_err();
+        assert_eq!(
+            extract_key_error(&retry_b).get_conflict().get_reason(),
+            kvrpcpb::WriteConflictReason::PessimisticRetry
+        );
+
+        let (final_cb, final_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                upgrade_request(vec![key_a.clone(), key_b.clone()], 10)
+                    .lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                final_cb,
+            )
+            .unwrap();
+        block_on(final_f).unwrap().unwrap().unwrap();
+        assert_eq!(
+            txn::tests::must_pessimistic_locked(&mut storage.engine, b"upgrade-dup-a", 10, 10)
+                .shared_lock_upgrade_ts,
+            10.into()
+        );
+        assert_eq!(
+            txn::tests::must_pessimistic_locked(&mut storage.engine, b"upgrade-dup-b", 10, 10)
+                .shared_lock_upgrade_ts,
+            10.into()
+        );
+    }
+
+    #[test]
+    fn test_resumed_only_if_exists_duplicate_x_does_not_wake_next_waiter() {
+        let lock_mgr = MockLockManager::new();
+        let storage = TestStorageBuilderApiV1::new(lock_mgr.clone())
+            .wake_up_delay_duration(40)
+            .build()
+            .unwrap();
+        let key = Key::from_raw(b"resumed-dup-x-absent");
+        let request = |ts, shared| {
+            new_acquire_pessimistic_lock_command_with_pk_with_shared(
+                vec![(key.clone(), false, shared)],
+                None,
+                ts,
+                ts,
+                false,
+                false,
+            )
+        };
+
+        // T0 (5) locks the absent key exclusively.
+        let (cb, f) = paired_future_callback();
+        storage.sched_txn_command(request(5, false), cb).unwrap();
+        block_on(f).unwrap().unwrap().unwrap();
+
+        // Queue legacy waiter (6) and resumable lock_only_if_exists waiter (10).
+        let (w1_tx, w1_rx) = channel();
+        storage
+            .sched_txn_command(
+                request(6, false).lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                Box::new(move |r| w1_tx.send(r).unwrap()),
+            )
+            .unwrap();
+        let mut resumable = request(10, false);
+        let Command::AcquirePessimisticLock(cmd) = &mut resumable.cmd else {
+            unreachable!()
+        };
+        cmd.allow_lock_with_conflict = true;
+        cmd.return_values = true;
+        cmd.lock_only_if_exists = true;
+        let (w2_tx, w2_rx) = channel();
+        storage
+            .sched_txn_command(
+                resumable.lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                Box::new(move |r| w2_tx.send(r).unwrap()),
+            )
+            .unwrap();
+        wait_for_lock_waiters(&lock_mgr, 2);
+
+        // T0 unlocks -> wakes (6) and schedules delayed resume for (10) in 40ms.
+        let (cb, f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                commands::PessimisticRollback::new(
+                    vec![key.clone()],
+                    5.into(),
+                    5.into(),
+                    None,
+                    Context::default(),
+                ),
+                cb,
+            )
+            .unwrap();
+        block_on(f).unwrap().unwrap();
+        let _ = w1_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Before the delayed resume fires, T1 (10) acquires an ordinary X lock on
+        // the absent row at the same for_update_ts, and W3 (30) queues behind T1.
+        let (cb, f) = paired_future_callback();
+        storage.sched_txn_command(request(10, false), cb).unwrap();
+        block_on(f).unwrap().unwrap().unwrap();
+
+        let (w3_tx, w3_rx) = channel();
+        storage
+            .sched_txn_command(
+                request(30, false).lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                Box::new(move |r| w3_tx.send(r).unwrap()),
+            )
+            .unwrap();
+        wait_for_lock_waiters(&lock_mgr, 3);
+
+        // The delayed resumable request (10) hits T1's own existing X lock on the
+        // absent row and succeeds with Value(None) without writing anything.
+        let res = w2_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("delayed resumable duplicate-X request should complete")
+            .unwrap()
+            .unwrap();
+        assert_eq!(res.0.len(), 1);
+        assert!(matches!(res.0[0], PessimisticLockKeyResult::Value(None)));
+
+        // T1 still holds X, so W3 (30) must NOT receive a spurious PessimisticRetry.
+        w3_rx.recv_timeout(Duration::from_millis(80)).unwrap_err();
+    }
+
+    #[test]
+    fn test_large_exclusive_batch_refreshes_synchronously_before_upgrade_reservation() {
+        let lock_mgr = MockLockManager::new();
+        let storage = TestStorageBuilderApiV1::new(lock_mgr.clone())
+            .build()
+            .unwrap();
+        let target_key = Key::from_raw(b"batch-target-key");
+        let other_key = Key::from_raw(b"batch-other-waiter-key");
+
+        // Keep one waiter on an unrelated key so `lock_wait_queues.is_empty()` is
+        // false.
+        let (cb, f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                new_acquire_pessimistic_lock_command_with_pk_with_shared(
+                    vec![(other_key.clone(), false, false)],
+                    None,
+                    1,
+                    1,
+                    false,
+                    false,
+                ),
+                cb,
+            )
+            .unwrap();
+        block_on(f).unwrap().unwrap().unwrap();
+        let (other_tx, _other_rx) = channel();
+        storage
+            .sched_txn_command(
+                new_acquire_pessimistic_lock_command_with_pk_with_shared(
+                    vec![(other_key.clone(), false, false)],
+                    None,
+                    2,
+                    2,
+                    false,
+                    false,
+                )
+                .lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                Box::new(move |r| other_tx.send(r).unwrap()),
+            )
+            .unwrap();
+        wait_for_lock_waiters(&lock_mgr, 1);
+
+        // Acquire a >= 30 exclusive lock batch including `target_key`, then release it.
+        let mut batch_keys = vec![(target_key.clone(), false, false)];
+        for i in 0..34u32 {
+            batch_keys.push((
+                Key::from_raw(format!("batch-pad-{i:02}").as_bytes()),
+                false,
+                false,
+            ));
+        }
+        let (cb, f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                new_acquire_pessimistic_lock_command_with_pk_with_shared(
+                    batch_keys,
+                    Some(b"batch-target-key"),
+                    5,
+                    5,
+                    false,
+                    false,
+                ),
+                cb,
+            )
+            .unwrap();
+        block_on(f).unwrap().unwrap().unwrap();
+
+        let (cb, f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                commands::PessimisticRollback::new(
+                    vec![target_key.clone()],
+                    5.into(),
+                    5.into(),
+                    None,
+                    Context::default(),
+                ),
+                cb,
+            )
+            .unwrap();
+        block_on(f).unwrap().unwrap();
+
+        let request = |ts, shared| {
+            new_acquire_pessimistic_lock_command_with_pk_with_shared(
+                vec![(target_key.clone(), false, shared)],
+                None,
+                ts,
+                ts,
+                false,
+                false,
+            )
+        };
+        for ts in [10, 20] {
+            let (cb, f) = paired_future_callback();
+            storage.sched_txn_command(request(ts, true), cb).unwrap();
+            block_on(f).unwrap().unwrap().unwrap();
+        }
+        let mut upgrade = request(10, false);
+        let Command::AcquirePessimisticLock(cmd) = &mut upgrade.cmd else {
+            unreachable!()
+        };
+        cmd.is_shared_lock_upgrade = true;
+        let (up_cb, up_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                upgrade.lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                up_cb,
+            )
+            .unwrap();
+        wait_for_lock_waiters(&lock_mgr, 2);
+
+        let (r1_tx, r1_rx) = channel();
+        storage
+            .sched_txn_command(
+                request(30, true).lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                Box::new(move |r| r1_tx.send(r).unwrap()),
+            )
+            .unwrap();
+        wait_for_lock_waiters(&lock_mgr, 3);
+
+        let (cb, f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                commands::PessimisticRollback::new(
+                    vec![target_key.clone()],
+                    20.into(),
+                    20.into(),
+                    None,
+                    Context::default(),
+                ),
+                cb,
+            )
+            .unwrap();
+        block_on(f).unwrap().unwrap();
+        let retry = block_on(up_f).unwrap().unwrap_err();
+        assert_eq!(
+            extract_key_error(&retry).get_conflict().get_reason(),
+            kvrpcpb::WriteConflictReason::PessimisticRetry
+        );
+
+        // No stale refresh from the >=30 exclusive batch can erase the reservation or
+        // reader.
+        let (r2_cb, r2_f) = paired_future_callback();
+        storage
+            .sched_txn_command(request(40, true).lock_wait_timeout(None), r2_cb)
+            .unwrap();
+        assert!(extract_key_error(&block_on(r2_f).unwrap().unwrap().unwrap_err()).has_locked());
+        r1_rx.recv_timeout(Duration::from_millis(40)).unwrap_err();
+    }
+
+    #[test]
+    fn test_multi_key_upgrade_cancellation_releases_earlier_reservation() {
+        let lock_mgr = MockLockManager::new();
+        let storage = TestStorageBuilderApiV1::new(lock_mgr.clone())
+            .build()
+            .unwrap();
+        let key_a = Key::from_raw(b"upgrade-cancel-a");
+        let key_b = Key::from_raw(b"upgrade-cancel-b");
+        let request = |keys: Vec<Key>, ts, shared| {
+            new_acquire_pessimistic_lock_command_with_pk_with_shared(
+                keys.into_iter().map(|k| (k, false, shared)).collect(),
+                Some(b"upgrade-cancel-a"),
+                ts,
+                ts,
+                false,
+                false,
+            )
+        };
+        let upgrade_request = |keys: Vec<Key>, ts| {
+            let mut req = request(keys, ts, false);
+            let Command::AcquirePessimisticLock(cmd) = &mut req.cmd else {
+                unreachable!()
+            };
+            cmd.is_shared_lock_upgrade = true;
+            req
+        };
+
+        // T1 (10) and T2 (20) hold shared locks on both A and B.
+        for ts in [10, 20] {
+            let (cb, f) = paired_future_callback();
+            storage
+                .sched_txn_command(request(vec![key_a.clone(), key_b.clone()], ts, true), cb)
+                .unwrap();
+            block_on(f).unwrap().unwrap().unwrap();
+        }
+
+        // T1 waits to upgrade A, R_A (30) blocks behind T1 on A.
+        let (up_a_cb, up_a_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                upgrade_request(vec![key_a.clone()], 10)
+                    .lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                up_a_cb,
+            )
+            .unwrap();
+        wait_for_lock_waiters(&lock_mgr, 1);
+
+        let (ra_tx, ra_rx) = channel();
+        storage
+            .sched_txn_command(
+                request(vec![key_a.clone()], 30, true)
+                    .lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                Box::new(move |r| ra_tx.send(r).unwrap()),
+            )
+            .unwrap();
+        wait_for_lock_waiters(&lock_mgr, 2);
+        let before_b_tokens = lock_mgr.get_all_tokens();
+
+        // T2 releases A -> installs T1's reservation on A (200ms).
+        let (cb, f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                commands::PessimisticRollback::new(
+                    vec![key_a.clone()],
+                    20.into(),
+                    20.into(),
+                    None,
+                    Context::default(),
+                ),
+                cb,
+            )
+            .unwrap();
+        block_on(f).unwrap().unwrap();
+        let retry = block_on(up_a_f).unwrap().unwrap_err();
+        assert_eq!(
+            extract_key_error(&retry).get_conflict().get_reason(),
+            kvrpcpb::WriteConflictReason::PessimisticRetry
+        );
+
+        // T1 retries [A, B] and enters the wait queue on B while keeping A reserved.
+        let (multi_cb, multi_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                upgrade_request(vec![key_a.clone(), key_b.clone()], 10)
+                    .lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                multi_cb,
+            )
+            .unwrap();
+        wait_for_lock_waiters(&lock_mgr, 3);
+        let b_token = *lock_mgr
+            .get_all_tokens()
+            .difference(&before_b_tokens)
+            .next()
+            .unwrap();
+
+        // While B is live in the queue, A stays reserved.
+        let (blocked_cb, blocked_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                request(vec![key_a.clone()], 40, true).lock_wait_timeout(None),
+                blocked_cb,
+            )
+            .unwrap();
+        assert!(
+            extract_key_error(&block_on(blocked_f).unwrap().unwrap().unwrap_err()).has_locked()
+        );
+
+        // Timeout/cancel B's admitted wait -> T1 gets its terminal KeyIsLocked error,
+        // and A's reservation must already be cleared before the callback finishes.
+        lock_mgr.simulate_timeout(b_token);
+        assert!(extract_key_error(&block_on(multi_f).unwrap().unwrap_err()).has_locked());
+
+        let (nowait_cb, nowait_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                request(vec![key_a.clone()], 40, true).lock_wait_timeout(None),
+                nowait_cb,
+            )
+            .unwrap();
+        block_on(nowait_f).unwrap().unwrap().unwrap();
+
+        let ra_err = ra_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reader on A should wake immediately when admitted wait on B is canceled")
+            .unwrap_err();
+        assert_eq!(
+            extract_key_error(&ra_err).get_conflict().get_reason(),
+            kvrpcpb::WriteConflictReason::PessimisticRetry
+        );
+    }
+
+    #[test]
+    fn test_stale_multi_key_cancel_preserves_fresh_upgrade_reservation() {
+        let lock_mgr = MockLockManager::new();
+        let storage = TestStorageBuilderApiV1::new(lock_mgr.clone())
+            .build()
+            .unwrap();
+        let key_a = Key::from_raw(b"upgrade-fresh-a");
+        let key_b = Key::from_raw(b"upgrade-fresh-b");
+        let request = |keys: Vec<Key>, ts, shared| {
+            new_acquire_pessimistic_lock_command_with_pk_with_shared(
+                keys.into_iter().map(|k| (k, false, shared)).collect(),
+                Some(b"upgrade-fresh-a"),
+                ts,
+                ts,
+                false,
+                false,
+            )
+        };
+        let upgrade_request = |keys: Vec<Key>, ts| {
+            let mut req = request(keys, ts, false);
+            let Command::AcquirePessimisticLock(cmd) = &mut req.cmd else {
+                unreachable!()
+            };
+            cmd.is_shared_lock_upgrade = true;
+            req
+        };
+
+        // T1 (10) and T2 (20) hold shared locks on A and B.
+        for ts in [10, 20] {
+            let (cb, f) = paired_future_callback();
+            storage
+                .sched_txn_command(request(vec![key_a.clone(), key_b.clone()], ts, true), cb)
+                .unwrap();
+            block_on(f).unwrap().unwrap().unwrap();
+        }
+
+        // T1 waits to upgrade A with a short timeout so reservation #1 expires quickly.
+        let (up_a1_cb, up_a1_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                upgrade_request(vec![key_a.clone()], 10)
+                    .lock_wait_timeout(Some(WaitTimeout::Millis(40))),
+                up_a1_cb,
+            )
+            .unwrap();
+        wait_for_lock_waiters(&lock_mgr, 1);
+
+        // T2 releases A -> installs reservation #1 on A (40ms).
+        let (cb, f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                commands::PessimisticRollback::new(
+                    vec![key_a.clone()],
+                    20.into(),
+                    20.into(),
+                    None,
+                    Context::default(),
+                ),
+                cb,
+            )
+            .unwrap();
+        block_on(f).unwrap().unwrap();
+        let retry = block_on(up_a1_f).unwrap().unwrap_err();
+        assert_eq!(
+            extract_key_error(&retry).get_conflict().get_reason(),
+            kvrpcpb::WriteConflictReason::PessimisticRetry
+        );
+
+        // T1 retries [A, B] and queues on B carrying reservation #1's ID.
+        let before_b_tokens = lock_mgr.get_all_tokens();
+        let (multi_cb, multi_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                upgrade_request(vec![key_a.clone(), key_b.clone()], 10)
+                    .lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                multi_cb,
+            )
+            .unwrap();
+        wait_for_lock_waiters(&lock_mgr, 2);
+        let b_token = *lock_mgr
+            .get_all_tokens()
+            .difference(&before_b_tokens)
+            .next()
+            .unwrap();
+
+        // Wait until reservation #1 on A expires and reader T4 (40) acquires S on A.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let (cb, f) = paired_future_callback();
+            storage
+                .sched_txn_command(
+                    request(vec![key_a.clone()], 40, true).lock_wait_timeout(None),
+                    cb,
+                )
+                .unwrap();
+            if block_on(f).unwrap().unwrap().is_ok() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "reservation #1 should expire");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // T1 queues a fresh upgrade on A, and T4 releases A -> installs reservation #2
+        // (default 200ms) for T1 on A.
+        let (up_a2_cb, up_a2_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                upgrade_request(vec![key_a.clone()], 10)
+                    .lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                up_a2_cb,
+            )
+            .unwrap();
+        wait_for_lock_waiters(&lock_mgr, 3);
+
+        let (cb, f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                commands::PessimisticRollback::new(
+                    vec![key_a.clone()],
+                    40.into(),
+                    40.into(),
+                    None,
+                    Context::default(),
+                ),
+                cb,
+            )
+            .unwrap();
+        block_on(f).unwrap().unwrap();
+        let retry2 = block_on(up_a2_f).unwrap().unwrap_err();
+        assert_eq!(
+            extract_key_error(&retry2).get_conflict().get_reason(),
+            kvrpcpb::WriteConflictReason::PessimisticRetry
+        );
+
+        // Canceling B's stale wait must NOT clear reservation #2 on A.
+        lock_mgr.simulate_timeout(b_token);
+        assert!(extract_key_error(&block_on(multi_f).unwrap().unwrap_err()).has_locked());
+
+        let (r5_cb, r5_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                request(vec![key_a.clone()], 50, true).lock_wait_timeout(None),
+                r5_cb,
+            )
+            .unwrap();
+        assert!(
+            extract_key_error(&block_on(r5_f).unwrap().unwrap().unwrap_err()).has_locked(),
+            "fresh reservation #2 on A must survive cancellation of stale wait on B"
+        );
+
+        // T1 completes its upgrade on A.
+        let (final_cb, final_f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                upgrade_request(vec![key_a.clone()], 10)
+                    .lock_wait_timeout(Some(WaitTimeout::Millis(10_000))),
+                final_cb,
+            )
+            .unwrap();
+        block_on(final_f).unwrap().unwrap().unwrap();
+    }
+
+    #[test]
+    fn test_shared_read_materializes_in_memory_exclusive_lock() {
+        let ext = Arc::new(TxnExt::default());
+        let mut storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .pipelined_pessimistic_lock(true)
+            .in_memory_pessimistic_lock(true)
+            .build_for_txn(ext.clone())
+            .unwrap();
+        for (raw, shared_ts, primary) in [(b"a", 20, b"a"), (b"b", 30, b"p")] {
+            let key = Key::from_raw(raw);
+            acquire_pessimistic_lock(&storage, key.clone(), 10, 20);
+            assert!(ext.pessimistic_locks.read().get(&key).is_some());
+            let (cb, f) = paired_future_callback();
+            storage
+                .sched_txn_command(
+                    new_acquire_pessimistic_lock_command_with_pk_with_shared(
+                        vec![(key.clone(), false, true)],
+                        Some(primary),
+                        10,
+                        shared_ts,
+                        false,
+                        false,
+                    ),
+                    cb,
+                )
+                .unwrap();
+            block_on(f).unwrap().unwrap().unwrap();
+            assert!(ext.pessimistic_locks.read().get(&key).is_none());
+            let lock = txn::tests::must_pessimistic_locked(&mut storage.engine, raw, 10, shared_ts);
+            assert_eq!(lock.primary, primary);
+            assert_eq!(lock.min_commit_ts, (shared_ts + 1).into());
+            let (cb, f) = paired_future_callback();
+            storage
+                .sched_txn_command(
+                    commands::PrewritePessimistic::with_defaults(
+                        vec![(Mutation::make_shared_lock(key), DoPessimisticCheck)],
+                        primary.to_vec(),
+                        10.into(),
+                        shared_ts.into(),
+                    ),
+                    cb,
+                )
+                .unwrap();
+            block_on(f).unwrap().unwrap();
+            assert_eq!(
+                must_locked(&mut storage.engine, raw, 10).lock_type,
+                txn_types::LockType::Lock
+            );
+        }
+    }
+
+    #[test]
+    fn test_exclusive_refresh_after_upgrade_bypasses_memory() {
+        let ext = Arc::new(TxnExt::default());
+        let mut storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .pipelined_pessimistic_lock(true)
+            .in_memory_pessimistic_lock(true)
+            .build_for_txn(ext.clone())
+            .unwrap();
+        let key = Key::from_raw(b"upgraded");
+        for (ts, shared, upgrade) in [(20, true, false), (30, false, true), (40, false, false)] {
+            let mut request = new_acquire_pessimistic_lock_command_with_pk_with_shared(
+                vec![(key.clone(), false, shared)],
+                None,
+                10,
+                ts,
+                false,
+                false,
+            );
+            let Command::AcquirePessimisticLock(cmd) = &mut request.cmd else {
+                unreachable!()
+            };
+            cmd.is_shared_lock_upgrade = upgrade;
+            let (cb, f) = paired_future_callback();
+            storage.sched_txn_command(request, cb).unwrap();
+            block_on(f).unwrap().unwrap().unwrap();
+        }
+        assert!(ext.pessimistic_locks.read().get(&key).is_none());
+        let lock = txn::tests::must_pessimistic_locked(&mut storage.engine, b"upgraded", 10, 40);
+        assert_eq!(lock.shared_lock_upgrade_ts, 30.into());
+    }
+
+    #[test]
+    fn test_mixed_exclusive_refresh_evicts_old_memory_lock() {
+        let ext = Arc::new(TxnExt::default());
+        let mut storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .pipelined_pessimistic_lock(true)
+            .in_memory_pessimistic_lock(true)
+            .build_for_txn(ext.clone())
+            .unwrap();
+        let a = Key::from_raw(b"a");
+        let b = Key::from_raw(b"b");
+        let acquire = |keys, ts, upgrade, ttl, min_commit_ts: u64| {
+            let mut request = new_acquire_pessimistic_lock_command_with_pk_with_shared(
+                keys,
+                Some(b"a"),
+                15,
+                ts,
+                false,
+                false,
+            );
+            let Command::AcquirePessimisticLock(cmd) = &mut request.cmd else {
+                unreachable!()
+            };
+            cmd.is_shared_lock_upgrade = upgrade;
+            cmd.lock_ttl = ttl;
+            cmd.min_commit_ts = min_commit_ts.into();
+            let (cb, f) = paired_future_callback();
+            storage.sched_txn_command(request, cb).unwrap();
+            block_on(f).unwrap().unwrap().unwrap();
+        };
+        acquire(vec![(a.clone(), false, true)], 20, false, 3000, 21);
+        acquire(vec![(a.clone(), false, false)], 30, true, 3000, 31);
+        acquire(vec![(b.clone(), false, false)], 20, false, 8000, 100);
+        assert_eq!(
+            ext.pessimistic_locks
+                .read()
+                .get(&b)
+                .unwrap()
+                .0
+                .for_update_ts,
+            20.into()
+        );
+        acquire(
+            vec![(a, false, false), (b.clone(), false, false)],
+            40,
+            false,
+            3000,
+            41,
+        );
+        delete_pessimistic_lock(&storage, b.clone(), 15, 20);
+        assert!(ext.pessimistic_locks.read().get(&b).is_none());
+        let lock = txn::tests::must_pessimistic_locked(&mut storage.engine, b"b", 15, 40);
+        assert_eq!(lock.ttl, 8000);
+        assert_eq!(lock.min_commit_ts, 100.into());
     }
 
     #[test]

@@ -92,6 +92,7 @@ pub struct LockManagerConfigManager {
     pub pipelined: Arc<AtomicBool>,
     pub in_memory: Arc<AtomicBool>,
     pub wake_up_delay_duration_ms: Arc<AtomicU64>,
+    pub wait_for_lock_timeout_ms: Arc<AtomicU64>,
     pub in_memory_peer_size_limit: Arc<AtomicU64>,
     pub in_memory_instance_size_limit: Arc<AtomicU64>,
 }
@@ -103,6 +104,7 @@ impl LockManagerConfigManager {
         pipelined: Arc<AtomicBool>,
         in_memory: Arc<AtomicBool>,
         wake_up_delay_duration_ms: Arc<AtomicU64>,
+        wait_for_lock_timeout_ms: Arc<AtomicU64>,
         in_memory_peer_size_limit: Arc<AtomicU64>,
         in_memory_instance_size_limit: Arc<AtomicU64>,
     ) -> Self {
@@ -112,6 +114,7 @@ impl LockManagerConfigManager {
             pipelined,
             in_memory,
             wake_up_delay_duration_ms,
+            wait_for_lock_timeout_ms,
             in_memory_peer_size_limit,
             in_memory_instance_size_limit,
         }
@@ -120,7 +123,12 @@ impl LockManagerConfigManager {
 
 impl ConfigManager for LockManagerConfigManager {
     fn dispatch(&mut self, mut change: ConfigChange) -> Result<(), Box<dyn Error>> {
-        if let Some(p) = change.remove("wait_for_lock_timeout").map(Into::into) {
+        if let Some(p) = change
+            .remove("wait_for_lock_timeout")
+            .map(ReadableDuration::from)
+        {
+            self.wait_for_lock_timeout_ms
+                .store(p.as_millis(), Ordering::Relaxed);
             self.waiter_mgr_scheduler.change_config(Some(p));
             self.detector_scheduler.change_ttl(p.into());
         }

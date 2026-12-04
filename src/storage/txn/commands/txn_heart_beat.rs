@@ -98,14 +98,28 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for TxnHeartBeat {
 
                 lock
             }
-            Some(Either::Right(shared_locks)) if shared_locks.contains_start_ts(self.start_ts) => {
-                // Reject the request because a shared locked key cannot be the primary key of a
-                // transaction according to the design and transaction heartbeats are only sent
-                // for the primary key.
-                return Err(MvccError::from(MvccErrorInner::PrimaryMismatch(
-                    shared_locks.into_lock_info(self.primary_key.into_raw()?),
-                ))
-                .into());
+            Some(Either::Right(mut shared_locks))
+                if shared_locks.contains_start_ts(self.start_ts) =>
+            {
+                let mut lock = shared_locks
+                    .get_lock(&self.start_ts)
+                    .map_err(crate::storage::mvcc::Error::from)?
+                    .unwrap()
+                    .clone();
+                if !self.primary_key.is_encoded_from(&lock.primary) {
+                    return Err(MvccError::from(MvccErrorInner::PrimaryMismatch(
+                        lock.into_lock_info(self.primary_key.into_raw()?),
+                    ))
+                    .into());
+                }
+                if lock.ttl < self.advise_ttl {
+                    lock.ttl = self.advise_ttl;
+                    shared_locks
+                        .update_lock(lock.clone())
+                        .map_err(crate::storage::mvcc::Error::from)?;
+                    txn.put_shared_locks(self.primary_key.clone(), &shared_locks, false);
+                }
+                lock
             }
             _ => {
                 return Err(MvccError::from(MvccErrorInner::TxnNotFound {
@@ -130,6 +144,7 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for TxnHeartBeat {
             lock_info: vec![],
             released_locks: ReleasedLocks::new(),
             new_acquired_locks,
+            shared_lock_upgrade_hints: vec![],
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
             known_txn_status: vec![],
@@ -178,6 +193,7 @@ pub mod tests {
         command.process_write(
             snapshot,
             WriteContext {
+                lock_wait_queues: None,
                 lock_mgr: &MockLockManager::new(),
                 concurrency_manager: cm,
                 extra_op: Default::default(),
@@ -259,7 +275,7 @@ pub mod tests {
                 box mvcc::ErrorInner::PrimaryMismatch(lock_info),
             ))) => {
                 assert_eq!(lock_info.key, key);
-                assert_eq!(lock_info.lock_type, Op::SharedLock);
+                assert_eq!(lock_info.lock_type, Op::PessimisticLock);
             }
             e => panic!("unexpected error: {:?}", e),
         }
@@ -353,6 +369,7 @@ pub mod tests {
             .process_write(
                 snapshot,
                 WriteContext {
+                    lock_wait_queues: None,
                     lock_mgr: &MockLockManager::new(),
                     concurrency_manager: cm,
                     extra_op: Default::default(),
@@ -376,7 +393,20 @@ pub mod tests {
     }
 
     #[test]
-    fn test_txn_heartbeat_rejects_shared_lock_key() {
+    fn test_shared_primary_heartbeat_preserves_other_primary() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"shared-primary";
+        must_acquire_shared_pessimistic_lock(&mut engine, key, key, 10, 10, 100);
+        must_acquire_shared_pessimistic_lock(&mut engine, key, key, 20, 20, 100);
+        must_success(&mut engine, key, 10, 250, 250);
+        assert_eq!(load_shared_sub_lock(&mut engine, key, 10).ttl, 250);
+        assert_eq!(load_shared_sub_lock(&mut engine, key, 20).ttl, 100);
+        must_success(&mut engine, key, 20, 300, 300);
+        assert_eq!(load_shared_sub_lock(&mut engine, key, 10).ttl, 250);
+    }
+
+    #[test]
+    fn test_txn_heartbeat_rejects_shared_secondary() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let key = b"k1";
         let primary = b"pk";
@@ -395,25 +425,43 @@ pub mod tests {
     }
 
     #[test]
-    fn test_txn_heartbeat_rejects_shared_lock_with_pipelined_fields() {
+    fn test_shared_primary_heartbeat_ignores_min_commit_ts() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let key = b"k1";
-        let primary = b"pk";
         let start_ts = 10;
 
-        must_acquire_shared_pessimistic_lock(&mut engine, key, primary, start_ts, start_ts, 100);
+        must_acquire_shared_pessimistic_lock(&mut engine, key, key, start_ts, start_ts, 100);
         update_shared_sub_lock(&mut engine, key, start_ts, |lock| {
             lock.generation = 1;
             lock.min_commit_ts = 20.into();
         });
-        let lock_before = load_shared_sub_lock(&mut engine, key, start_ts);
 
-        let err = must_heartbeat_err(&mut engine, key, start_ts, 250, 30);
-        must_primary_mismatch(err, key);
-
+        // Heartbeat with higher advise_ttl and min_commit_ts updates only ttl on a
+        // shared primary lock.
+        let ctx = Context::default();
+        let result = txn_heart_beat(&mut engine, key, start_ts, 250, 30).unwrap();
+        if let ProcessResult::TxnStatus {
+            txn_status: TxnStatus::Uncommitted { lock, .. },
+        } = result.pr
+        {
+            assert_eq!(lock.ttl, 250);
+            assert_eq!(lock.min_commit_ts, 20.into());
+            assert_eq!(lock.generation, 1);
+            write(&engine, &ctx, result.to_be_write.modifies);
+        } else {
+            unreachable!();
+        }
         let lock_after = load_shared_sub_lock(&mut engine, key, start_ts);
-        assert_eq!(lock_after.ttl, lock_before.ttl);
-        assert_eq!(lock_after.min_commit_ts, lock_before.min_commit_ts);
-        assert_eq!(lock_after.generation, lock_before.generation);
+        assert_eq!(lock_after.ttl, 250);
+        assert_eq!(lock_after.min_commit_ts, 20.into());
+        assert_eq!(lock_after.generation, 1);
+
+        // When advise_ttl does not advance ttl, min_commit_ts alone triggers no write.
+        let result = txn_heart_beat(&mut engine, key, start_ts, 200, 40).unwrap();
+        assert!(result.to_be_write.modifies.is_empty());
+        let lock_after = load_shared_sub_lock(&mut engine, key, start_ts);
+        assert_eq!(lock_after.ttl, 250);
+        assert_eq!(lock_after.min_commit_ts, 20.into());
+        assert_eq!(lock_after.generation, 1);
     }
 }
