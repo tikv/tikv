@@ -18,7 +18,7 @@ impl FutureTrack for PollLog<'_> {
 }
 
 #[test]
-fn test_track_finishes_each_poll() {
+fn test_shared_tracker_finishes_each_poll() {
     let events = RefCell::new(Vec::new());
     let (tx, rx) = oneshot::channel();
     let request = track(rx, PollLog(&events));
