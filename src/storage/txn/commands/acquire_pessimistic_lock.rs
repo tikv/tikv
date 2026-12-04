@@ -86,6 +86,11 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock 
                 "multiple keys in a single request with allowed_lock_with_conflict set is not allowed"
             ))));
         }
+        if self.allow_lock_with_conflict && self.keys.iter().any(|(_, _, is_shared)| *is_shared) {
+            return Err(Error::from(ErrorInner::Other(box_err!(
+                "shared pessimistic lock with allow_lock_with_conflict set is not allowed"
+            ))));
+        }
 
         let (start_ts, ctx, keys) = (self.start_ts, self.ctx, self.keys);
         let mut txn = MvccTxn::new(start_ts, context.concurrency_manager);
@@ -493,6 +498,52 @@ mod tests {
             }
             _ => panic!("unexpected process result"),
         }
+    }
+
+    #[test]
+    fn test_shared_pessimistic_lock_rejects_allow_lock_with_conflict() {
+        use crate::storage::mvcc::tests::must_unlocked;
+
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut statistics = Statistics::default();
+        let key = b"shared-force-lock";
+        let ctx = kvrpcpb::Context::default();
+
+        // Commit a newer version so for_update_ts=5 would conflict if allowed through.
+        must_prewrite_put(&mut engine, key, b"v1", key, 10);
+        must_commit(&mut engine, key, 10, 20);
+
+        let snap = engine.snapshot(Default::default()).unwrap();
+        let cmd = AcquirePessimisticLock::new(
+            vec![(Key::from_raw(key), false, true)],
+            key.to_vec(),
+            5.into(),
+            3000,
+            false,
+            5.into(),
+            Some(WaitTimeout::Default),
+            false,
+            TimeStamp::zero(),
+            false,
+            false,
+            true,
+            ctx,
+        );
+        let context = WriteContext {
+            lock_mgr: &MockLockManager::new(),
+            concurrency_manager: ConcurrencyManager::new_for_test(5.into()),
+            extra_op: ExtraOp::Noop,
+            statistics: &mut statistics,
+            async_apply_prewrite: false,
+            raw_ext: None,
+            txn_status_cache: Arc::new(TxnStatusCache::new_for_test()),
+        };
+        match cmd.cmd.process_write(snap, context) {
+            Err(Error(box ErrorInner::Other(_))) => {}
+            Err(err) => panic!("expected ErrorInner::Other, got {:?}", err),
+            Ok(_) => panic!("expected ErrorInner::Other, got Ok"),
+        }
+        must_unlocked(&mut engine, key);
     }
 
     fn must_process_acquire_pessimistic_cmd<E: Engine>(
