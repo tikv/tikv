@@ -474,6 +474,10 @@
 # retry-max-count = -1
 
 [raftstore]
+## Compare /dev/ptp_hyperv with the guest monotonic clock on Azure Linux.
+## Classic raftstore uses quorum reads while the clock is unavailable or unstable.
+# enable-ptp-lease-fence = false
+
 ## Whether to enable Raft prevote.
 ## Prevote minimizes disruption when a partitioned node rejoins the cluster by using a two phase
 ## election.

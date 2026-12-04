@@ -9,6 +9,7 @@ pub mod memory;
 pub mod metrics;
 pub mod msg;
 mod peer;
+mod ptp;
 mod read_queue;
 pub mod region_meta;
 pub mod snapshot_backup;

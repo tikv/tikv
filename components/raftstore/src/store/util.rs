@@ -42,7 +42,12 @@ use time::Duration;
 use tokio::sync::Notify;
 use txn_types::{Key, WriteBatchFlags};
 
-use super::{Config, metrics::PEER_ADMIN_CMD_COUNTER_VEC, peer_storage};
+use super::{
+    Config,
+    metrics::PEER_ADMIN_CMD_COUNTER_VEC,
+    peer_storage,
+    ptp::{PtpClock, PtpGrant},
+};
 use crate::{
     Error, Result,
     coprocessor::CoprocessorHost,
@@ -509,6 +514,7 @@ pub struct Lease {
     advance_renew_lease: Duration,
     last_update: Timespec,
     remote: Option<RemoteLease>,
+    ptp_grant: Option<PtpGrant>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -531,6 +537,7 @@ impl Lease {
             advance_renew_lease,
             last_update: Timespec::new(0, 0),
             remote: None,
+            ptp_grant: None,
         }
     }
 
@@ -539,6 +546,33 @@ impl Lease {
     /// `commit_ts + lease`, which is `send_ts + max_lease` in short.
     fn next_expired_time(&self, send_ts: Timespec) -> Timespec {
         send_ts + self.max_lease
+    }
+
+    /// Only the request that earned the quorum confirmation can establish a
+    /// grant in the current window. Detached delegates keep their old grant.
+    pub(super) fn renew_in_window(
+        &mut self,
+        send_ts: Timespec,
+        clock: Option<&Arc<PtpClock>>,
+    ) -> bool {
+        if let Some(clock) = clock {
+            let Some(since) = clock.grant_after(send_ts) else {
+                return false;
+            };
+            if self.ptp_grant.as_ref().is_none_or(|g| g.since != since) {
+                self.expire_remote_lease();
+                self.ptp_grant = Some(PtpGrant {
+                    clock: clock.clone(),
+                    since,
+                });
+            }
+        }
+        self.renew(send_ts);
+        true
+    }
+
+    pub(super) fn ptp_grant(&self) -> Option<&PtpGrant> {
+        self.ptp_grant.as_ref()
     }
 
     /// Renew the lease to the bound.
@@ -580,6 +614,9 @@ impl Lease {
 
     /// Inspect the lease state for the ts or now.
     pub fn inspect(&self, ts: Option<Timespec>) -> LeaseState {
+        if self.ptp_grant.as_ref().is_some_and(|g| !g.is_current()) {
+            return LeaseState::Suspect;
+        }
         match self.bound {
             Some(Either::Left(_)) => LeaseState::Suspect,
             Some(Either::Right(bound)) => {
@@ -596,6 +633,7 @@ impl Lease {
     pub fn expire(&mut self) {
         self.expire_remote_lease();
         self.bound = None;
+        self.ptp_grant = None;
     }
 
     pub fn expire_remote_lease(&mut self) {
@@ -622,6 +660,7 @@ impl Lease {
             _ => 0,
         };
         let remote = RemoteLease {
+            ptp_grant: self.ptp_grant.clone(),
             expired_time: Arc::new(AtomicU64::new(expired_time)),
             renewing: Arc::new(AtomicBool::new(false)),
             term,
@@ -667,6 +706,7 @@ impl fmt::Debug for Lease {
 /// must expire too.
 #[derive(Clone)]
 pub struct RemoteLease {
+    ptp_grant: Option<PtpGrant>,
     expired_time: Arc<AtomicU64>,
     renewing: Arc<AtomicBool>,
     advance_renew_lease: Duration,
@@ -674,9 +714,16 @@ pub struct RemoteLease {
 }
 
 impl RemoteLease {
+    pub(super) fn ptp_grant(&self) -> Option<&PtpGrant> {
+        self.ptp_grant.as_ref()
+    }
+
     pub fn inspect(&self, ts: Option<Timespec>) -> LeaseState {
         let expired_time = self.expired_time.load(AtomicOrdering::Acquire);
-        if ts.unwrap_or_else(monotonic_raw_now) < u64_to_timespec(expired_time) {
+        let ts = ts.unwrap_or_else(monotonic_raw_now);
+        if ts < u64_to_timespec(expired_time)
+            && self.ptp_grant.as_ref().is_none_or(|g| g.covers(ts))
+        {
             LeaseState::Valid
         } else {
             LeaseState::Expired

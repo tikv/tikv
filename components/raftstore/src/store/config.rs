@@ -330,6 +330,10 @@ pub struct Config {
     #[online_config(hidden)]
     pub report_region_flow_interval: ReadableDuration,
 
+    /// Fence Classic leader leases using the node's Hyper-V PTP device.
+    #[online_config(skip)]
+    pub enable_ptp_lease_fence: bool,
+
     // The lease provided by a successfully proposed and applied entry.
     pub raft_store_max_leader_lease: ReadableDuration,
 
@@ -694,6 +698,7 @@ impl Default for Config {
             // We should turn on this only in our tests.
             consistency_check_interval: ReadableDuration::secs(0),
             report_region_flow_interval: ReadableDuration::minutes(1),
+            enable_ptp_lease_fence: false,
             raft_store_max_leader_lease: ReadableDuration::secs(9),
             right_derive_when_split: true,
             #[cfg(any(test, feature = "testexport"))]
@@ -894,6 +899,12 @@ impl Config {
         region_bucket_size: ReadableSize,
         raft_kv_v2: bool,
     ) -> Result<()> {
+        if self.enable_ptp_lease_fence && raft_kv_v2 {
+            return Err(box_err!(
+                "enable-ptp-lease-fence requires Classic raftstore"
+            ));
+        }
+
         if self.raft_heartbeat_ticks == 0 {
             return Err(box_err!("heartbeat tick must greater than 0"));
         }
@@ -1638,6 +1649,21 @@ impl ConfigManager for RaftstoreConfigManager {
 mod tests {
     use super::*;
     use crate::coprocessor;
+
+    #[test]
+    fn test_ptp_lease_fence_config() {
+        let mut cfg = Config::new();
+        assert!(!cfg.enable_ptp_lease_fence);
+        cfg.enable_ptp_lease_fence = true;
+        cfg.optimize_for(false);
+        let split_size = ReadableSize::mb(96);
+        cfg.validate(split_size, false, ReadableSize(0), false)
+            .unwrap();
+        let err = cfg
+            .validate(split_size, false, ReadableSize(0), true)
+            .unwrap_err();
+        assert!(err.to_string().contains("requires Classic raftstore"));
+    }
 
     #[test]
     fn test_config_validate() {

@@ -1020,6 +1020,8 @@ where
         snap_updated: &mut bool,
         last_valid_ts: Timespec,
     ) -> Option<ReadResponse<E::Snapshot>> {
+        // A new PTP window publishes a new RemoteLease via ReadDelegate::update.
+        // Its last_valid_ts forces snapshot reacquisition for an older batch ID.
         let mut local_read_ctx = LocalReadContext::new(&mut self.snap_cache, ctx.read_id.clone());
 
         (*snap_updated) =
@@ -1035,6 +1037,14 @@ where
             delegate.execute(ctx, req, &region, None, Some(local_read_ctx), &self.host);
         if let Some(snap) = response.snapshot.as_mut() {
             snap.bucket_meta = delegate.bucket_meta.clone();
+        }
+        if delegate
+            .leader_lease
+            .as_ref()
+            .and_then(RemoteLease::ptp_grant)
+            .is_some_and(|g| !g.is_current())
+        {
+            return None;
         }
         // Try renew lease in advance
         delegate.maybe_renew_lease_advance(&self.router, snapshot_ts);
