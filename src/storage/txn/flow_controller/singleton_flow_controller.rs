@@ -775,20 +775,11 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
             return;
         }
 
-        if let Some(memtable_cf) = self.find_memtable_pressure_cf(None) {
-            self.throttle_cf = Some(memtable_cf.clone());
-            self.l0_speed_limit = None;
-            self.cf_checkers
-                .get_mut(&memtable_cf)
-                .unwrap()
-                .memtable_init_speed = true;
-            return;
-        }
-
-        // Use the tracked L0 baseline (falling back to effective limit plus
-        // outstanding positive memtable_debt) before saving last_speed so a
-        // memtable-clamped limit does not poison the next L0 episode's starting
-        // rate while preserving any intervening L0 slowdowns.
+        // No CF has live L0 pressure anymore: save last_speed from the tracked
+        // L0 baseline (falling back to effective limit plus outstanding
+        // positive memtable_debt) before either handing off to memtable or
+        // releasing to unlimited, so prolonged memtable throttling cannot
+        // decay p90 and drag down the next L0 episode's starting rate.
         let pending_memtable_debt_bytes: f64 = self
             .cf_checkers
             .values()
@@ -799,6 +790,17 @@ impl<E: FlowControlFactorStore + Send + 'static> FlowChecker<E> {
             .unwrap_or_else(|| self.limiter.speed_limit() + pending_memtable_debt_bytes)
             .min(MAX_THROTTLE_SPEED);
         self.last_speed = (l0_baseline_speed * K_DEC_SLOWDOWN_RATIO).min(MAX_THROTTLE_SPEED);
+
+        if let Some(memtable_cf) = self.find_memtable_pressure_cf(None) {
+            self.throttle_cf = Some(memtable_cf.clone());
+            self.l0_speed_limit = None;
+            self.cf_checkers
+                .get_mut(&memtable_cf)
+                .unwrap()
+                .memtable_init_speed = true;
+            return;
+        }
+
         self.update_speed_limit(f64::INFINITY);
     }
 
@@ -3041,8 +3043,11 @@ pub(super) mod tests {
     fn test_flow_controller_l0_recovery_last_speed() {
         let l0_speed = 512.0 * 1024.0;
 
-        // Case 1: L0 handoff to memtable_init leaves last_speed untouched (0.0), not
-        // poisoned with the memtable-clamped 16 KiB/s limit.
+        // Case 1: L0 handoff to memtable_init saves last_speed from the tracked L0
+        // baseline (512 * 1.25 = 640 KiB/s) while keeping the current 16 KiB/s
+        // effective limit during the handoff, so even if continued memtable
+        // throttling lowers p90 to 16 KiB/s, the next L0 episode starts at 640
+        // KiB/s.
         {
             let (mut checker, stub, limiter) =
                 new_multi_cf_checker_with_flow(&["default", "lock"], l0_speed as u64);
@@ -3061,7 +3066,26 @@ pub(super) mod tests {
             checker.on_l0_change("default".to_string());
             assert_eq!(checker.throttle_cf.as_deref(), Some("lock"));
             assert!(checker.cf_checkers["lock"].memtable_init_speed);
-            assert_eq!(checker.last_speed, 0.0);
+            assert!(checker.l0_speed_limit.is_none());
+            assert!((limiter.speed_limit() - MIN_THROTTLE_SPEED).abs() < f64::EPSILON);
+            assert!((checker.last_speed - l0_speed * K_DEC_SLOWDOWN_RATIO).abs() < 1e-6);
+
+            // Simulate prolonged memtable throttling decaying p90 to 16 KiB/s, then
+            // lock recovers and default enters a new L0 episode: it must start at
+            // the saved 640 KiB/s reference rather than 16 KiB/s.
+            checker.write_flow_recorder = Smoother::default();
+            checker
+                .write_flow_recorder
+                .observe(MIN_THROTTLE_SPEED as u64);
+            stub.set_memtables("lock", 0);
+            checker.maybe_recover_memtable_throttle();
+            assert_eq!(limiter.speed_limit(), f64::INFINITY);
+
+            stub.set_l0("default", 25);
+            checker.collect_l0_production_stats("default", 1024);
+            checker.on_l0_change("default".to_string());
+            assert_eq!(checker.throttle_cf.as_deref(), Some("default"));
+            assert!((limiter.speed_limit() - l0_speed * K_DEC_SLOWDOWN_RATIO).abs() < 1e-6);
         }
 
         // Case 2: L0 exit to INFINITY folds pending transferred memtable_debt back into
