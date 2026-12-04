@@ -339,7 +339,7 @@ fn test_unary_cop_block_reads() {
         .unwrap();
 
     let check_block_reads = |details: &ExecDetailsV2, expected_rows| {
-        assert!(details.has_time_detail_v2());
+        assert!(details.get_time_detail_v2().get_process_wall_time_ns() > 0);
         let scan = details.get_scan_detail_v2();
         assert_eq!(scan.get_processed_versions(), expected_rows);
         assert!(scan.get_rocksdb_block_read_count() > 0);
