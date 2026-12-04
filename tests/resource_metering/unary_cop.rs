@@ -1,6 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -8,7 +9,10 @@ use std::{
 use concurrency_manager::ConcurrencyManager;
 use crossbeam::channel::{Receiver, Sender, unbounded};
 use engine_traits::{CF_WRITE, MiscExt};
-use kvproto::{kvrpcpb::Context, resource_usage_agent::ResourceUsageRecord};
+use kvproto::{
+    kvrpcpb::Context,
+    resource_usage_agent::{GroupTagRecordItem, ResourceUsageRecord},
+};
 use protobuf::Message;
 use resource_metering::{Config, DataSink, init_recorder, init_reporter};
 use test_coprocessor::{DagSelect, ProductTable, Store, handle_request};
@@ -36,33 +40,74 @@ impl DataSink for Sink {
     }
 }
 
-// Accumulate all reporting buckets for this tag until the response bytes
-// arrive. Network output is recorded after the handler and remains enabled in
-// both cases.
-fn reported_blocks(
-    rx: &Receiver<Arc<Vec<ResourceUsageRecord>>>,
-    tag: &[u8],
-    timeout: Duration,
-) -> Option<u64> {
-    let deadline = Instant::now() + timeout;
-    let mut blocks = 0;
-    while let Ok(records) = rx.recv_deadline(deadline) {
-        let mut response_bytes = 0;
-        for record in records
-            .iter()
-            .map(|r| r.get_record())
-            .filter(|r| r.get_resource_group_tag() == tag)
-        {
-            for item in record.get_items() {
-                blocks += item.get_rocksdb_block_read_count();
-                response_bytes += item.get_network_out_bytes();
+#[derive(Default)]
+struct TagTotals {
+    response_bytes: u64,
+    blocks: u64,
+}
+
+#[derive(Default)]
+struct Reports(HashMap<Vec<u8>, TagTotals>);
+
+impl Reports {
+    fn receive_through(
+        &mut self,
+        rx: &Receiver<Arc<Vec<ResourceUsageRecord>>>,
+        marker: &[u8],
+        timeout: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        while let Ok(batch) = rx.recv_deadline(deadline) {
+            for record in batch.iter().filter(|record| record.has_record()) {
+                let record = record.get_record();
+                let totals = self
+                    .0
+                    .entry(record.get_resource_group_tag().to_vec())
+                    .or_default();
+                for item in record.get_items() {
+                    totals.response_bytes += item.get_network_out_bytes();
+                    totals.blocks += item.get_rocksdb_block_read_count();
+                }
+            }
+            if self.0.get(marker).is_some_and(|t| t.response_bytes > 0) {
+                return true;
             }
         }
-        if response_bytes > 0 {
-            return Some(blocks);
-        }
+        false
     }
-    None
+
+    fn reported_blocks(&self, tag: &[u8]) -> Option<u64> {
+        self.0
+            .get(tag)
+            .filter(|t| t.response_bytes > 0)
+            .map(|t| t.blocks)
+    }
+}
+
+#[test]
+fn test_response_bytes_before_block_reads() {
+    fn record(tag: &[u8], bytes: u64, blocks: u64) -> ResourceUsageRecord {
+        let mut item = GroupTagRecordItem::default();
+        item.set_network_out_bytes(bytes);
+        item.set_rocksdb_block_read_count(blocks);
+        let mut record = ResourceUsageRecord::default();
+        record
+            .mut_record()
+            .set_resource_group_tag(tag.to_vec().into());
+        record.mut_record().mut_items().push(item);
+        record
+    }
+    let (tx, rx) = unbounded();
+    tx.send(Arc::new(vec![record(b"target", 17, 0)])).unwrap();
+    tx.send(Arc::new(vec![
+        record(b"marker", 1, 0),
+        record(b"target", 0, 1),
+    ]))
+    .unwrap();
+    drop(tx);
+    let mut reports = Reports::default();
+    assert!(reports.receive_through(&rx, b"marker", Duration::from_secs(1)));
+    assert_eq!(reports.reported_blocks(b"target"), Some(1));
 }
 
 #[test]
@@ -132,9 +177,10 @@ fn test_unary_scan_reports_blocks_for_its_sql_tag() {
     // Wait for the real reporter and the single read worker to register.
     let timeout = Duration::from_secs(10);
     let deadline = Instant::now() + timeout;
+    let mut reports = Reports::default();
     loop {
         let (warmup, _) = scan(0);
-        if reported_blocks(&rx, &warmup, Duration::from_millis(200)).is_some() {
+        if reports.receive_through(&rx, &warmup, Duration::from_millis(200)) {
             break;
         }
         assert!(
@@ -143,7 +189,6 @@ fn test_unary_scan_reports_blocks_for_its_sql_tag() {
         );
     }
     let (enabled, blocks) = scan(1);
-    assert_eq!(reported_blocks(&rx, &enabled, timeout), Some(blocks));
 
     cfg.enable_detailed_io_collection = false;
     notifier.notify(cfg);
@@ -153,7 +198,19 @@ fn test_unary_scan_reports_blocks_for_its_sql_tag() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let (disabled, _) = scan(2);
-    assert_eq!(reported_blocks(&rx, &disabled, timeout), Some(0));
+    // Both target guards have dropped by the time the same read worker runs
+    // the first marker. Its report may come from a collection already in
+    // progress. Issuing a second marker after receiving the first forces a
+    // later collection to drain the worker's completed summaries.
+    for digest in [3, 4] {
+        let (marker, _) = scan(digest);
+        assert!(
+            reports.receive_through(&rx, &marker, timeout),
+            "missing marker {digest}"
+        );
+    }
+    assert_eq!(reports.reported_blocks(&enabled), Some(blocks));
+    assert_eq!(reports.reported_blocks(&disabled), Some(0));
     reporter.stop_worker();
     recorder.stop_worker();
 }
