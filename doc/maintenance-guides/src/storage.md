@@ -145,7 +145,12 @@ High-risk contracts:
   - Under L0-owned throttling, the controller tracks the L0 baseline
     (`l0_speed_limit`) separately from the effective limiter so L0 slowdowns
     are preserved even while memtable pressure clamps the effective rate to
-    `MIN_THROTTLE_SPEED`. `memtable_debt` records the post-clamp delta, bounds
+    `MIN_THROTTLE_SPEED`. Transitions from `memtable_init` to L0 (both recovery
+    handoffs and `change_throttle_cf` takeovers) initialize `l0_speed_limit`
+    from the standard L0 startup rule (nonzero `last_speed`, otherwise
+    foreground write-flow p90) rather than inheriting a memtable-clamped rate,
+    retaining any still-active memtable restriction separately as
+    `memtable_debt`. `memtable_debt` records the post-clamp delta, bounds
     memtable speedups by outstanding debt (and avoids consuming debt while
     another startup-eligible CF still has live memtable pressure), defers or
     transfers refunds while another startup-eligible CF still has live memtable
