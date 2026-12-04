@@ -1390,8 +1390,10 @@ mod tests {
     use std::{
         env,
         io::Read,
+        net::TcpStream,
         path::PathBuf,
         sync::{Arc, atomic::Ordering},
+        time::Duration,
     };
 
     use collections::HashSet;
@@ -1497,6 +1499,52 @@ mod tests {
         let mut allowed_san = HashSet::default();
         allowed_san.insert("invaild-san".to_owned());
         do_test_security_status_service(HashSet::default(), allowed_san, false);
+    }
+
+    #[test]
+    fn test_half_open_tls_handshake_does_not_block_accept() {
+        let mut status_server = StatusServer::new(
+            1,
+            ConfigController::default(),
+            Arc::new(new_security_cfg(None, None)),
+            MockRouter,
+            None,
+            GrpcServiceManager::dummy(),
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        status_server.start("127.0.0.1:0".to_owned()).unwrap();
+        let _half_open = TcpStream::connect(status_server.listening_addr()).unwrap();
+
+        let mut connector = HttpConnector::new();
+        connector.enforce_http(false);
+        let mut ssl = SslConnector::builder(SslMethod::tls()).unwrap();
+        ssl.set_ca_file(format!(
+            "{}",
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("components/test_util/data/ca.pem")
+                .display()
+        ))
+        .unwrap();
+        let ssl = HttpsConnector::with_connector(connector, ssl).unwrap();
+        let client = Client::builder().build::<_, Body>(ssl);
+        let uri = Uri::builder()
+            .scheme("https")
+            .authority(status_server.listening_addr().to_string().as_str())
+            .path_and_query("/metrics")
+            .build()
+            .unwrap();
+
+        let handle = status_server.thread_pool.spawn(async move {
+            let res = tokio::time::timeout(Duration::from_secs(3), client.get(uri))
+                .await
+                .expect("status request timed out behind a half-open TLS handshake")
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+        });
+        block_on(handle).unwrap();
+        status_server.stop();
     }
 
     #[test]
