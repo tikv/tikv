@@ -60,6 +60,61 @@ Concrete startup anchors:
 - Read metadata:
   lease/read progress, read-index contexts, local reader delegates
 
+With `rocksdb.defaultcf.titan.enable-blob-raw-size-properties`, SST construction
+uses per-entry raw lengths for `tikv.range_index`; its encoding stays unchanged.
+Legacy SSTs need a rewrite to backfill those lengths. Unknown lengths are omitted
+from the map and count the encoded blob length plus key/index bytes;
+a later compaction retries missing size hints. WAL recovery flush before Titan's
+blob metadata opens leaves raw sizes unknown and skips blob reads; those SSTs
+retain the encoded-length estimate until rewritten. Auxiliary size-read failures
+preserve the original index and allow flush/compaction to continue; unexpected
+read errors produce at most one warning per output SST. SST builders retain
+their CF blob storage until completion, including concurrent CF drop. A normal
+builder whose CF has already disappeared is cancelled. Existing in-memory Region estimates still follow the usual split-check refresh lifecycle.
+
+The property `TitanDB.blob_raw_size_map.v1` stores sorted fixed-width triples
+(file number, blob offset, raw length), 24 bytes per unique blob address.
+Compaction input iterators look up the current BlobIndex in the table reader's
+shared property buffer by address. SSTs without the map backfill raw lengths
+from their blobs during rewriting.
+SSTs with no known raw lengths omit the map. Properties still load as a whole, so blob-heavy
+SSTs retain that metadata cost. The collector sorts and deduplicates its
+temporary entry vector when finishing each SST.
+
+Raw lengths travel explicitly with key/value through compaction and table
+building, including the C++/Rust property-collector callback.
+Unaware collectors keep their existing callback behavior.
+BlobIndex and WAL encodings remain unchanged.
+Fallback mode retains the original index and its size hint when a blob read
+fails, without an additional size-read attempt. BlobIndex decoding and actual
+output writes still propagate errors.
+Output-write errors must survive buffered-result emission and level-merge fallback
+without replacing input SSTs. Abandonment must capture builder-owned errors before destroying output
+objects.
+
+`tikv_engine_titan_blob_raw_size_entries_total{state="known|unknown"}` counts
+valid BlobIndex entries observed while building range properties. Counts are
+reported at collector finish; repeated compactions count entries again, and a
+later build/install failure does not roll them back. This measures construction
+activity, not the current live-data inventory. `unknown` includes the legacy
+callback without a raw-size hint. Counts accumulate locally, with no per-entry
+global metric update. Existing `tikv_engine_blob_gc_flow_bytes` series expose
+GC keys relocated, encoded blob bytes relocated/read, and raw record bytes
+written (key plus value); these are distinct byte measures.
+
+`tikv_engine_titan_blob_raw_size_backfill_reads_total{db="kv"}` counts logical
+blob-read attempts in `ResolveRawSize` during normal flush/compaction. Early
+recovery flush makes no attempts. Its subset
+`tikv_engine_titan_blob_raw_size_backfill_read_failures_total{db="kv"}` counts
+all failed attempts, including NotFound, I/O and corruption errors. Known
+property entries and GC size-cache hits do not increment either counter;
+ordinary value reads, level merge and GC relocation reads are also excluded.
+These use Titan tickers exported by the existing engine-statistics reporter,
+so they include attempts even if the output build later fails. The exported
+Prometheus counters accumulate across reporting intervals and reset on process
+restart; `rate()` gives attempt frequency and failures/attempts gives the failure
+ratio over the same interval. Auxiliary read failures still preserve the index.
+
 High-risk contracts:
 
 - `RaftCmdRequest` header validation against region epoch and peer identity

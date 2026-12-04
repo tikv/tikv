@@ -234,6 +234,9 @@ sysinfo = { git = "https://github.com/tikv/sysinfo", branch = "0.26-fix-cpu" }
 # [patch.'https://github.com/tikv/rust-rocksdb']
 # rocksdb = { git = "https://github.com/your_github_id/rust-rocksdb", branch = "your_branch" }
 
+[patch."https://github.com/tikv/rust-rocksdb.git"]
+rocksdb = { git = "https://github.com/hbisheng/rust-rocksdb.git", rev = "b7d4b22828166800890bb1f85dfb034b43f327db" }
+
 [workspace]
 # See https://github.com/rust-lang/rfcs/blob/master/text/2957-cargo-features2.md
 # Without resolver = 2, using `cargo build --features x` to build `cmd`

@@ -31,6 +31,7 @@ use txn_types::{Key, Write, WriteType};
 use crate::{
     decode_properties::{DecodeProperties, IndexHandle, IndexHandles},
     mvcc_properties::*,
+    rocks_metrics::TITAN_BLOB_RAW_SIZE_ENTRIES,
 };
 
 const PROP_TOTAL_SIZE: &str = "tikv.total_size";
@@ -56,6 +57,7 @@ lazy_static! {
 fn get_entry_size(
     value: &[u8],
     entry_type: DBEntryType,
+    raw_size: Option<u64>,
     titan_compression_factor: f64,
     titan_max_blob_size: u64,
 ) -> std::result::Result<u64, ()> {
@@ -63,6 +65,18 @@ fn get_entry_size(
         DBEntryType::Put => Ok(value.len() as u64),
         DBEntryType::BlobIndex => match TitanBlobIndex::decode(value) {
             Ok(index) => {
+                // Titan supplies the raw length for this BlobIndex. Include it
+                // when building this SST's range properties.
+                if let Some(raw_size) = raw_size {
+                    // Unknown lengths use the encoded blob length. Titan retries
+                    // backfill on subsequent rewrites.
+                    let blob_size = if raw_size == u64::MAX {
+                        index.blob_size
+                    } else {
+                        raw_size
+                    };
+                    return Ok(blob_size.saturating_add(value.len() as u64));
+                }
                 // Estimate the raw blob size using the Titan compression factor.
                 let estimation = (index.blob_size as f64 * titan_compression_factor) as u64;
                 let blob_raw_size = estimation.min(titan_max_blob_size).max(index.blob_size);
@@ -319,6 +333,8 @@ pub struct RangePropertiesCollector {
     titan_compression_factor: f64,
     titan_max_blob_size: u64,
     should_reload_titan_stats: bool,
+    known_blob_sizes: u64,
+    unknown_blob_sizes: u64,
 }
 
 impl Default for RangePropertiesCollector {
@@ -333,6 +349,8 @@ impl Default for RangePropertiesCollector {
             titan_compression_factor: 1.0,
             titan_max_blob_size: u64::MAX,
             should_reload_titan_stats: true,
+            known_blob_sizes: 0,
+            unknown_blob_sizes: 0,
         }
     }
 }
@@ -361,7 +379,19 @@ impl RangePropertiesCollector {
 }
 
 impl TablePropertiesCollector for RangePropertiesCollector {
-    fn add(&mut self, key: &[u8], value: &[u8], entry_type: DBEntryType, _: u64, _: u64) {
+    fn add(&mut self, key: &[u8], value: &[u8], entry_type: DBEntryType, seq: u64, file_size: u64) {
+        self.add_with_titan_blob_raw_size(key, value, entry_type, seq, file_size, None);
+    }
+
+    fn add_with_titan_blob_raw_size(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+        entry_type: DBEntryType,
+        _: u64,
+        _: u64,
+        raw_size: Option<u64>,
+    ) {
         if self.should_reload_titan_stats {
             self.titan_compression_factor =
                 f64::from_bits(TITAN_COMPRESSION_FACTOR.load(Ordering::Relaxed))
@@ -373,12 +403,20 @@ impl TablePropertiesCollector for RangePropertiesCollector {
         let size = match get_entry_size(
             value,
             entry_type,
+            raw_size,
             self.titan_compression_factor,
             self.titan_max_blob_size,
         ) {
             Ok(entry_size) => key.len() as u64 + entry_size,
             Err(_) => return,
         };
+        if entry_type == DBEntryType::BlobIndex {
+            if raw_size.is_some_and(|size| size != u64::MAX) {
+                self.known_blob_sizes += 1;
+            } else {
+                self.unknown_blob_sizes += 1;
+            }
+        }
         self.cur_offsets.size += size;
         // keys
         self.cur_offsets.keys += 1;
@@ -395,6 +433,19 @@ impl TablePropertiesCollector for RangePropertiesCollector {
 
     fn finish(&mut self) -> HashMap<Vec<u8>, Vec<u8>> {
         self.should_reload_titan_stats = true;
+        // Count construction activity once per collector, without a global
+        // metric update per entry. Later compactions count the records again;
+        // a failure after collector finish does not roll these counters back.
+        for (state, count) in [
+            ("known", &mut self.known_blob_sizes),
+            ("unknown", &mut self.unknown_blob_sizes),
+        ] {
+            if *count > 0 {
+                TITAN_BLOB_RAW_SIZE_ENTRIES
+                    .with_label_values(&[state])
+                    .inc_by(std::mem::take(count));
+            }
+        }
         if self.size_in_last_range() > 0 || self.keys_in_last_range() > 0 {
             let key = self.last_key.clone();
             self.insert_new_point(key);
@@ -652,6 +703,187 @@ mod tests {
         RocksCfOptions, RocksDbOptions,
         raw::{DBEntryType, TablePropertiesCollector},
     };
+
+    fn check_titan_raw_size_properties(missing_blob: bool) {
+        use rocksdb::{
+            ColumnFamilyOptions, CompactOptions, DB, DBBottommostLevelCompaction,
+            DBCompressionType, DBOptions, DBStatisticsTickerType as TickerType, FlushOptions,
+            Statistics, TitanDBOptions, Writable,
+        };
+
+        // Force the old estimator to be wrong without changing process globals.
+        struct BadEstimateFactory;
+        impl TablePropertiesCollectorFactory<RangePropertiesCollector> for BadEstimateFactory {
+            fn create_table_properties_collector(&mut self, _: u32) -> RangePropertiesCollector {
+                RangePropertiesCollector {
+                    prop_keys_index_distance: 1,
+                    titan_compression_factor: 5000.0,
+                    should_reload_titan_stats: false,
+                    ..Default::default()
+                }
+            }
+        }
+        let path = Builder::new()
+            .prefix("raw-size-properties")
+            .tempdir()
+            .unwrap();
+        let total_raw_size: u64 = (0..32).map(|i| 4096 + i * 257).sum();
+        for enabled in [false, true] {
+            if enabled && missing_blob {
+                let mut removed = 0;
+                for entry in std::fs::read_dir(path.path().join("titandb")).unwrap() {
+                    let file = entry.unwrap().path();
+                    if file.extension().is_some_and(|ext| ext == "blob") {
+                        std::fs::remove_file(file).unwrap();
+                        removed += 1;
+                    }
+                }
+                assert!(removed > 0);
+            }
+            let mut titan = TitanDBOptions::new();
+            titan.set_min_blob_size(32);
+            titan.set_blob_raw_size_properties(enabled);
+            titan.set_disable_background_gc(true);
+            titan.set_blob_file_compression(DBCompressionType::Zstd);
+            titan.set_level_merge(false);
+            titan.set_range_merge(false);
+            let statistics = Statistics::new_titan();
+            let mut options = DBOptions::new();
+            options.set_statistics(&statistics);
+            options.create_if_missing(true);
+            options.set_titandb_options(&titan);
+            let mut cf_options = ColumnFamilyOptions::new();
+            cf_options.set_disable_auto_compactions(true);
+            cf_options.set_titandb_options(&titan);
+            cf_options.add_table_properties_collector_factory("range", BadEstimateFactory);
+            let db = DB::open_cf(
+                options,
+                path.path().to_str().unwrap(),
+                vec![("default", cf_options)],
+            )
+            .unwrap();
+            let cf = db.cf_handle("default").unwrap();
+            if !enabled {
+                for i in 0..32 {
+                    db.put(format!("key{i:04}").as_bytes(), &vec![b'x'; 4096 + i * 257])
+                        .unwrap();
+                }
+                let mut flush = FlushOptions::default();
+                flush.set_wait(true);
+                db.flush(&flush).unwrap();
+            }
+            let mut compact = CompactOptions::new();
+            compact.set_change_level(true);
+            compact.set_target_level(6);
+            compact.set_bottommost_level_compaction(DBBottommostLevelCompaction::Force);
+            // Repeat after backfill to verify the sizes survive further compaction.
+            for round in 0..2 {
+                db.compact_range_cf_opt(cf, &compact, None, None);
+                let expected_reads = if enabled && (missing_blob || round == 0) {
+                    32
+                } else {
+                    0
+                };
+                for (ticker, metric, expected) in [
+                    (
+                        TickerType::TitanBlobRawSizeBackfillReads,
+                        &*crate::rocks_metrics::TITAN_BLOB_RAW_SIZE_BACKFILL_READS,
+                        expected_reads,
+                    ),
+                    (
+                        TickerType::TitanBlobRawSizeBackfillReadFailures,
+                        &*crate::rocks_metrics::TITAN_BLOB_RAW_SIZE_BACKFILL_READ_FAILURES,
+                        if missing_blob { expected_reads } else { 0 },
+                    ),
+                ] {
+                    let count = statistics.get_and_reset_ticker_count(ticker);
+                    assert_eq!(count, expected);
+                    let counter = metric.with_label_values(&["kv"]);
+                    let before = counter.get();
+                    crate::rocks_metrics::flush_engine_ticker_metrics(ticker, count, "kv");
+                    assert!(counter.get() >= before + count);
+                    assert_eq!(statistics.get_ticker_count(ticker), 0);
+                }
+                let tables = db.get_properties_of_all_tables().unwrap();
+                let mut size = 0;
+                let mut compressed_size = 0;
+                for (_, table) in tables.iter() {
+                    let properties = table.user_collected_properties();
+                    let range = RangeProperties::decode(properties).unwrap();
+                    size += range.offsets.last().unwrap().1.size;
+                    if enabled && !missing_blob {
+                        let mut previous_size = 0;
+                        for (key, offsets) in &range.offsets {
+                            let i: u64 = std::str::from_utf8(&key[3..]).unwrap().parse().unwrap();
+                            let expected = 4096 + i * 257 + key.len() as u64;
+                            let entry_size = offsets.size - previous_size;
+                            assert!(
+                                (expected..expected + 32).contains(&entry_size),
+                                "key={key:?}, expected={expected}, got={entry_size}"
+                            );
+                            previous_size = offsets.size;
+                        }
+                    }
+                    if enabled && missing_blob {
+                        // Independently sum encoded blob lengths from Titan's file-size property.
+                        let mut blob_sizes =
+                            properties.get(b"TitanDB.blob_discardable_size").unwrap();
+                        let files = number::decode_var_u64(&mut blob_sizes).unwrap();
+                        for _ in 0..files {
+                            let _file_number = number::decode_var_u64(&mut blob_sizes).unwrap();
+                            compressed_size += number::decode_var_u64(&mut blob_sizes).unwrap();
+                        }
+                        assert!(blob_sizes.is_empty());
+                    }
+                    if enabled && missing_blob {
+                        assert!(properties.get(b"TitanDB.blob_raw_size_map.v1").is_none());
+                    } else if enabled {
+                        let raw_size_entries =
+                            properties.get(b"TitanDB.blob_raw_size_map.v1").unwrap();
+                        assert_eq!(raw_size_entries.len(), 32 * 24);
+                        assert!(properties.get(b"TitanDB.blob_raw_sizes.v1").is_none());
+                        assert!(
+                            properties
+                                .get(b"TitanDB.blob_raw_size_anchors.v1")
+                                .is_none()
+                        );
+                        let mut raw_sizes: Vec<_> = raw_size_entries
+                            .chunks_exact(24)
+                            .map(|entry| u64::from_le_bytes(entry[16..24].try_into().unwrap()))
+                            .collect();
+                        raw_sizes.sort_unstable();
+                        for (i, raw_size) in raw_sizes.into_iter().enumerate() {
+                            assert_eq!(raw_size, 4096 + i as u64 * 257);
+                        }
+                    }
+                }
+                if enabled && missing_blob {
+                    // Include key/index overhead, without multiplying the blob lengths.
+                    assert!(
+                        size >= compressed_size && size < compressed_size + 2048,
+                        "{size}"
+                    );
+                } else if enabled {
+                    assert!(
+                        size >= total_raw_size && size < total_raw_size + 2048,
+                        "{size}"
+                    );
+                } else {
+                    assert!(size > total_raw_size * 2, "{size}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_titan_raw_size_properties_repair_estimates() {
+        check_titan_raw_size_properties(false);
+    }
+
+    #[test]
+    fn test_titan_raw_size_properties_missing_blob_uses_compressed_size() {
+        check_titan_raw_size_properties(true);
+    }
 
     #[allow(clippy::many_single_char_names)]
     #[test]
@@ -1014,6 +1246,34 @@ mod tests {
     }
 
     #[test]
+    fn test_range_properties_raw_size_observations() {
+        let mut collector = RangePropertiesCollector::default();
+        let index = encode_blob_index(10);
+        for (i, raw_size) in [Some(0), Some(100), Some(u64::MAX), None]
+            .into_iter()
+            .enumerate()
+        {
+            collector.add_with_titan_blob_raw_size(
+                &[b'a' + i as u8],
+                &index,
+                DBEntryType::BlobIndex,
+                0,
+                0,
+                raw_size,
+            );
+        }
+        collector.add(b"e", b"inline", DBEntryType::Put, 0, 0);
+        collector.add(b"f", b"invalid", DBEntryType::BlobIndex, 0, 0);
+        assert_eq!(collector.cur_offsets.keys, 5);
+        assert_eq!(collector.known_blob_sizes, 2);
+        assert_eq!(collector.unknown_blob_sizes, 2);
+        let first = collector.finish();
+        assert_eq!(collector.known_blob_sizes, 0);
+        assert_eq!(collector.unknown_blob_sizes, 0);
+        assert_eq!(collector.finish(), first);
+    }
+
+    #[test]
     fn test_get_entry_size() {
         let blob_size = 10;
         let val = encode_blob_index(blob_size);
@@ -1032,8 +1292,14 @@ mod tests {
         ];
 
         for (factor, max_blob_size_seen, expect_size) in test_cases {
-            let entry_size =
-                get_entry_size(&val, DBEntryType::BlobIndex, factor, max_blob_size_seen).unwrap();
+            let entry_size = get_entry_size(
+                &val,
+                DBEntryType::BlobIndex,
+                None,
+                factor,
+                max_blob_size_seen,
+            )
+            .unwrap();
             assert_eq!(entry_size, expect_size + val.len() as u64);
         }
     }
