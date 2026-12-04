@@ -545,6 +545,8 @@ impl<E: Engine> HeapSize for Tracker<E> {
 
 #[cfg(test)]
 mod tests {
+    mod unary;
+
     use std::{
         future::Future,
         pin::Pin,
@@ -583,7 +585,10 @@ mod tests {
         }
     }
 
-    fn started_tracker() -> Tracker<RocksEngine> {
+    #[test]
+    fn test_streaming_item_process_time_spans_multiple_polls() {
+        set_tls_engine(TestEngineBuilder::new().build().unwrap());
+
         let req_ctx = ReqContext::new(
             ReqTag::select,
             kvrpcpb::Context::default(),
@@ -599,43 +604,6 @@ mod tests {
         tracker.on_scheduled();
         tracker.on_snapshot_finished();
         tracker.on_begin_all_items();
-        tracker
-    }
-
-    #[test]
-    fn test_unary_tracker_finishes_each_poll() {
-        use futures::{FutureExt, future::pending};
-
-        set_tls_engine(TestEngineBuilder::new().build().unwrap());
-        // Dropping a suspended request must leave the last poll accounted for.
-        let mut cancelled = started_tracker();
-        assert!(
-            track(pending::<()>(), &mut cancelled)
-                .now_or_never()
-                .is_none()
-        );
-        assert!(matches!(
-            cancelled.current_stage,
-            super::TrackerState::ItemFinished(_)
-        ));
-        drop(cancelled);
-
-        let mut tracker = started_tracker();
-        block_on(track(TwoPollFuture { first_poll: true }, &mut tracker));
-        assert!(matches!(
-            tracker.current_stage,
-            super::TrackerState::ItemFinished(_)
-        ));
-        assert!(tracker.total_process_time > tracker.item_process_time);
-        tracker.on_finish_all_items();
-        drop(tracker);
-        unsafe { destroy_tls_engine::<RocksEngine>() };
-    }
-
-    #[test]
-    fn test_streaming_item_process_time_spans_multiple_polls() {
-        set_tls_engine(TestEngineBuilder::new().build().unwrap());
-        let mut tracker = started_tracker();
         tracker.on_begin_item();
 
         block_on(track(
