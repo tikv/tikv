@@ -20,11 +20,12 @@ use crate::storage::{
         Error as MvccError, ErrorInner as MvccErrorInner, MvccTxn, ReleasedLock, SnapshotReader,
     },
     txn::{
-        Error, Result, acquire_pessimistic_lock,
+        Error, Result,
+        actions::acquire_pessimistic_lock::acquire_pessimistic_lock_with_lock_state,
         commands::{
-            Command, CommandExt, ReleasedLocks, ResponsePolicy, TypedCommand, WriteCommand,
-            WriteContext, WriteResult, WriteResultLockInfo,
-            acquire_pessimistic_lock::make_write_data,
+            Command, CommandExt, ReleasedLocks, TypedCommand, WriteCommand, WriteContext,
+            WriteResult, WriteResultLockInfo,
+            acquire_pessimistic_lock::{make_write_data, pessimistic_lock_response_policy},
         },
     },
     types::{PessimisticLockParameters, PessimisticLockResults},
@@ -139,7 +140,7 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLockR
             let txn = txn.as_mut().unwrap();
             let reader = reader.as_mut().unwrap();
 
-            match acquire_pessimistic_lock(
+            match acquire_pessimistic_lock_with_lock_state(
                 txn,
                 reader,
                 key.clone(),
@@ -154,10 +155,25 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLockR
                 params.lock_only_if_exists,
                 true,
                 false,
+                params.is_shared_lock_upgrade,
+                false,
             ) {
-                Ok((key_res, old_value)) => {
+                Ok((key_res, old_value, key_locked)) => {
+                    // When `lock_only_if_exists` succeeds on an absent, unlocked row
+                    // without acquiring a lock, no future unlock will wake the
+                    // remaining waiters on this key. Pass the wakeup along now without
+                    // firing on duplicate-X re-locks where the key remains locked.
+                    if !key_locked {
+                        released_locks.push(Some(ReleasedLock::new(
+                            TimeStamp::zero(),
+                            TimeStamp::zero(),
+                            key.clone(),
+                            true,
+                        )));
+                    } else {
+                        new_locked_keys.push((params.start_ts, key.clone()));
+                    }
                     res.push(key_res);
-                    new_locked_keys.push((params.start_ts, key.clone()));
 
                     insert_old_value_if_resolved(
                         &mut old_values,
@@ -226,6 +242,7 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLockR
         }
 
         let pr = ProcessResult::PessimisticLockRes { res: Ok(res) };
+        let response_policy = pessimistic_lock_response_policy(&modifies);
         let to_be_write = make_write_data(modifies, old_values);
 
         Ok(WriteResult {
@@ -236,8 +253,9 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLockR
             lock_info: encountered_locks,
             released_locks,
             new_acquired_locks,
+            shared_lock_upgrade_hints: vec![],
             lock_guards: vec![],
-            response_policy: ResponsePolicy::OnProposed,
+            response_policy,
             known_txn_status: vec![],
         })
     }
@@ -323,6 +341,7 @@ mod tests {
             .process_write(
                 snapshot,
                 WriteContext {
+                    lock_wait_queues: None,
                     lock_mgr: &MockLockManager::new(),
                     concurrency_manager: cm,
                     extra_op: Default::default(),
@@ -382,6 +401,7 @@ mod tests {
             is_first_lock: false,
             lock_only_if_exists: false,
             allow_lock_with_conflict: true,
+            is_shared_lock_upgrade: false,
         };
 
         let key = Key::from_raw(key);
@@ -396,6 +416,8 @@ mod tests {
             parameters,
             should_not_exist: false,
             is_shared_lock: false,
+            is_lock_upgrade: false,
+            upgrade_reservations: Vec::new(),
             lock_wait_token: token,
             legacy_wake_up_index: Some(0),
             req_states,

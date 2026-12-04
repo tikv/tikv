@@ -92,6 +92,8 @@ pub struct LockManagerConfigManager {
     pub pipelined: Arc<AtomicBool>,
     pub in_memory: Arc<AtomicBool>,
     pub wake_up_delay_duration_ms: Arc<AtomicU64>,
+    pub wait_for_lock_timeout_ms: Arc<AtomicU64>,
+    wait_for_lock_timeout: ReadableDuration,
     pub in_memory_peer_size_limit: Arc<AtomicU64>,
     pub in_memory_instance_size_limit: Arc<AtomicU64>,
 }
@@ -103,6 +105,8 @@ impl LockManagerConfigManager {
         pipelined: Arc<AtomicBool>,
         in_memory: Arc<AtomicBool>,
         wake_up_delay_duration_ms: Arc<AtomicU64>,
+        wait_for_lock_timeout_ms: Arc<AtomicU64>,
+        wait_for_lock_timeout: ReadableDuration,
         in_memory_peer_size_limit: Arc<AtomicU64>,
         in_memory_instance_size_limit: Arc<AtomicU64>,
     ) -> Self {
@@ -112,6 +116,8 @@ impl LockManagerConfigManager {
             pipelined,
             in_memory,
             wake_up_delay_duration_ms,
+            wait_for_lock_timeout_ms,
+            wait_for_lock_timeout,
             in_memory_peer_size_limit,
             in_memory_instance_size_limit,
         }
@@ -120,9 +126,22 @@ impl LockManagerConfigManager {
 
 impl ConfigManager for LockManagerConfigManager {
     fn dispatch(&mut self, mut change: ConfigChange) -> Result<(), Box<dyn Error>> {
-        if let Some(p) = change.remove("wait_for_lock_timeout").map(Into::into) {
-            self.waiter_mgr_scheduler.change_config(Some(p));
-            self.detector_scheduler.change_ttl(p.into());
+        if let Some(p) = change
+            .remove("wait_for_lock_timeout")
+            .map(ReadableDuration::from)
+        {
+            self.wait_for_lock_timeout_ms
+                .store(p.as_millis(), Ordering::Relaxed);
+            let old_timeout = std::mem::replace(&mut self.wait_for_lock_timeout, p);
+            if p.0 > old_timeout.0 {
+                // Raise DetectTable's TTL before WaiterManager starts publishing
+                // longer cached coverage bounds.
+                self.detector_scheduler.change_ttl(p.into());
+                self.waiter_mgr_scheduler.change_config(Some(p));
+            } else {
+                self.waiter_mgr_scheduler.change_config(Some(p));
+                self.detector_scheduler.change_ttl(p.into());
+            }
         }
         if let Some(p) = change
             .remove("wake_up_delay_duration")

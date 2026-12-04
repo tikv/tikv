@@ -243,6 +243,22 @@ Start triage with:
 - status-server control operations not reaching real runtime owners
 - GC compaction behavior drifting from MVCC rules
 
+Shared-lock waits report a dependency on each other blocking holder. A pending
+upgrade retains its own shared member; exclude that transaction when detecting,
+cleaning, and displaying wait edges. `WaitTable` owns edge reference counts
+(`(key_hash, waiter_ts, blocker_ts)`) and emits delta `Detect` / `CleanUpWaitFor`
+updates on shared-lock changes (cleaning up idempotently on the final `1 -> 0`
+reference, reissuing `Detect` only when an actively waiting duplicate survivor
+remains after a deadlock response, clamping/renewing active edges when
+`wait-for-lock-timeout` shrinks, and invalidating cached TTL coverage via
+`DetectorReset` on detector reset, leader reconnect, or dropped `Detect`
+requests; `deadlock::Inner.generation` causes pre-reset incoming leader RPC
+streams to fail on their next message, triggering follower reconnect and
+`DetectorReset`). Background periodic renewal, cross-node heterogeneous TTL
+sync, cross-store cleanup after data-region transfer, and mid-reset
+interleavings remain best-effort and fall back to lock-wait timeout/retry,
+matching exclusive-lock semantics.
+
 ## Reading Map And Companion Docs
 
 Suggested reading order:

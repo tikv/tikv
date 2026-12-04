@@ -12,8 +12,9 @@ use std::{
 use collections::{HashMap, HashSet};
 use kvproto::{kvrpcpb::LockInfo, metapb::RegionEpoch};
 use parking_lot::Mutex;
+use tikv_util::Either;
 use tracker::TrackerToken;
-use txn_types::{Key, TimeStamp};
+use txn_types::{Key, LockInfoExt, TimeStamp};
 
 pub use crate::storage::lock_manager::lock_wait_context::CancellationCallback;
 use crate::{
@@ -43,6 +44,7 @@ pub struct DiagnosticContext {
     /// same statement) Currently it is the encoded SQL digest if the client
     /// is TiDB
     pub resource_group_tag: Vec<u8>,
+    pub requested_lock_mode: kvproto::deadlock::RequestedLockMode,
     /// The tracker is used to track and collect the lock wait details.
     pub tracker: TrackerToken,
 }
@@ -96,8 +98,26 @@ impl From<u64> for WaitTimeout {
 pub struct KeyLockWaitInfo {
     pub key: Key,
     pub lock_digest: LockDigest,
-    pub lock_info: LockInfo,
+    pub lock_info: Arc<LockInfo>,
     pub allow_lock_with_conflict: bool,
+}
+
+impl KeyLockWaitInfo {
+    /// A shared wrapper has no owning transaction of its own. An upgrader
+    /// keeps its member, so that member is never an edge in the wait graph.
+    pub fn blocking_txns(&self, waiter: TimeStamp) -> impl Iterator<Item = TimeStamp> + '_ {
+        if self.lock_info.is_shared_lock() {
+            Either::Left(
+                self.lock_info
+                    .get_shared_lock_infos()
+                    .iter()
+                    .map(|holder| TimeStamp::new(holder.lock_version))
+                    .filter(move |ts| *ts != waiter),
+            )
+        } else {
+            Either::Right(std::iter::once(self.lock_digest.ts))
+        }
+    }
 }
 
 /// Uniquely identifies a lock-waiting request in a `LockManager`.
@@ -165,12 +185,19 @@ pub trait LockManager: Clone + Send + Sync + 'static {
     }
 
     fn dump_wait_for_entries(&self, cb: waiter_manager::Callback);
+
+    /// Returns the server's configured `wait-for-lock-timeout` ceiling in
+    /// milliseconds, if known.
+    fn wait_for_lock_timeout_ms(&self) -> Option<u64> {
+        None
+    }
 }
 
 // For test
 #[derive(Clone)]
 pub struct MockLockManager {
     allocated_token: Arc<AtomicU64>,
+    wait_for_lock_timeout_ms: Arc<AtomicU64>,
     waiters: Arc<Mutex<HashMap<LockWaitToken, (KeyLockWaitInfo, CancellationCallback)>>>,
 }
 
@@ -178,8 +205,14 @@ impl MockLockManager {
     pub fn new() -> Self {
         Self {
             allocated_token: Arc::new(AtomicU64::new(1)),
+            wait_for_lock_timeout_ms: Arc::new(AtomicU64::new(0)),
             waiters: Arc::new(Mutex::new(HashMap::default())),
         }
+    }
+
+    pub fn set_wait_for_lock_timeout_ms(&self, timeout_ms: u64) {
+        self.wait_for_lock_timeout_ms
+            .store(timeout_ms, Ordering::Relaxed);
     }
 }
 
@@ -220,20 +253,29 @@ impl LockManager for MockLockManager {
     fn dump_wait_for_entries(&self, cb: Callback) {
         cb(vec![])
     }
+
+    fn wait_for_lock_timeout_ms(&self) -> Option<u64> {
+        let ms = self.wait_for_lock_timeout_ms.load(Ordering::Relaxed);
+        (ms != 0).then_some(ms)
+    }
 }
 
 impl MockLockManager {
     pub fn simulate_timeout_all(&self) {
         let mut map = self.waiters.lock();
         for (_, (wait_info, cancel_callback)) in map.drain() {
-            let error = MvccError::from(MvccErrorInner::KeyIsLocked(wait_info.lock_info));
+            let error = MvccError::from(MvccErrorInner::KeyIsLocked(Arc::unwrap_or_clone(
+                wait_info.lock_info,
+            )));
             cancel_callback(StorageError::from(TxnError::from(error)));
         }
     }
 
     pub fn simulate_timeout(&self, token: LockWaitToken) {
         if let Some((wait_info, cancel_callback)) = self.waiters.lock().remove(&token) {
-            let error = MvccError::from(MvccErrorInner::KeyIsLocked(wait_info.lock_info));
+            let error = MvccError::from(MvccErrorInner::KeyIsLocked(Arc::unwrap_or_clone(
+                wait_info.lock_info,
+            )));
             cancel_callback(StorageError::from(TxnError::from(error)));
         }
     }

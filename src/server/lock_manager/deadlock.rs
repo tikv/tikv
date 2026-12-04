@@ -29,6 +29,7 @@ use raftstore::{
     store::util::is_region_initialized,
 };
 use security::SecurityManager;
+use smallvec::SmallVec;
 use tikv_util::{
     Either,
     future::paired_future_callback,
@@ -36,7 +37,7 @@ use tikv_util::{
     worker::{FutureRunnable, FutureScheduler, Stopped},
 };
 use tokio::task::spawn_local;
-use txn_types::{LockInfoExt, TimeStamp};
+use txn_types::TimeStamp;
 
 use super::{
     Error, Result,
@@ -47,16 +48,16 @@ use super::{
 };
 use crate::{
     server::resolve::StoreAddrResolver,
-    storage::lock_manager::{DiagnosticContext, KeyLockWaitInfo, LockDigest},
+    storage::lock_manager::{DiagnosticContext, LockDigest},
 };
 
 /// `Locks` is a set of locks belonging to one transaction.
 struct Locks {
     ts: TimeStamp,
-    // (hash, key)
+    // (hash, key, requested mode)
     // The `key` is recorded as diagnostic information. There may be multiple keys with the same
     // hash, but it should be enough if we record only one of them.
-    keys: Vec<(u64, Vec<u8>)>,
+    keys: Vec<(u64, Vec<u8>, RequestedLockMode)>,
     resource_group_tag: Vec<u8>,
     last_detect_time: Instant,
 }
@@ -69,26 +70,29 @@ impl Locks {
         key: Vec<u8>,
         resource_group_tag: Vec<u8>,
         last_detect_time: Instant,
+        mode: RequestedLockMode,
     ) -> Self {
         Self {
             ts,
-            keys: vec![(hash, key)],
+            keys: vec![(hash, key, mode)],
             resource_group_tag,
             last_detect_time,
         }
     }
 
     /// Pushes the `hash` if not exist and updates `last_detect_time`.
-    fn push(&mut self, lock_hash: u64, key: Vec<u8>, now: Instant) {
-        if !self.keys.iter().any(|(hash, _)| *hash == lock_hash) {
-            self.keys.push((lock_hash, key))
+    fn push(&mut self, lock_hash: u64, key: Vec<u8>, now: Instant, mode: RequestedLockMode) {
+        if let Some(entry) = self.keys.iter_mut().find(|(hash, ..)| *hash == lock_hash) {
+            entry.2 = mode;
+        } else {
+            self.keys.push((lock_hash, key, mode));
         }
         self.last_detect_time = now
     }
 
     /// Removes the `lock_hash` and returns true if the `Locks` is empty.
     fn remove(&mut self, lock_hash: u64) -> bool {
-        if let Some(idx) = self.keys.iter().position(|(hash, _)| *hash == lock_hash) {
+        if let Some(idx) = self.keys.iter().position(|(hash, ..)| *hash == lock_hash) {
             self.keys.remove(idx);
         }
         self.keys.is_empty()
@@ -106,6 +110,7 @@ impl Locks {
         entry.set_wait_for_txn(self.ts.into_inner());
         entry.set_key_hash(self.keys[0].0);
         entry.set_key(self.keys[0].1.clone());
+        entry.set_requested_lock_mode(self.keys[0].2);
         entry.set_resource_group_tag(self.resource_group_tag.clone());
         entry
     }
@@ -155,6 +160,25 @@ impl DetectTable {
         lock_key: &[u8],
         resource_group_tag: &[u8],
     ) -> Option<(u64, Vec<WaitForEntry>)> {
+        self.detect_with_mode(
+            txn_ts,
+            lock_ts,
+            lock_hash,
+            lock_key,
+            resource_group_tag,
+            RequestedLockMode::Unknown,
+        )
+    }
+
+    fn detect_with_mode(
+        &mut self,
+        txn_ts: TimeStamp,
+        lock_ts: TimeStamp,
+        lock_hash: u64,
+        lock_key: &[u8],
+        resource_group_tag: &[u8],
+        mode: RequestedLockMode,
+    ) -> Option<(u64, Vec<WaitForEntry>)> {
         let _timer = DETECT_DURATION_HISTOGRAM.start_coarse_timer();
         TASK_COUNTER_METRICS.detect.inc();
 
@@ -163,7 +187,14 @@ impl DetectTable {
 
         // If `txn_ts` is waiting for `lock_ts`, it won't cause deadlock.
         // The `resource_group_tag` will be consumed if it's successfully registered.
-        if self.register_if_existed(txn_ts, lock_ts, lock_hash, lock_key, resource_group_tag) {
+        if self.register_if_existed(
+            txn_ts,
+            lock_ts,
+            lock_hash,
+            lock_key,
+            resource_group_tag,
+            mode,
+        ) {
             return None;
         }
 
@@ -171,7 +202,14 @@ impl DetectTable {
             ERROR_COUNTER_METRICS.deadlock.inc();
             return Some((deadlock_key_hash, wait_chain));
         }
-        self.register(txn_ts, lock_ts, lock_hash, lock_key, resource_group_tag);
+        self.register(
+            txn_ts,
+            lock_ts,
+            lock_hash,
+            lock_key,
+            resource_group_tag,
+            mode,
+        );
         None
     }
 
@@ -275,10 +313,11 @@ impl DetectTable {
         lock_hash: u64,
         key: &[u8],
         resource_group_tag: &[u8],
+        mode: RequestedLockMode,
     ) -> bool {
         if let Some(wait_for) = self.wait_for_map.get_mut(&txn_ts) {
             if let Some(locks) = wait_for.get_mut(&lock_ts) {
-                locks.push(lock_hash, key.to_vec(), self.now);
+                locks.push(lock_hash, key.to_vec(), self.now, mode);
                 locks.resource_group_tag = resource_group_tag.to_vec();
                 return true;
             }
@@ -295,6 +334,7 @@ impl DetectTable {
         lock_hash: u64,
         key: &[u8],
         resource_group_tag: &[u8],
+        mode: RequestedLockMode,
     ) {
         let wait_for = self.wait_for_map.entry(txn_ts).or_default();
         assert!(!wait_for.contains_key(&lock_ts));
@@ -304,6 +344,7 @@ impl DetectTable {
             key.to_vec(),
             resource_group_tag.to_vec(),
             self.now,
+            mode,
         );
         wait_for.insert(locks.ts, locks);
     }
@@ -332,6 +373,10 @@ impl DetectTable {
     /// Clears the whole detect table.
     fn clear(&mut self) {
         self.wait_for_map.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.wait_for_map.is_empty()
     }
 
     /// Reset the ttl
@@ -387,12 +432,18 @@ pub enum DetectType {
     CleanUp,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockWaitEdges {
+    pub lock_hash: u64,
+    pub blockers: SmallVec<[TimeStamp; 1]>,
+}
+
 pub enum Task {
     /// The detect request of itself.
     Detect {
         tp: DetectType,
         txn_ts: TimeStamp,
-        wait_info: Option<KeyLockWaitInfo>,
+        edges: Option<LockWaitEdges>,
         // Only valid when `tp == Detect`.
         diag_ctx: DiagnosticContext,
     },
@@ -420,14 +471,11 @@ impl Display for Task {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Task::Detect {
-                tp,
-                txn_ts,
-                wait_info,
-                ..
+                tp, txn_ts, edges, ..
             } => write!(
                 f,
-                "Detect {{ tp: {:?}, txn_ts: {}, wait_info: {:?} }}",
-                tp, txn_ts, wait_info
+                "Detect {{ tp: {:?}, txn_ts: {}, edges: {:?} }}",
+                tp, txn_ts, edges
             ),
             Task::DetectRpc { .. } => write!(f, "Detect Rpc"),
             Task::ChangeRole(role) => write!(f, "ChangeRole {{ role: {:?} }}", role),
@@ -458,26 +506,27 @@ impl Scheduler {
         }
     }
 
-    pub fn detect(
-        &self,
-        txn_ts: TimeStamp,
-        wait_info: KeyLockWaitInfo,
-        diag_ctx: DiagnosticContext,
-    ) {
+    pub fn detect(&self, txn_ts: TimeStamp, edges: LockWaitEdges, diag_ctx: DiagnosticContext) {
+        if edges.blockers.is_empty() {
+            return;
+        }
         // TODO: Support detect many keys in a batch
         self.notify_scheduler(Task::Detect {
             tp: DetectType::Detect,
             txn_ts,
-            wait_info: Some(wait_info),
+            edges: Some(edges),
             diag_ctx,
         });
     }
 
-    pub fn clean_up_wait_for(&self, start_ts: TimeStamp, wait_info: KeyLockWaitInfo) {
+    pub fn clean_up_wait_for(&self, start_ts: TimeStamp, edges: LockWaitEdges) {
+        if edges.blockers.is_empty() {
+            return;
+        }
         self.notify_scheduler(Task::Detect {
             tp: DetectType::CleanUpWaitFor,
             txn_ts: start_ts,
-            wait_info: Some(wait_info),
+            edges: Some(edges),
             diag_ctx: DiagnosticContext::default(),
         });
     }
@@ -486,7 +535,7 @@ impl Scheduler {
         self.notify_scheduler(Task::Detect {
             tp: DetectType::CleanUp,
             txn_ts,
-            wait_info: None,
+            edges: None,
             diag_ctx: DiagnosticContext::default(),
         });
     }
@@ -605,6 +654,9 @@ impl RegionChangeObserver for RoleChangeNotifier {
 struct Inner {
     /// The role of the deadlock detector. Default is `Role::Follower`.
     role: Role,
+    /// Monotonically incremented on every `Detector::reset()` so pre-reset
+    /// incoming gRPC streams fail and force followers to reconnect.
+    generation: u64,
 
     detect_table: DetectTable,
 }
@@ -668,6 +720,7 @@ where
             waiter_mgr_scheduler,
             inner: Rc::new(RefCell::new(Inner {
                 role: Role::Follower,
+                generation: 0,
                 detect_table: DetectTable::new(cfg.wait_for_lock_timeout.into()),
             })),
         }
@@ -681,10 +734,18 @@ where
     /// Resets to the initial state.
     fn reset(&mut self, role: Role) {
         let mut inner = self.inner.borrow_mut();
+        let had_active_state = inner.role == Role::Leader
+            || !inner.detect_table.is_empty()
+            || self.leader_client.is_some()
+            || self.leader_info.is_some();
         inner.detect_table.clear();
         inner.role = role;
+        inner.generation = inner.generation.wrapping_add(1);
         self.leader_client.take();
         self.leader_info.take();
+        if had_active_state {
+            self.waiter_mgr_scheduler.detector_reset();
+        }
     }
 
     /// Refreshes the leader info. Returns true if the leader exists.
@@ -804,6 +865,7 @@ where
         spawn_local(recv.map_err(|_| ()));
 
         self.leader_client = Some(leader_client);
+        self.waiter_mgr_scheduler.detector_reset();
         info!("reconnect leader succeeded"; "leader_id" => leader_id);
     }
 
@@ -816,7 +878,7 @@ where
         &mut self,
         tp: DetectType,
         txn_ts: TimeStamp,
-        wait_info: &Option<KeyLockWaitInfo>,
+        edges: &Option<LockWaitEdges>,
         diag_ctx: DiagnosticContext,
     ) -> bool {
         assert!(!self.is_leader() && self.leader_info.is_some());
@@ -830,16 +892,24 @@ where
                 DetectType::CleanUpWaitFor => DeadlockRequestType::CleanUpWaitFor,
                 DetectType::CleanUp => DeadlockRequestType::CleanUp,
             };
-            let entries = if let Some(wait_info) = wait_info.as_ref() {
-                Either::Left(wait_info.lock_info.iter_locks().map(|l| {
-                    let mut entry = WaitForEntry::default();
-                    entry.set_txn(txn_ts.into_inner());
-                    entry.set_key(diag_ctx.key.clone());
-                    entry.set_resource_group_tag(diag_ctx.resource_group_tag.clone());
-                    entry.set_wait_for_txn(l.lock_version);
-                    entry.set_key_hash(wait_info.lock_digest.hash);
-                    entry
-                }))
+            let entries = if let Some(edges) = edges.as_ref() {
+                Either::Left(
+                    edges
+                        .blockers
+                        .iter()
+                        .copied()
+                        .filter(|blocker| *blocker != txn_ts)
+                        .map(|blocker| {
+                            let mut entry = WaitForEntry::default();
+                            entry.set_txn(txn_ts.into_inner());
+                            entry.set_key(diag_ctx.key.clone());
+                            entry.set_requested_lock_mode(diag_ctx.requested_lock_mode);
+                            entry.set_resource_group_tag(diag_ctx.resource_group_tag.clone());
+                            entry.set_wait_for_txn(blocker.into_inner());
+                            entry.set_key_hash(edges.lock_hash);
+                            entry
+                        }),
+                )
             } else {
                 let mut entry = WaitForEntry::default();
                 entry.set_txn(txn_ts.into_inner());
@@ -866,31 +936,38 @@ where
         &self,
         tp: DetectType,
         txn_ts: TimeStamp,
-        wait_info: Option<KeyLockWaitInfo>,
+        edges: Option<LockWaitEdges>,
         diag_ctx: DiagnosticContext,
     ) {
         let detect_table = &mut self.inner.borrow_mut().detect_table;
         match tp {
             DetectType::Detect => {
-                let wait_info = wait_info.unwrap();
-                for lock_info in wait_info.lock_info.iter_locks() {
-                    if let Some((deadlock_key_hash, mut wait_chain)) = detect_table.detect(
-                        txn_ts,
-                        lock_info.lock_version.into(),
-                        wait_info.lock_digest.hash,
-                        &diag_ctx.key,
-                        &diag_ctx.resource_group_tag,
-                    ) {
+                let edges = edges.unwrap();
+                for blocker in edges.blockers {
+                    if blocker == txn_ts {
+                        continue;
+                    }
+                    if let Some((deadlock_key_hash, mut wait_chain)) = detect_table
+                        .detect_with_mode(
+                            txn_ts,
+                            blocker,
+                            edges.lock_hash,
+                            &diag_ctx.key,
+                            &diag_ctx.resource_group_tag,
+                            diag_ctx.requested_lock_mode,
+                        )
+                    {
                         let mut last_entry = WaitForEntry::default();
                         last_entry.set_txn(txn_ts.into_inner());
-                        last_entry.set_wait_for_txn(lock_info.lock_version);
-                        last_entry.set_key_hash(wait_info.lock_digest.hash);
+                        last_entry.set_wait_for_txn(blocker.into_inner());
+                        last_entry.set_key_hash(edges.lock_hash);
                         last_entry.set_key(diag_ctx.key.clone());
-                        last_entry.set_resource_group_tag(diag_ctx.resource_group_tag);
+                        last_entry.set_requested_lock_mode(diag_ctx.requested_lock_mode);
+                        last_entry.set_resource_group_tag(diag_ctx.resource_group_tag.clone());
                         wait_chain.push(last_entry);
                         let lock = LockDigest {
-                            ts: lock_info.lock_version.into(),
-                            hash: wait_info.lock_digest.hash,
+                            ts: blocker,
+                            hash: edges.lock_hash,
                         };
                         self.waiter_mgr_scheduler.deadlock(
                             txn_ts,
@@ -899,18 +976,20 @@ where
                             deadlock_key_hash,
                             wait_chain,
                         );
-                        break;
                     }
                 }
             }
             DetectType::CleanUpWaitFor => {
-                let wait_info = wait_info.unwrap();
-                for lock_info in wait_info.lock_info.iter_locks() {
+                let edges = edges.unwrap();
+                for blocker in edges.blockers {
+                    if blocker == txn_ts {
+                        continue;
+                    }
                     detect_table.clean_up_wait_for(
                         txn_ts,
                         LockDigest {
-                            ts: lock_info.lock_version.into(),
-                            hash: wait_info.lock_digest.hash,
+                            ts: blocker,
+                            hash: edges.lock_hash,
                         },
                     );
                 }
@@ -924,11 +1003,11 @@ where
         &mut self,
         tp: DetectType,
         txn_ts: TimeStamp,
-        wait_info: Option<KeyLockWaitInfo>,
+        edges: Option<LockWaitEdges>,
         diag_ctx: DiagnosticContext,
     ) {
         if self.is_leader() {
-            self.handle_detect_locally(tp, txn_ts, wait_info, diag_ctx);
+            self.handle_detect_locally(tp, txn_ts, edges, diag_ctx);
         } else {
             for _ in 0..2 {
                 // TODO: If the leader hasn't been elected, it requests Pd for
@@ -938,7 +1017,7 @@ where
                 if self.leader_client.is_none() && !self.refresh_leader_info() {
                     break;
                 }
-                if self.send_request_to_leader(tp, txn_ts, &wait_info, diag_ctx.clone()) {
+                if self.send_request_to_leader(tp, txn_ts, &edges, diag_ctx.clone()) {
                     return;
                 }
                 // Because the client is asynchronous, it won't be closed until
@@ -948,8 +1027,11 @@ where
             // If a request which causes deadlock is dropped, it leads to the waiter
             // timeout. TiDB will retry to acquire the lock and detect deadlock
             // again.
-            warn!("detect request dropped"; "tp" => ?tp, "txn_ts" => txn_ts, "wait_info" => ?wait_info);
+            warn!("detect request dropped"; "tp" => ?tp, "txn_ts" => txn_ts, "edges" => ?edges);
             ERROR_COUNTER_METRICS.dropped.inc();
+            if matches!(tp, DetectType::Detect) {
+                self.waiter_mgr_scheduler.detector_reset();
+            }
         }
     }
 
@@ -970,11 +1052,12 @@ where
             return;
         }
 
+        let stream_generation = self.inner.borrow().generation;
         let inner = Rc::clone(&self.inner);
         let mut s = stream.map_err(Error::Grpc).try_filter_map(move |mut req| {
-            // It's possible the leader changes after registering this handler.
+            // It's possible the leader changes or resets after registering this handler.
             let mut inner = inner.borrow_mut();
-            if inner.role != Role::Leader {
+            if inner.role != Role::Leader || inner.generation != stream_generation {
                 ERROR_COUNTER_METRICS.not_leader.inc();
                 return future::ready(Err(Error::Other(box_err!("leader changed"))));
             }
@@ -989,12 +1072,13 @@ where
             let detect_table = &mut inner.detect_table;
             let res = match req.get_tp() {
                 DeadlockRequestType::Detect => {
-                    if let Some((deadlock_key_hash, wait_chain)) = detect_table.detect(
+                    if let Some((deadlock_key_hash, wait_chain)) = detect_table.detect_with_mode(
                         txn.into(),
                         wait_for_txn.into(),
                         *key_hash,
                         key,
                         resource_group_tag,
+                        req.get_entry().get_requested_lock_mode(),
                     ) {
                         let mut resp = DeadlockResponse::default();
                         resp.set_entry(req.take_entry());
@@ -1054,10 +1138,10 @@ where
             Task::Detect {
                 tp,
                 txn_ts,
-                wait_info,
+                edges,
                 diag_ctx,
             } => {
-                self.handle_detect(tp, txn_ts, wait_info, diag_ctx);
+                self.handle_detect(tp, txn_ts, edges, diag_ctx);
             }
             Task::DetectRpc { stream, sink } => {
                 self.handle_detect_rpc(stream, sink);
@@ -1371,6 +1455,39 @@ pub mod tests {
     }
 
     #[test]
+    fn test_deadlock_chain_retains_requested_upgrade_mode() {
+        let mut table = DetectTable::new(Duration::from_secs(10));
+        assert!(
+            table
+                .detect_with_mode(
+                    10.into(),
+                    20.into(),
+                    4,
+                    b"a",
+                    &[],
+                    RequestedLockMode::Upgrade
+                )
+                .is_none()
+        );
+        let (_, chain) = table
+            .detect_with_mode(
+                20.into(),
+                10.into(),
+                5,
+                b"b",
+                &[],
+                RequestedLockMode::Shared,
+            )
+            .unwrap();
+        assert_eq!(chain.len(), 1);
+        assert_eq!(
+            chain[0].get_requested_lock_mode(),
+            RequestedLockMode::Upgrade
+        );
+        assert_eq!(chain[0].get_key(), b"a");
+    }
+
+    #[test]
     fn test_deadlock_generating_wait_chain() {
         #[derive(Clone, Copy, Debug, PartialEq)]
         struct Edge<'a> {
@@ -1607,5 +1724,151 @@ pub mod tests {
         }
 
         worker.stop();
+    }
+
+    #[test]
+    fn test_reset_coalesces_empty_follower_and_closes_stale_rpc_stream() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use grpcio::{ChannelBuilder, EnvBuilder, ServerBuilder};
+
+        struct ResetCounter {
+            resets: Arc<AtomicUsize>,
+        }
+
+        impl FutureRunnable<super::super::waiter_manager::Task> for ResetCounter {
+            fn run(&mut self, task: super::super::waiter_manager::Task) {
+                match task {
+                    super::super::waiter_manager::Task::DetectorReset => {
+                        self.resets.fetch_add(1, Ordering::SeqCst);
+                    }
+                    super::super::waiter_manager::Task::Validate(f) => {
+                        f(tikv_util::config::ReadableDuration::millis(0));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let resets = Arc::new(AtomicUsize::new(0));
+        let mut wm_worker = FutureWorker::new("test-reset-counter");
+        let wm_scheduler = WaiterMgrScheduler::new(wm_worker.scheduler());
+        wm_worker
+            .start(ResetCounter {
+                resets: resets.clone(),
+            })
+            .unwrap();
+
+        let mut detector_worker = FutureWorker::new("test-deadlock-gen");
+        let detector_runner = Detector::new(
+            1,
+            Arc::new(MockPdClient {}),
+            resolve::MockStoreAddrResolver::default(),
+            Arc::new(SecurityManager::new(&SecurityConfig::default()).unwrap()),
+            wm_scheduler.clone(),
+            &Config::default(),
+        );
+        let detector_scheduler = Scheduler::new(detector_worker.scheduler());
+        detector_worker.start(detector_runner).unwrap();
+
+        let flush = || {
+            let (tx1, rx1) = std::sync::mpsc::channel();
+            detector_scheduler.validate(Box::new(move |_| tx1.send(()).unwrap()));
+            rx1.recv().unwrap();
+            let (tx2, rx2) = std::sync::mpsc::channel();
+            wm_scheduler.validate(Box::new(move |_| tx2.send(()).unwrap()));
+            rx2.recv().unwrap();
+        };
+
+        // Repeated Follower resets on an already-idle Follower must NOT spam
+        // DetectorReset.
+        for _ in 0..5 {
+            detector_scheduler.change_role(Role::Follower);
+        }
+        flush();
+        assert_eq!(resets.load(Ordering::SeqCst), 0);
+
+        // Become Leader and expose real DeadlockService over gRPC.
+        detector_scheduler.change_role(Role::Leader);
+        flush();
+        assert_eq!(resets.load(Ordering::SeqCst), 0);
+
+        let env = Arc::new(EnvBuilder::new().cq_count(1).build());
+        let service = create_deadlock(Service::new(
+            wm_scheduler.clone(),
+            detector_scheduler.clone(),
+        ));
+        let mut server = ServerBuilder::new(env.clone())
+            .register_service(service)
+            .bind("127.0.0.1", 0)
+            .build()
+            .unwrap();
+        server.start();
+        let (_, port) = server.bind_addrs().next().unwrap();
+        let addr = format!("127.0.0.1:{}", port);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+
+        let channel = ChannelBuilder::new(env).connect(&addr);
+        let client = DeadlockClient::new(channel);
+        let (mut sink, mut receiver) = client.detect().unwrap();
+
+        // Establish the pre-reset stream with a deterministically acknowledged
+        // 2-txn cycle (10 -> 20, 20 -> 10) so Service::detect -> handle_detect_rpc
+        // has definitely captured the pre-reset stream_generation before reset.
+        let make_detect_req = |txn, wait_for_txn, key_hash| {
+            let mut req = DeadlockRequest::default();
+            req.set_tp(DeadlockRequestType::Detect);
+            let mut entry = WaitForEntry::default();
+            entry.set_txn(txn);
+            entry.set_wait_for_txn(wait_for_txn);
+            entry.set_key_hash(key_hash);
+            req.set_entry(entry);
+            req
+        };
+        rt.block_on(async {
+            sink.send((make_detect_req(10, 20, 1), WriteFlags::default()))
+                .await
+                .unwrap();
+            sink.send((make_detect_req(20, 10, 2), WriteFlags::default()))
+                .await
+                .unwrap();
+            let ack = tokio::time::timeout(Duration::from_secs(5), receiver.try_next())
+                .await
+                .expect("timed out waiting for pre-reset deadlock ack");
+            let resp = ack
+                .expect("pre-reset stream errored before ack")
+                .expect("pre-reset stream closed before ack");
+            assert_eq!(resp.get_entry().get_txn(), 20);
+        });
+
+        // Leader -> Leader reset (e.g. ChangePeer) clears DetectTable, bumps
+        // generation, and emits DetectorReset.
+        detector_scheduler.change_role(Role::Leader);
+        flush();
+        assert_eq!(resets.load(Ordering::SeqCst), 1);
+
+        // Sending another request on the pre-reset stream must fail/close the
+        // stream promptly (bounded by timeout so CI cannot hang).
+        rt.block_on(async {
+            let _ = sink
+                .send((make_detect_req(10, 30, 1), WriteFlags::default()))
+                .await;
+            let recv_res = tokio::time::timeout(Duration::from_secs(5), receiver.try_next())
+                .await
+                .expect("timed out waiting for pre-reset RPC stream to close");
+            assert!(
+                matches!(recv_res, Ok(None) | Err(_)),
+                "pre-reset RPC stream must close after leader reset, got {:?}",
+                recv_res
+            );
+        });
+
+        let _ = block_on(server.shutdown());
+        detector_worker.stop().unwrap().join().unwrap();
+        wm_worker.stop().unwrap().join().unwrap();
     }
 }

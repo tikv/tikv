@@ -1,5 +1,6 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
+use engine_traits::CF_LOCK;
 use tikv_util::Either;
 use txn_types::{Key, Lock, LockType, SharedLocks, TimeStamp, Write, WriteType};
 
@@ -8,11 +9,15 @@ use crate::storage::{
     mvcc::{self, MAX_TXN_WRITE_SIZE, MvccReader, MvccTxn, SnapshotReader},
     txn::{
         self, Result as TxnResult,
-        actions::check_txn_status::{rollback_lock, rollback_shared_lock},
+        actions::check_txn_status::{rollback_lock, rollback_shared_member_record},
     },
 };
 
 pub const FLASHBACK_BATCH_SIZE: usize = 256 + 1 /* To store the next key for multiple batches */;
+
+// Conservative protobuf framing overhead per `CF_WRITE` modify in
+// `RaftCmdRequest`.
+const SHARED_ROLLBACK_PER_MODIFY_OVERHEAD: usize = 32;
 
 pub fn flashback_to_version_read_lock(
     reader: &mut MvccReader<impl Snapshot>,
@@ -66,10 +71,9 @@ pub fn flashback_to_version_read_write(
 // `CF_LOCK`.
 pub fn rollback_locks(
     txn: &mut MvccTxn,
-    snapshot: impl Snapshot,
+    reader: &mut SnapshotReader<impl Snapshot>,
     key_locks: Vec<(Key, Either<Lock, SharedLocks>)>,
 ) -> TxnResult<Option<Key>> {
-    let mut reader = SnapshotReader::new(txn.start_ts, snapshot, false);
     for (key, lock_or_shared) in key_locks {
         if txn.write_size() >= MAX_TXN_WRITE_SIZE {
             return Ok(Some(key));
@@ -80,32 +84,112 @@ pub fn rollback_locks(
                 reader.start_ts = lock.ts;
                 rollback_lock(
                     txn,
-                    &mut reader,
+                    reader,
                     key.clone(),
                     &lock,
                     lock.is_pessimistic_txn(),
                     true,
                 )?;
             }
-            Either::Right(mut shared_locks) => {
-                // The `shared_locks` is built from read phase and only contains sub-locks
-                // to be rolled back (lock.ts != flashback_start_ts). Since
-                // flashback itself doesn't acquire shared locks, all sub-locks shall be
-                // rolled back in this step.
-                let timestamps: Vec<_> = shared_locks.iter_ts().cloned().collect();
-                for lock_ts in timestamps {
-                    reader.start_ts = lock_ts;
-                    rollback_shared_lock(
-                        txn,
-                        &mut reader,
-                        key.clone(),
-                        shared_locks.clone(),
-                        lock_ts,
-                        true,
-                    )?;
-                    // Synchronize local state so subsequent iterations pass the correct
-                    // shared_locks (with already-processed locks removed).
-                    let _ = shared_locks.remove_lock(&lock_ts);
+            Either::Right(batch) => {
+                // ScanLock paginates by member count. A batch can contain only
+                // a prefix of the holders on this key. Read the full wrapper
+                // under the write latch and keep members not in this batch.
+                let Some(Either::Right(mut holders)) = reader.load_lock(&key)? else {
+                    continue;
+                };
+                // Upper-bound slack per removed member in `estimated_encoded_size`
+                // (`MAX_VAR_I64_LEN - 1`).
+                const SEGMENT_BOUND_SLACK: usize = 9;
+
+                let initial_wrapper_size = holders.estimated_encoded_size();
+                let mut wrapper_size = initial_wrapper_size;
+                let key_size = CF_LOCK.len() + key.as_encoded().len();
+                let key_start_modifies = txn.modifies.len();
+                let mut removed_count = 0usize;
+                let mut write_only = false;
+
+                // Sort member timestamps so two-phase passes revisit the exact
+                // same prefix whose rollback records were persisted earlier.
+                let mut batch_ts: Vec<TimeStamp> = batch.iter_ts().copied().collect();
+                batch_ts.sort_unstable();
+
+                for ts in batch_ts {
+                    let Some((lock, member_size)) = holders
+                        .get_lock_with_size_bound(&ts)
+                        .map_err(mvcc::Error::from)?
+                    else {
+                        continue;
+                    };
+                    reader.start_ts = ts;
+                    // This helper only appends write CF modifications. Keep the previous
+                    // boundary so we can retry this member in the next Raft command.
+                    let previous_size = txn.write_size();
+                    let previous_modifies = txn.modifies.len();
+                    rollback_shared_member_record(txn, reader, &key, &lock, true, true)?;
+                    let write_wire_size =
+                        txn.write_size() + txn.modifies.len() * SHARED_ROLLBACK_PER_MODIFY_OVERHEAD;
+                    if write_only {
+                        if write_wire_size > MAX_TXN_WRITE_SIZE {
+                            txn.modifies.truncate(previous_modifies);
+                            txn.write_size = previous_size;
+                            return Ok(Some(key));
+                        }
+                        continue;
+                    }
+
+                    let next_wrapper_size = wrapper_size - member_size;
+                    let remaining_size = if holders.len() == 1 {
+                        0
+                    } else {
+                        next_wrapper_size
+                    };
+                    let size = txn.write_size() + key_size + remaining_size;
+                    let fits_in_write_budget = size <= MAX_TXN_WRITE_SIZE;
+                    let slack_count = removed_count + 1 + usize::from(remaining_size == 0);
+                    let shrinks_oversized_wrapper = key_start_modifies == 0
+                        && txn.write_size() <= MAX_TXN_WRITE_SIZE
+                        && write_wire_size
+                            <= (initial_wrapper_size - remaining_size)
+                                .saturating_sub(slack_count * SEGMENT_BOUND_SLACK);
+
+                    if !fits_in_write_budget && !shrinks_oversized_wrapper {
+                        if previous_modifies != 0 || removed_count > 0 {
+                            txn.modifies.truncate(previous_modifies);
+                            txn.write_size = previous_size;
+                            if removed_count > 0 {
+                                txn.put_remaining_shared_locks(key.clone(), holders);
+                            }
+                            return Ok(Some(key));
+                        }
+                        // Even the first member in an empty batch would exceed
+                        // MAX_TXN_WRITE_SIZE and grow past the original lock size.
+                        // Persist only CF_WRITE rollback records in this pass so the
+                        // next pass sees them (0 write bytes) and purely shrinks CF_LOCK.
+                        write_only = true;
+                        if write_wire_size >= MAX_TXN_WRITE_SIZE {
+                            return Ok(Some(key));
+                        }
+                        continue;
+                    }
+
+                    wrapper_size = next_wrapper_size;
+                    holders.discard_lock(&ts);
+                    removed_count += 1;
+                }
+                if write_only {
+                    return Ok(Some(key));
+                }
+                if removed_count == 0 {
+                    continue;
+                }
+                // Only the final wrapper belongs in the Raft command; encoding
+                // every intermediate state would make the batch quadratic.
+                if holders.is_empty() {
+                    txn.unlock_key(key, true, TimeStamp::zero());
+                } else {
+                    txn.put_remaining_shared_locks(key.clone(), holders);
+                    return Ok(Some(key));
                 }
             }
         }
@@ -348,7 +432,10 @@ pub mod tests {
     use super::*;
     use crate::storage::{
         Engine, TestEngineBuilder,
-        mvcc::tests::{must_get, must_get_none, write},
+        mvcc::tests::{
+            must_get, must_get_none, must_get_rollback_protected, must_load_shared_lock,
+            must_unlocked, write,
+        },
         txn::{
             actions::{
                 acquire_pessimistic_lock::tests::must_pessimistic_locked,
@@ -378,7 +465,9 @@ pub mod tests {
                 .unwrap();
         let cm = ConcurrencyManager::new_for_test(TimeStamp::zero());
         let mut txn = MvccTxn::new(start_ts, cm);
-        rollback_locks(&mut txn, snapshot, key_locks).unwrap();
+        let mut reader = SnapshotReader::new(start_ts, snapshot, false);
+        reader.reader.set_allow_in_flashback(true);
+        rollback_locks(&mut txn, &mut reader, key_locks).unwrap();
         let rows = txn.modifies.len();
         write(engine, &ctx, txn.into_modifies());
         rows
@@ -737,6 +826,215 @@ pub mod tests {
     }
 
     #[test]
+    fn test_flashback_preserves_shared_primaries_beyond_scan_limit() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"many-primaries";
+        let count = FLASHBACK_BATCH_SIZE as u64 + 1;
+        for ts in 1..=count {
+            must_acquire_shared_pessimistic_lock(&mut engine, key, key, ts, ts, 1000);
+        }
+        let flashback_ts = count + 1;
+        assert_eq!(
+            must_rollback_lock(&mut engine, key, flashback_ts),
+            FLASHBACK_BATCH_SIZE + 1
+        );
+        assert_eq!(must_load_shared_lock(&mut engine, key).len(), 1);
+        assert_eq!(must_rollback_lock(&mut engine, key, flashback_ts), 2);
+        must_unlocked(&mut engine, key);
+        for ts in 1..=count {
+            must_get_rollback_protected(&mut engine, key, ts, true);
+        }
+    }
+
+    #[test]
+    fn test_flashback_makes_progress_with_an_oversized_shared_wrapper() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = vec![b'p'; 1024];
+        let count = 40;
+        for ts in 1..=count {
+            must_acquire_shared_pessimistic_lock(&mut engine, &key, &key, ts, ts, 1000);
+        }
+        let initial_lock_size = CF_LOCK.len()
+            + Key::from_raw(&key).as_encoded().len()
+            + must_load_shared_lock(&mut engine, &key).to_bytes().len();
+        assert!(initial_lock_size > MAX_TXN_WRITE_SIZE);
+
+        let mut passes = 0;
+        loop {
+            let next_key = Key::from_raw(keys::next_key(&key).as_slice());
+            let k = Key::from_raw(&key);
+            let ctx = Context::default();
+            let snapshot = engine.snapshot(Default::default()).unwrap();
+            let mut scan =
+                MvccReader::new_with_ctx(snapshot.clone(), Some(ScanMode::Forward), &ctx);
+            let key_locks =
+                flashback_to_version_read_lock(&mut scan, k, Some(&next_key), (count + 1).into())
+                    .unwrap();
+            if key_locks.is_empty() {
+                break;
+            }
+            let cm = ConcurrencyManager::new_for_test(TimeStamp::zero());
+            let mut txn = MvccTxn::new((count + 1).into(), cm);
+            let mut reader = SnapshotReader::new((count + 1).into(), snapshot, false);
+            reader.reader.set_allow_in_flashback(true);
+            rollback_locks(&mut txn, &mut reader, key_locks).unwrap();
+            let batch_bytes: usize = txn.modifies.iter().map(|m| m.size()).sum();
+            assert!(
+                batch_bytes <= initial_lock_size,
+                "pass {passes} wrote {batch_bytes} bytes > initial lock {initial_lock_size}"
+            );
+            assert!(!txn.modifies.is_empty());
+            write(&engine, &ctx, txn.into_modifies());
+            passes += 1;
+        }
+        // Two-phase batching should complete in a handful of passes instead of
+        // degrading to 1-by-1 wrapper rewrites.
+        assert!(passes <= 4, "expected few passes, took {passes}");
+        must_unlocked(&mut engine, &key);
+        for ts in 1..=count {
+            must_get_rollback_protected(&mut engine, &key, ts, true);
+        }
+    }
+
+    #[test]
+    fn test_flashback_write_only_pass_accounts_for_per_modify_overhead() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = vec![b'k'; 144];
+        let primary = vec![b'p'; 100];
+        let count = 300u64;
+        let mut shared = SharedLocks::new();
+        for ts in 1..=count {
+            shared
+                .insert_lock(Lock::new(
+                    LockType::Pessimistic,
+                    primary.clone(),
+                    ts.into(),
+                    1000,
+                    None,
+                    ts.into(),
+                    1,
+                    TimeStamp::zero(),
+                    false,
+                ))
+                .unwrap();
+        }
+        let ctx = Context::default();
+        let mut setup_txn = MvccTxn::new(
+            TimeStamp::zero(),
+            ConcurrencyManager::new_for_test(0.into()),
+        );
+        setup_txn.put_shared_locks(Key::from_raw(&key), &shared, false);
+        write(&engine, &ctx, setup_txn.into_modifies());
+
+        let k = Key::from_raw(&key);
+        let next_key = Key::from_raw(keys::next_key(&key).as_slice());
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let mut scan = MvccReader::new_with_ctx(snapshot.clone(), Some(ScanMode::Forward), &ctx);
+        let key_locks = flashback_to_version_read_lock(
+            &mut scan,
+            k.clone(),
+            Some(&next_key),
+            (count + 1).into(),
+        )
+        .unwrap();
+        let mut txn = MvccTxn::new(
+            (count + 1).into(),
+            ConcurrencyManager::new_for_test(0.into()),
+        );
+        let mut reader = SnapshotReader::new((count + 1).into(), snapshot, false);
+        reader.reader.set_allow_in_flashback(true);
+        let next = rollback_locks(&mut txn, &mut reader, key_locks).unwrap();
+        assert_eq!(next, Some(k));
+        assert!(txn.modifies.len() > 100);
+        assert!(
+            txn.write_size() + txn.modifies.len() * SHARED_ROLLBACK_PER_MODIFY_OVERHEAD
+                <= MAX_TXN_WRITE_SIZE
+        );
+        // Write-only pass must leave CF_LOCK untouched so the next pass shrinks it.
+        write(&engine, &ctx, txn.into_modifies());
+        assert_eq!(
+            must_load_shared_lock(&mut engine, &key).len(),
+            count as usize
+        );
+    }
+
+    #[test]
+    fn test_flashback_oversized_shared_wrapper_batches_multiple_members() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"k";
+        let primary = vec![b'p'; 256];
+        let count = FLASHBACK_BATCH_SIZE as u64 + 43;
+        for ts in 1..=count {
+            must_acquire_shared_pessimistic_lock(&mut engine, key, &primary, ts, ts, 1000);
+        }
+        let initial_wrapper = must_load_shared_lock(&mut engine, key);
+        let initial_lock_size = CF_LOCK.len()
+            + Key::from_raw(key).as_encoded().len()
+            + initial_wrapper.to_bytes().len();
+        assert!(initial_lock_size > MAX_TXN_WRITE_SIZE);
+
+        // First pass should remove the entire scan batch in one wrapper rewrite,
+        // rather than stopping after 1 member.
+        let rows = must_rollback_lock(&mut engine, key, count + 1);
+        assert_eq!(rows, FLASHBACK_BATCH_SIZE + 1);
+        assert_eq!(
+            must_load_shared_lock(&mut engine, key).len(),
+            count as usize - FLASHBACK_BATCH_SIZE
+        );
+
+        // Second pass drains the remaining 43 members and deletes CF_LOCK.
+        let rows = must_rollback_lock(&mut engine, key, count + 1);
+        assert!(rows > 43);
+        must_unlocked(&mut engine, key);
+        must_get_rollback_protected(&mut engine, key, count, false);
+    }
+
+    #[test]
+    fn test_flashback_drops_stale_shared_pessimistic_holder_with_commit_record() {
+        use crate::storage::mvcc::tests::must_get_commit_ts;
+
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"stale-shared-key";
+        let stale_ts = TimeStamp::from(1);
+        let commit_ts = TimeStamp::from(2);
+        let total = FLASHBACK_BATCH_SIZE as u64 + 2;
+
+        // Create a shared pessimistic holder that will be in the first scan batch,
+        // along with enough other holders to spill past FLASHBACK_BATCH_SIZE.
+        must_acquire_shared_pessimistic_lock(&mut engine, key, b"other", stale_ts, stale_ts, 100);
+        for ts in 3..=total {
+            must_acquire_shared_pessimistic_lock(&mut engine, key, key, ts, ts, 100);
+        }
+        // Coexisting commit record for the stale shared pessimistic holder, matching
+        // the fixture in commands/check_txn_status.rs.
+        let mut txn = MvccTxn::new(stale_ts, ConcurrencyManager::new_for_test(stale_ts));
+        let record = Write::new(WriteType::Lock, stale_ts, None);
+        txn.put_write(Key::from_raw(key), commit_ts, record.as_ref().to_bytes());
+        write(&engine, &Context::default(), txn.into_modifies());
+
+        let flashback_ts = total + 10;
+        // Pass 1: drops stale_ts without panicking or writing a rollback for it,
+        // rolls back the other members in the first batch, and keeps holders outside
+        // the first batch intact.
+        assert_eq!(
+            must_rollback_lock(&mut engine, key, flashback_ts),
+            (FLASHBACK_BATCH_SIZE - 1) + 1
+        );
+        must_get_commit_ts(&mut engine, key, stale_ts, commit_ts);
+        let remaining = must_load_shared_lock(&mut engine, key);
+        assert_eq!(remaining.len(), 1);
+        assert!(remaining.contains_start_ts(total.into()));
+
+        // Pass 2: finishes the remaining holder and preserves the original commit.
+        assert_eq!(must_rollback_lock(&mut engine, key, flashback_ts), 2);
+        must_unlocked(&mut engine, key);
+        must_get_commit_ts(&mut engine, key, stale_ts, commit_ts);
+        for ts in 3..=total {
+            must_get_rollback_protected(&mut engine, key, ts, true);
+        }
+    }
+
+    #[test]
     fn test_flashback_write_to_version_rollback_shared_locks() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let k = b"k";
@@ -756,13 +1054,8 @@ pub mod tests {
         must_acquire_shared_pessimistic_lock(&mut engine, k, pk2, 35, 35, 3000);
 
         // Flashback to version 17 with start_ts = 40, commit_ts = 45.
-        // This should rollback both shared locks:
-        // - Put 2 rollback records to write CF
-        // - Update shared_locks once (after first rollback, when one lock remains)
-        // - Delete the lock on `k` (after second rollback, when shared_locks becomes
-        //   empty)
-        // Total: 4 modifies
-        assert_eq!(must_rollback_lock(&mut engine, k, 40), 4);
+        // Two rollback records and one deletion of the shared wrapper.
+        assert_eq!(must_rollback_lock(&mut engine, k, 40), 3);
         assert_eq!(
             must_flashback_write_to_version(&mut engine, k, 17, 40, 45),
             1
