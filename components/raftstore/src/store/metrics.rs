@@ -216,6 +216,7 @@ make_static_metric! {
         recovery,
         unsafe_vote,
         step_local_msg,
+        read_index_not_ready,
     }
 
     pub label_enum ProposalType {

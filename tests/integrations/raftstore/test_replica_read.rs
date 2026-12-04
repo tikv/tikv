@@ -5,7 +5,7 @@ use std::{
     mem,
     sync::{
         Arc, Mutex,
-        atomic::AtomicBool,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     thread,
@@ -634,4 +634,403 @@ fn test_replica_read_with_pending_peer() {
 
     let response = block_on_timeout(resp_ch, Duration::from_secs(3)).unwrap();
     assert!(response.get_header().get_error().has_read_index_not_ready());
+}
+
+/// A follower read that reaches a new leader before the leader has committed
+/// in its term must be answered once the leader commits. It used to be
+/// dropped silently by raft-rs, leaving the follower read stuck until the
+/// follower resent it.
+#[test_case(test_raftstore::new_node_cluster)]
+#[test_case(test_raftstore_v2::new_node_cluster)]
+fn test_replica_read_on_new_leader_not_committed_in_term() {
+    let base_tick_ms = 50;
+    let mut cluster = new_cluster(0, 3);
+    // Long election timeout so nobody campaigns while responses are held.
+    configure_for_lease_read(&mut cluster.cfg, Some(base_tick_ms), Some(100));
+    cluster.cfg.raft_store.hibernate_regions = false;
+    // The follower never resends the request, so only the leader keeping it
+    // can get the read answered.
+    cluster.cfg.raft_store.raft_read_index_retry_interval_ticks = 1000;
+
+    let pd_client = Arc::clone(&cluster.pd_client);
+    pd_client.disable_default_operator();
+
+    let r = cluster.run_conf_change();
+    pd_client.must_add_peer(r, new_peer(2, 2));
+    pd_client.must_add_peer(r, new_peer(3, 3));
+    cluster.must_transfer_leader(r, new_peer(1, 1));
+    cluster.must_put(b"k1", b"v1");
+    must_get_equal(&cluster.get_engine(2), b"k1", b"v1");
+    must_get_equal(&cluster.get_engine(3), b"k1", b"v1");
+
+    // Peer 2 will win the election but never see an append response, so the
+    // no-op entry of its term stays uncommitted.
+    let held = Arc::new(Mutex::new(Vec::new()));
+    cluster.sim.wl().add_recv_filter(
+        2,
+        Box::new(
+            RegionPacketFilter::new(r, 2)
+                .direction(Direction::Recv)
+                .reserve_dropped(Arc::clone(&held))
+                .msg_type(MessageType::MsgAppendResponse),
+        ),
+    );
+    cluster.must_transfer_leader(r, new_peer(2, 2));
+    // Let peer 3 learn that peer 2 is the leader.
+    sleep_ms(200);
+
+    // A follower read on peer 3 is forwarded to the new leader. Wait until
+    // the leader has received it.
+    let received = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&received);
+    cluster.sim.wl().add_recv_filter(
+        2,
+        Box::new(
+            RegionPacketFilter::new(r, 2)
+                .direction(Direction::Recv)
+                .msg_type(MessageType::MsgReadIndex)
+                .when(Arc::new(AtomicBool::new(false)))
+                .set_msg_callback(Arc::new(move |_| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                })),
+        ),
+    );
+    let region = cluster.get_region(b"k1");
+    let mut resp = async_read_on_peer(&mut cluster, new_peer(3, 3), region, b"k1", true, true);
+    for _ in 0..250 {
+        if received.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert_eq!(received.load(Ordering::SeqCst), 1);
+    // The leader can't answer it yet.
+    block_on_timeout(resp.as_mut(), Duration::from_millis(200)).unwrap_err();
+
+    // Let the new leader commit in its term.
+    cluster.sim.wl().clear_recv_filters(2);
+    let router = cluster.sim.wl().get_router(2).unwrap();
+    for raft_msg in mem::take::<Vec<_>>(held.lock().unwrap().as_mut()) {
+        #[allow(clippy::useless_conversion)]
+        router.send_raft_message(raft_msg.into()).unwrap();
+    }
+
+    let r = block_on_timeout(resp, Duration::from_secs(5)).unwrap();
+    assert!(!r.get_header().has_error(), "{:?}", r);
+    assert_eq!(r.get_responses()[0].get_get().get_value(), b"v1");
+    // Only the one request was sent.
+    assert_eq!(received.load(Ordering::SeqCst), 1);
+}
+
+/// A follower read that has no read index when a later read on the same peer
+/// gets its response (here its own response is lost), and that carries no
+/// lock checking request, must be re-proposed. It used to hit
+/// `assert!(read.read_index.is_some())` in
+/// `post_pending_read_index_on_replica`.
+#[test_case(test_raftstore::new_node_cluster)]
+#[test_case(test_raftstore_v2::new_node_cluster)]
+fn test_replica_read_lost_read_index_resp_without_lock_checking() {
+    let mut cluster = new_cluster(0, 3);
+    // Long retry interval, so only a later read can rescue the first one.
+    configure_for_lease_read(&mut cluster.cfg, Some(100), Some(50));
+    cluster.cfg.raft_store.hibernate_regions = false;
+    cluster.cfg.raft_store.raft_read_index_retry_interval_ticks = 1000;
+
+    let pd_client = Arc::clone(&cluster.pd_client);
+    pd_client.disable_default_operator();
+    let r = cluster.run_conf_change();
+    pd_client.must_add_peer(r, new_peer(2, 2));
+    pd_client.must_add_peer(r, new_peer(3, 3));
+    cluster.must_transfer_leader(r, new_peer(1, 1));
+    cluster.must_put(b"k1", b"v1");
+    must_get_equal(&cluster.get_engine(3), b"k1", b"v1");
+
+    // Lose the response of the first read.
+    let lost = Arc::new(Mutex::new(Vec::new()));
+    cluster.sim.wl().add_recv_filter(
+        3,
+        Box::new(
+            RegionPacketFilter::new(r, 3)
+                .direction(Direction::Recv)
+                .msg_type(MessageType::MsgReadIndexResp)
+                .reserve_dropped(Arc::clone(&lost)),
+        ),
+    );
+    let region = cluster.get_region(b"k1");
+    let mut first = async_read_on_peer(
+        &mut cluster,
+        new_peer(3, 3),
+        region.clone(),
+        b"k1",
+        true,
+        true,
+    );
+    for _ in 0..250 {
+        if !lost.lock().unwrap().is_empty() {
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert_eq!(
+        lost.lock().unwrap().len(),
+        1,
+        "the response was not dropped"
+    );
+    block_on_timeout(first.as_mut(), Duration::from_millis(100)).unwrap_err();
+    cluster.sim.wl().clear_recv_filters(3);
+
+    // The second read gets its response, which makes the first one be
+    // re-proposed.
+    let second = async_read_on_peer(
+        &mut cluster,
+        new_peer(3, 3),
+        region.clone(),
+        b"k1",
+        true,
+        true,
+    );
+    for resp in [
+        block_on_timeout(second, Duration::from_secs(5)).unwrap(),
+        block_on_timeout(first, Duration::from_secs(5)).unwrap(),
+    ] {
+        assert!(!resp.get_header().has_error(), "{:?}", resp);
+        assert_eq!(resp.get_responses()[0].get_get().get_value(), b"v1");
+    }
+
+    // The peer still serves replica reads.
+    let third = async_read_on_peer(&mut cluster, new_peer(3, 3), region, b"k1", true, true);
+    let resp = block_on_timeout(third, Duration::from_secs(5)).unwrap();
+    assert_eq!(resp.get_responses()[0].get_get().get_value(), b"v1");
+}
+
+/// A leader that has not committed in its term keeps a forwarded read index
+/// request and answers it after the commit. By then the follower may have
+/// cleared its read queue, e.g. because it lost contact with the leader and
+/// started campaigning. The follower must ignore the late response and keep
+/// serving reads.
+#[test_case(test_raftstore::new_node_cluster)]
+#[test_case(test_raftstore_v2::new_node_cluster)]
+fn test_replica_read_late_read_index_resp_after_queue_cleared() {
+    let base_tick_ms = 50;
+    let mut cluster = new_cluster(0, 3);
+    configure_for_lease_read(&mut cluster.cfg, Some(base_tick_ms), Some(10));
+    cluster.cfg.raft_store.hibernate_regions = false;
+    // The follower must not resend the request itself.
+    cluster.cfg.raft_store.raft_read_index_retry_interval_ticks = 1000;
+
+    let pd_client = Arc::clone(&cluster.pd_client);
+    pd_client.disable_default_operator();
+
+    let r = cluster.run_conf_change();
+    pd_client.must_add_peer(r, new_peer(2, 2));
+    pd_client.must_add_peer(r, new_peer(3, 3));
+    cluster.must_transfer_leader(r, new_peer(1, 1));
+    cluster.must_put(b"k1", b"v1");
+    must_get_equal(&cluster.get_engine(2), b"k1", b"v1");
+    must_get_equal(&cluster.get_engine(3), b"k1", b"v1");
+
+    // Peer 2 becomes leader but can't commit in its term.
+    let held = Arc::new(Mutex::new(Vec::new()));
+    cluster.sim.wl().add_recv_filter(
+        2,
+        Box::new(
+            RegionPacketFilter::new(r, 2)
+                .direction(Direction::Recv)
+                .reserve_dropped(Arc::clone(&held))
+                .msg_type(MessageType::MsgAppendResponse),
+        ),
+    );
+    cluster.must_transfer_leader(r, new_peer(2, 2));
+    // Let peer 3 learn that peer 2 is the leader.
+    sleep_ms(200);
+
+    // A follower read on peer 3 is forwarded to peer 2, which keeps it.
+    let region = cluster.get_region(b"k1");
+    let first = async_read_on_peer(
+        &mut cluster,
+        new_peer(3, 3),
+        region.clone(),
+        b"k1",
+        true,
+        true,
+    );
+    sleep_ms(200);
+
+    // Peer 3 hears nothing from the leader, so it starts campaigning. The
+    // role change clears its read queue and fails the read. With pre-vote
+    // (the default) the campaign doesn't raise the term, so peer 2 stays
+    // leader and keeps the request.
+    cluster.sim.wl().add_recv_filter(
+        3,
+        Box::new(RegionPacketFilter::new(r, 3).direction(Direction::Recv)),
+    );
+    let resp = block_on_timeout(first, Duration::from_secs(5)).unwrap();
+    assert!(
+        resp.get_header().get_error().has_stale_command(),
+        "{:?}",
+        resp
+    );
+
+    // Reconnect peer 3 and count the read index responses it receives.
+    let resp_count = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&resp_count);
+    cluster.sim.wl().clear_recv_filters(3);
+    cluster.sim.wl().add_recv_filter(
+        3,
+        Box::new(
+            RegionPacketFilter::new(r, 3)
+                .direction(Direction::Recv)
+                .msg_type(MessageType::MsgReadIndexResp)
+                .when(Arc::new(AtomicBool::new(false)))
+                .set_msg_callback(Arc::new(move |_| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                })),
+        ),
+    );
+    // Let peer 3 follow peer 2 again.
+    sleep_ms(300);
+    assert_eq!(resp_count.load(Ordering::SeqCst), 0);
+
+    // Let the leader commit in its term. It answers the request it kept.
+    cluster.sim.wl().clear_recv_filters(2);
+    let router = cluster.sim.wl().get_router(2).unwrap();
+    for raft_msg in mem::take::<Vec<_>>(held.lock().unwrap().as_mut()) {
+        #[allow(clippy::useless_conversion)]
+        router.send_raft_message(raft_msg.into()).unwrap();
+    }
+    cluster.must_put(b"k2", b"v2");
+    for _ in 0..100 {
+        if resp_count.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert_eq!(
+        resp_count.load(Ordering::SeqCst),
+        1,
+        "the late read index response must reach peer 3"
+    );
+
+    // Peer 3 ignored it and serves a new read.
+    must_get_equal(&cluster.get_engine(3), b"k2", b"v2");
+    let resp = async_read_on_peer(&mut cluster, new_peer(3, 3), region, b"k2", true, true);
+    let resp = block_on_timeout(resp, Duration::from_secs(5)).unwrap();
+    assert!(!resp.get_header().has_error(), "{:?}", resp);
+    assert_eq!(resp.get_responses()[0].get_get().get_value(), b"v2");
+}
+
+/// The dropped message counter is global to the process. The two variants of
+/// `test_replica_read_retry_on_new_leader_not_committed_in_term` take this
+/// lock so that one can't count the messages of the other.
+static READ_INDEX_NOT_READY_COUNTER_LOCK: Mutex<()> = Mutex::new(());
+
+/// A leader that has not committed in its term keeps one copy of a forwarded
+/// read index request. Every retry of the same request is counted as a dropped
+/// message, the kept copy is not, and the read is still answered once the
+/// leader commits.
+#[test_case(test_raftstore::new_node_cluster)]
+#[test_case(test_raftstore_v2::new_node_cluster)]
+fn test_replica_read_retry_on_new_leader_not_committed_in_term() {
+    // Declared first, so it is released after the cluster has stopped.
+    let _guard = READ_INDEX_NOT_READY_COUNTER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dropped = || {
+        raftstore::store::metrics::STORE_RAFT_DROPPED_MESSAGE_COUNTER_VEC
+            .with_label_values(&["read_index_not_ready"])
+            .get()
+    };
+
+    let mut cluster = new_cluster(0, 3);
+    configure_for_lease_read(&mut cluster.cfg, Some(50), Some(50));
+    cluster.cfg.raft_store.hibernate_regions = false;
+    // The follower resends the request every few ticks.
+    cluster.cfg.raft_store.raft_read_index_retry_interval_ticks = 2;
+
+    let pd_client = Arc::clone(&cluster.pd_client);
+    pd_client.disable_default_operator();
+
+    let r = cluster.run_conf_change();
+    pd_client.must_add_peer(r, new_peer(2, 2));
+    pd_client.must_add_peer(r, new_peer(3, 3));
+    cluster.must_transfer_leader(r, new_peer(1, 1));
+    cluster.must_put(b"k1", b"v1");
+    must_get_equal(&cluster.get_engine(2), b"k1", b"v1");
+    must_get_equal(&cluster.get_engine(3), b"k1", b"v1");
+
+    // Peer 2 becomes leader but can't commit in its term.
+    let held = Arc::new(Mutex::new(Vec::new()));
+    cluster.sim.wl().add_recv_filter(
+        2,
+        Box::new(
+            RegionPacketFilter::new(r, 2)
+                .direction(Direction::Recv)
+                .reserve_dropped(Arc::clone(&held))
+                .msg_type(MessageType::MsgAppendResponse),
+        ),
+    );
+    cluster.must_transfer_leader(r, new_peer(2, 2));
+    sleep_ms(200);
+
+    // Count the read index requests that reach the leader.
+    let received = Arc::new(AtomicUsize::new(0));
+    let received2 = Arc::clone(&received);
+    cluster.sim.wl().add_recv_filter(
+        2,
+        Box::new(
+            RegionPacketFilter::new(r, 2)
+                .direction(Direction::Recv)
+                .msg_type(MessageType::MsgReadIndex)
+                .when(Arc::new(AtomicBool::new(false)))
+                .set_msg_callback(Arc::new(move |_| {
+                    received2.fetch_add(1, Ordering::SeqCst);
+                })),
+        ),
+    );
+
+    let before = dropped();
+    let region = cluster.get_region(b"k1");
+    let resp = async_read_on_peer(&mut cluster, new_peer(3, 3), region, b"k1", true, true);
+    // Wait for the request and at least two retries.
+    for _ in 0..100 {
+        if received.load(Ordering::SeqCst) >= 3 {
+            break;
+        }
+        sleep_ms(50);
+    }
+    // Stop the retries, and let the leader handle what it has received.
+    cluster.sim.wl().add_send_filter(
+        3,
+        Box::new(
+            RegionPacketFilter::new(r, 3)
+                .direction(Direction::Send)
+                .msg_type(MessageType::MsgReadIndex),
+        ),
+    );
+    sleep_ms(300);
+    let received = received.load(Ordering::SeqCst);
+    assert!(received >= 3, "the follower didn't retry: {}", received);
+
+    // The leader keeps the first request and counts the others. The local
+    // metrics are flushed every 10s.
+    let expected = received as u64 - 1;
+    for _ in 0..150 {
+        if dropped() - before >= expected {
+            break;
+        }
+        sleep_ms(100);
+    }
+    assert_eq!(dropped() - before, expected);
+
+    // Let the leader commit in its term.
+    cluster.sim.wl().clear_recv_filters(2);
+    let router = cluster.sim.wl().get_router(2).unwrap();
+    for raft_msg in mem::take::<Vec<_>>(held.lock().unwrap().as_mut()) {
+        #[allow(clippy::useless_conversion)]
+        router.send_raft_message(raft_msg.into()).unwrap();
+    }
+    cluster.must_put(b"k2", b"v2");
+    let resp = block_on_timeout(resp, Duration::from_secs(5)).unwrap();
+    assert!(!resp.get_header().has_error(), "{:?}", resp);
+    assert_eq!(resp.get_responses()[0].get_get().get_value(), b"v1");
 }
