@@ -80,6 +80,9 @@ pub struct Config {
     /// ever deprioritised. This is not rejected at config load, for backward
     /// compatibility, so enabling this alone silently has no effect.
     pub enable_fair_scheduling: bool,
+    /// Charge the client-reported CPU time and write bytes from other TiKV
+    /// stores to each resource group's virtual time in the unified read pool.
+    pub enable_read_pool_remote_penalty: bool,
     /// When true, enables Tier-1 admission control for reads: high-priority
     /// read requests from groups that are over their RU baseline are shed
     /// (SchedTooBusy) when CPU exceeds fg_cpu_throttle_threshold.
@@ -147,6 +150,7 @@ impl Default for Config {
             bg_write_io_floor: ReadableSize::mb(10),
             bg_egress_limit: ReadableSize(0),
             enable_fair_scheduling: false,
+            enable_read_pool_remote_penalty: true,
             enable_read_admission_control: false,
             enable_write_admission_control: false,
             historical_usage_window_mins: 15,
