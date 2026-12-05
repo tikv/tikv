@@ -82,7 +82,7 @@ use tikv_util::{
     time::duration_to_sec,
     yatp_pool::{
         self,
-        fair_queue::{CPU_BURST_WINDOW, DEFAULT_CPU_REFILL_INTERVAL},
+        fair_queue::{CPU_BURST_WINDOW, DEFAULT_CPU_REFILL_INTERVAL, DEFAULT_MAX_IDLE_SERVICE_LAG},
     },
 };
 
@@ -2525,6 +2525,10 @@ pub struct UnifiedReadPoolConfig {
     /// settlement.
     #[online_config(skip)]
     pub slice_precharge: ReadableDuration,
+    /// Maximum equivalent service lag an idle resource group can retain after
+    /// its first dispatch. Zero brings it up to the current reference.
+    #[online_config(skip)]
+    pub max_idle_service_lag: ReadableDuration,
     /// Cooperative execution target; indivisible operations may exceed it.
     #[online_config(skip)]
     pub max_time_slice: ReadableDuration,
@@ -2621,6 +2625,7 @@ impl Default for UnifiedReadPoolConfig {
             read_cpu_ratio: 0.6,
             cpu_refill_interval: ReadableDuration(DEFAULT_CPU_REFILL_INTERVAL),
             slice_precharge: ReadableDuration::micros(500),
+            max_idle_service_lag: ReadableDuration(DEFAULT_MAX_IDLE_SERVICE_LAG),
             max_time_slice: ReadableDuration::millis(1),
             auto_adjust_pool_size: false,
             cpu_threshold: 0.0, // 0 means no threshold (disabled)
@@ -2631,6 +2636,18 @@ impl Default for UnifiedReadPoolConfig {
 #[cfg(test)]
 mod unified_read_pool_tests {
     use super::*;
+
+    #[test]
+    fn test_max_idle_service_lag() {
+        let omitted: UnifiedReadPoolConfig = toml::from_str("").unwrap();
+        assert_eq!(omitted.max_idle_service_lag, ReadableDuration::secs(1));
+        for ms in [0, 50, 1_000] {
+            let cfg: UnifiedReadPoolConfig =
+                toml::from_str(&format!("max-idle-service-lag = '{ms}ms'")).unwrap();
+            assert_eq!(cfg.max_idle_service_lag, ReadableDuration::millis(ms));
+            cfg.validate().unwrap();
+        }
+    }
 
     #[test]
     fn test_cpu_refill_interval() {
@@ -6156,6 +6173,10 @@ mod tests {
             (
                 "readpool.unified.cpu-refill-interval".to_owned(),
                 "1ms".to_owned(),
+            ),
+            (
+                "readpool.unified.max-idle-service-lag".to_owned(),
+                "50ms".to_owned(),
             ),
         ];
         for (name, value) in cases {

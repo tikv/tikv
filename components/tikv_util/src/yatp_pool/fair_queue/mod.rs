@@ -1,10 +1,11 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! Strict business priority, weighted group scheduling and per-group MLFQ.
+//! Strict business priority and weighted scheduling across resource groups.
 //!
 //! A dispatch first chooses the highest business priority with queued work,
-//! then the group with the least committed + reserved VT within that priority,
-//! and finally an MLFQ task in that group queue.
+//! then the eligible group with the least committed + reserved VT. Every
+//! priority of a group shares that VT. The selected group's MLFQ for the
+//! chosen priority supplies the task.
 //! Selection and VT precharge share one scheduler lock so concurrent workers
 //! see each other's reservations. Poll completion replaces the reservation
 //! with weighted wall time; the separate CPU budget charges thread CPU time.
@@ -47,6 +48,8 @@ use crate::resource_control::TaskMetadata;
 // priority.
 const MIN_PRIORITY: u32 = 1;
 const MAX_PRIORITY: u32 = 16;
+
+pub const DEFAULT_MAX_IDLE_SERVICE_LAG: Duration = Duration::from_secs(1);
 
 /// Stable identity provided by resource control. Metadata reloads update in
 /// place; deleting and recreating a group must allocate a new identity.
@@ -121,6 +124,8 @@ pub struct FairQueueConfig {
     /// Wall time reserved in VT at selection, reconciled at poll completion.
     /// This reservation does not consume CPU tokens.
     pub slice_precharge: Duration,
+    /// Maximum service lag a previously dispatched group can retain on waking.
+    pub max_idle_service_lag: Duration,
     /// Cooperative wall-time slice, observed at task yield points rather than
     /// enforced by interrupting arbitrary synchronous work.
     pub max_time_slice: Duration,
@@ -194,6 +199,23 @@ impl FairQueue {
 
     pub fn snapshot(&self) -> FairQueueStats {
         self.shared.scheduler.snapshot()
+    }
+
+    /// Account for service reported by another store at RPC arrival. Like
+    /// local service it advances this RG's weighted VT across all priorities.
+    /// Only local execution consumes read-pool CPU tokens.
+    pub fn charge_remote_penalty(
+        &self,
+        policy: &Arc<GroupPolicy>,
+        override_priority: u32,
+        cost: Duration,
+    ) {
+        self.shared.scheduler.charge_remote_penalty(
+            policy,
+            &self.shared.default_policy,
+            override_priority,
+            cost,
+        );
     }
 
     /// The permit covers the entire future, including asynchronous waiting.

@@ -133,32 +133,30 @@ Hot contracts to review carefully:
 
 `ResourceGroupManager` implements `tikv_util::yatp_pool::fair_queue::GroupProvider`.
 The provider returns an `Arc<GroupPolicy>` containing canonical name, identity,
-configured priority, positive weight, and retirement state. It does not read or
-mutate scheduling VT. The fair queue owns each group queue's committed VT,
-reservations and idle placement, plus RG task history and the shared CPU gate.
+configured priority, positive weight, and retirement state. The fair queue
+owns scheduling VT and the pool-wide CPU gate.
 
-`GroupState` stores one RG's shared policy, task history and admission count.
-`GroupQueue`, identified by `QueueKey = (priority, resource_group_id)`, stores
-one priority's queued tasks, VT, reservations and active dispatch count.
-`group_states` and `group_queues` index these separately. Each `GroupQueue`
-contains `TaskQueues` in its `task_queues` field: the three task subqueues,
-with FIFO ordering, level selection and targeted removal. This follows the
-organization of CSE's `KeyspaceInnerQueue` and `KeyspaceTaskQueues` while
-keeping RG history shared across priorities. `FairTaskCell` wraps the original
-YATP task cell and its task record, matching CSE's `KeyspaceFairTaskCell`.
+`State::groups` stores one `GroupState` per RG generation. All priorities in
+the group share its committed VT, outstanding reservations, active dispatch
+count, live admission count, and task history. A request priority override
+selects its queue while preserving the group's accumulated service.
+Each business priority has its own lazily allocated `TaskQueues`, a three-level
+MLFQ with FIFO ordering within each level. `QueueKey = (priority, group_id)`
+identifies this queue for task lookup and cancellation. `FairTaskCell` wraps
+the YATP task cell and its task record.
 
 Read the implementation under `components/tikv_util/src/yatp_pool/fair_queue/`
 in this order:
 
 - `mod.rs`: public interfaces and the YATP push/pop adapter.
 - `scheduler.rs`: locked state transitions, VT, capacity and ready indexes.
-- `task_queues.rs`: `TaskQueues` orders tasks within a `GroupQueue`;
+- `task_queues.rs`: `TaskQueues` orders tasks within one RG and business priority;
   task history stays with the resource group's `TaskLevelManager`.
 - `task.rs`: TaskRecord, permit, future slot and cancellation ownership.
 - `execution.rs`: TLS dispatch context, per-poll accounting and checkpoints.
 - `cpu_budget.rs`: the independently locked CPU bucket and retry decisions.
 
-`GroupState`, `GroupQueue` and `State` are private to the scheduler. White-box
+`GroupState` and `State` are private to the scheduler. White-box
 scheduling and lifecycle regressions live in the inline `#[cfg(test)] mod tests`
 at the end of `scheduler.rs`. This child module can inspect the ledger without
 exposing fields to production callers.
@@ -174,7 +172,7 @@ CPU checkpoint timing in `execution.rs`, and refill/credit limits in
 `cpu_budget.rs`. Equal durations with different purposes remain independent.
 Comments should state units, ownership and concurrency constraints.
 
-VT amounts use the `_vt` suffix; `committed_index` is an ordered group queue index.
+VT amounts use the `_vt` suffix.
 `PollChargeGuard` settles one poll on drop, while `needs_settlement` also
 covers the pre-poll fallback. The adapter's `drain` calls `close_and_drain`,
 which permanently closes the scheduler to further enqueues.
@@ -209,8 +207,24 @@ Read admission and accounting:
   would be a separate behavior change.
 - Background requests still consult their background limiter. Removing
   historical read admission must not disable background CPU/IO control.
-- New read scheduling does not consume the legacy controller's VT or external
-  RPC CPU/write-byte penalties. Other pools keep their legacy controllers.
+- At RPC ingress, `ResourceGroupManager::consume_penalty` charges the
+  client-reported consumption on other TiKV stores to the unified read queue
+  once per incoming request (per subrequest in BatchCommands), before admission.
+  It uses the legacy conversion of whole CPU microseconds plus one microsecond
+  per whole write byte. For example, 1.5 ms and 200 bytes give 1,700 µs of
+  equivalent service. The fair queue applies the group's current weight to
+  this service and advances its shared committed VT. Subsequent yields,
+  wakeups and repolls account only for local service.
+- Clients normally send canonical RG names. The remote charge follows the
+  legacy byte-exact lookup, falling back to default for an unknown name.
+  An idle group adds the weighted remote cost to its saved committed VT
+  before applying the placement rule below for the RPC's effective priority.
+  Charging a runnable group immediately updates its rank at every queued priority.
+- `resource-control.enable-read-pool-remote-penalty` defaults to `true`,
+  preserving master's default treatment of remote service. An online change
+  applies to future reports after the cached setting refreshes. Disabling it
+  preserves accumulated VT and leaves the other pools' legacy controllers,
+  foreground arrival accounting, local CPU budget and admission limits intact.
 - The global CPU gate and live-task limits belong to the unified read pool.
   There is no Phase bit, historical read-pool CPU floor, pressure-driven
   target, or recovery-to-core release signal. RC unified pools keep their
@@ -229,14 +243,27 @@ Read admission and accounting:
   `Pending` with a 1ms retry, while `has_ready_task` still signals queued work
   to the current runner for preemption. Online growth retains YATP's wake
   behavior: new submissions or worker turnover activate the additional threads.
-- A ready `BTreeSet` indexes current committed-plus-reserved VT per nonempty
-  priority group queue. Selection and the initial precharge share one scheduler
-  critical section. A separate committed index advances each priority's
-  monotonic reference; the new queue does not use periodic legacy VT calibration.
-- RG generations share live capacity and task-id history across their priority
-  group queues. The internal scheduler task ID identifies one live task for lookup and
-  cancellation; it is distinct from the reusable MLFQ history task ID.
-- CPU ratio, per-RG base capacity, precharge, and time slice are startup
+- Dispatch picks the highest runnable business priority, then the group with
+  the lowest committed-plus-reserved VT at that priority. Each nonempty
+  `(priority, group_id)` has a ready-index entry. Selecting a task and reserving
+  its slice update every runnable priority of that group under one lock, so the
+  next worker sees the reservation even if it selects a different priority.
+  Lower-priority work remains visible to eviction when its group also has
+  queued higher-priority work.
+- Each priority tracks a monotonic reference VT from committed service.
+  Before its first dispatch in this pool, an idle group starts at least at
+  the current reference. On later arrivals an idle group can retain up to
+  `readpool.unified.max-idle-service-lag` of equivalent service, converted to
+  VT at its current weight. The default is `1s`. Setting `0ms` brings the
+  group up to the reference after accounting for remote service.
+  The window is independent of the cooperative time slice and of how long the
+  group was idle. The group must have no queued work at any priority and no active
+  dispatch. Enqueue rechecks the reference after admission. Synchronous
+  continuations skip placement. Refundable precharges do not advance the reference.
+- The internal scheduler task ID identifies one live task for lookup and
+  cancellation. The reusable MLFQ history task ID tracks accumulated task time
+  across priorities of the same group.
+- CPU ratio, per-RG base capacity, precharge, idle service lag, and time slice are startup
   settings. Global capacity follows configured workers times tasks per worker;
   online changes update the queue shared by existing handles.
 - The atomic queued-nonempty hint is only for YATP preemption. Publish its

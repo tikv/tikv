@@ -71,6 +71,9 @@ pub struct Config {
     /// Resource-controlled unified read pools always use group fair scheduling;
     /// the historical two-phase policy has been removed.
     pub enable_fair_scheduling: bool,
+    /// Charge the client-reported CPU time and write bytes from other TiKV
+    /// stores to each resource group's virtual time in the unified read pool.
+    pub enable_read_pool_remote_penalty: bool,
     /// Deprecated, accepted for configuration compatibility and ignored.
     /// Foreground reads use the unified read pool's CPU budget, not the shared
     /// foreground limiter's historical CPU debt. Background limits still apply.
@@ -134,6 +137,7 @@ impl Default for Config {
             bg_write_io_floor: ReadableSize::mb(10),
             bg_egress_limit: ReadableSize(0),
             enable_fair_scheduling: false,
+            enable_read_pool_remote_penalty: true,
             enable_read_admission_control: false,
             enable_write_admission_control: false,
             historical_usage_window_mins: 15,
