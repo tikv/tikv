@@ -50,7 +50,7 @@ Hot contracts to review carefully:
 
 - group-name identity and default/background-group semantics
 - read-policy generation, positive weights, and priority updates
-- shared baseline-window accounting for foreground write admission
+- shared baseline-window accounting for foreground admission
 - RU accounting inputs and report-unit interpretation
 
 ## Start Here
@@ -90,8 +90,8 @@ Hot contracts to review carefully:
 - expose fair scheduling and admission-control decisions to callers
 - compute common CPU/IO/compaction pressure scores (`score.rs`) shared by
   background quota adjustment and foreground write throttling
-- expose stable `GroupPolicy` handles through `GroupProvider` for the unified
-  read pool; its scheduling ledger and CPU budget live in `tikv_util`
+- provide the legacy read controller or expose stable `GroupPolicy` handles
+  to the group-fair read queue in `tikv_util`
 
 ## Important Design Points
 
@@ -99,9 +99,9 @@ Hot contracts to review carefully:
   watches config paths, and retries on compaction or transient failures.
 - `resource_group.rs` is the policy core. It contains:
   - resource group state
-  - legacy virtual-time controllers for non-unified-read pools
-  - stable policy identities for the unified read scheduler
-  - shared usage history and foreground write admission decisions
+  - legacy virtual-time controllers for the priority pools
+  - stable policy identities for the group-fair read scheduler
+  - shared usage history and foreground admission decisions
 - `resource_limiter.rs` is the actual limiter and statistics store.
 - `worker.rs` adjusts background quota and related runtime state periodically.
   Each tick it measures CPU/IO/compaction inputs, calls
@@ -109,8 +109,9 @@ Hot contracts to review carefully:
   `compaction_score`, uses `cpu_score`/`io_score` for its own background-quota
   adjustment, and passes `cpu_score` to
   `ResourceGroupManager::online_adjust_resource_quota` so the same signal
-  drives foreground write throttling in `resource_group.rs`. The unified read
-  scheduler does not consume this signal or the historical baseline.
+  drives historical foreground throttling in `resource_group.rs`. Legacy
+  read protection can use this signal. The group-fair read queue uses its
+  own CPU budget.
 - `score.rs` is the shared pressure-scoring module. `compute_resource_scores`
   turns raw CPU/IO/compaction measurements into three independent 0-100
   scores; `pressure_fraction` maps a score onto a `[0, 1]` pressure fraction
@@ -120,9 +121,6 @@ Hot contracts to review carefully:
   This is the one shared code path behind both background quota adjustment
   (`worker.rs`) and foreground write throttling (`resource_group.rs`) — a
   bug here silently skews both.
-- `config.rs` defines background/write admission policy knobs. The obsolete
-  `enable-fair-scheduling` and `enable-read-admission-control` fields remain
-  parseable but are ignored; validation warns when they are enabled.
 - Background quota limiting is independent of priority-queue selection. A
   background limiter can throttle a task in place even when the transaction
   scheduler uses its vanilla queue.
@@ -131,7 +129,23 @@ Hot contracts to review carefully:
 
 ## Cross-Component Contract: Unified Read Pool
 
-`ResourceGroupManager` implements `tikv_util::yatp_pool::fair_queue::GroupProvider`.
+With resource control enabled, TiKV constructs one pool at startup according to
+`resource-control.read-scheduler`. Changing the mode requires restarting TiKV.
+
+| Mode | Scheduling and admission | Concurrency and CPU |
+| --- | --- | --- |
+| `legacy` (default) | The priority pool uses `ResourceController`. `enable-fair-scheduling` enables historical Phase 0/1 ordering. `enable-read-admission-control` enables foreground admission based on group debt. | The shared Cop semaphore and the configured read-pool autoscaler retain their existing behavior. |
+| `group-fair` | The queue selects a resource group by priority and weighted VT, then uses MLFQ within that group and priority. Foreground reads use queue admission and bypass historical debt. | The queue bounds live tasks, active dispatches and CPU usage. Ordinary Cop requests bypass the shared semaphore. |
+
+Without resource control, the existing unified multilevel pool remains in use.
+Both RC modes honor `resource-control.enable-read-pool-remote-penalty`
+(default `true`). The active scheduler applies an incoming report to its own VT.
+Background limiters and write admission keep their own policy in either mode.
+
+### Group-fair implementation
+
+The manager builds the group-fair queue with its `FairReadGroups` registry as
+the `GroupProvider`. It allocates this registry only in group-fair mode.
 The provider returns an `Arc<GroupPolicy>` containing canonical name, identity,
 configured priority, positive weight, and retirement state. The fair queue
 owns scheduling VT and the pool-wide CPU gate.
@@ -198,7 +212,7 @@ Identity and update rules:
   or destroys tasks while holding its lock. Consumers must not call the
   provider while holding a scheduler lock that can be reentered.
 
-Read admission and accounting:
+Group-fair read admission and accounting:
 
 - Foreground reads bypass the shared historical limiter's admission delay.
   Its debt/rate is not cleared, because foreground writes may still use it.
@@ -221,18 +235,17 @@ Read admission and accounting:
   before applying the placement rule below for the RPC's effective priority.
   Charging a runnable group immediately updates its rank at every queued priority.
 - `resource-control.enable-read-pool-remote-penalty` defaults to `true`,
-  preserving master's default treatment of remote service. An online change
+  preserving remote-service accounting across modes. An online change
   applies to future reports after the cached setting refreshes. Disabling it
   preserves accumulated VT and leaves the other pools' legacy controllers,
   foreground arrival accounting, local CPU budget and admission limits intact.
 - The global CPU gate and live-task limits belong to the unified read pool.
   There is no Phase bit, historical read-pool CPU floor, pressure-driven
-  target, or recovery-to-core release signal. RC unified pools keep their
+  target, or recovery-to-core release signal. Group-fair pools keep their
   configured `max-thread-count`: `auto-adjust-pool-size` and `cpu-threshold`
   do not control that pool. `read-cpu-ratio` sets its CPU budget, and
   `cpu-refill-interval` sets the minimum time between refills (10 ms by default).
-  Both are fixed at pool startup. Non-RC pools retain their existing
-  CPU-threshold and autoscaling behavior.
+  Both are fixed at pool startup.
 - YATP prestarts surplus physical workers for online growth, and its Custom
   queue can be popped before those workers park. The fair queue therefore
   bounds active dispatches under its existing scheduler lock. The bound is
@@ -308,29 +321,27 @@ Implementation and validation details are in
 ## Noisy-Group Selection
 
 Detection runs once per quota-worker tick in `online_adjust_resource_quota_at`,
-before `adjust_group_throttling`. The verdict is a set of group names used by
-foreground write admission's per-group rate limit: -15% per engaged tick and
-+10% per tick on recovery. A finite write limiter is the only held state;
-there is no read-scheduler Phase actuator or pool-size recovery handshake.
+before `adjust_group_throttling`. The verdict identifies the groups for
+historical foreground admission. The per-group rate falls 15% per engaged
+tick and grows 10% per recovery tick. With legacy fair scheduling enabled,
+CPU-driven pool scale-in can also put noisy groups in Phase 1. The autoscaler
+clears the marks when the pool recovers to its core size or auto-adjustment
+is disabled. The group-fair queue schedules independently of this verdict.
 The quota worker uses `normal-control-interval` (10s by default) while quiet
 and `overloaded-control-interval` (5s) while loaded.
 
-`reports_noisy_groups` follows only `enable-write-admission-control`.
-`noisy_group_names` returns an empty list when this gate is disabled, so the
-client can clear an earlier verdict. The deprecated read flags do not enable
-reporting. These names retain master's attribution over shared read/write
-usage; they are not proof of write-only consumption, nor a verdict from the
-new read fair queue. Splitting read and write attribution requires a separate
-accounting change. Read-pool busy-threshold decisions must use the actual
-queue contract rather than these history-based names.
+Write admission enables noisy-group reporting in either mode. In legacy mode,
+enabling either read protection also enables reporting. With reporting
+disabled, `noisy_group_names` returns an empty list so clients can clear an
+earlier verdict. The names reflect shared historical read/write usage.
 
 The fair read queue skips the client's whole-pool FIFO `busy_threshold`
 estimate even when no group is classified as noisy: another group's backlog
 does not predict this request's position under weighted RG scheduling and
 MLFQ. Hard live-task caps, background admission, and the global CPU gate still
-apply. Non-RC pools retain the estimate-based rejection. The aggregate wait
-gauge remains available as a backlog indicator, not a per-request latency
-prediction for the fair queue.
+apply. Legacy mode uses the estimate unless read protection is active and the
+manager has identified a noisy group. Non-RC pools retain the estimate-based
+rejection. The aggregate wait gauge describes whole-pool backlog.
 
 `select_noisy_groups(cpu_score)`:
 
@@ -346,16 +357,15 @@ prediction for the fair queue.
   further down. Candidates below `TAIL_EXCESS_RATIO` (10%) of the top excess
   are spared, and the top candidate is always taken unless something is
   already held.
-- Groups a finite write limiter is already holding stay named — they sit inside their gate
-  only because they are held there — and their whole share is credited against
-  the target rather than inflating one the innocent tail would be taken to
-  meet.
+- Groups held by historical admission or legacy scheduling stay named.
+  Crediting their whole share toward the target keeps pressure on the known
+  offenders when throttling has already lowered their observed usage.
 
 Baselines are *quiet-window* frozen, not rolling: a group's baseline updates
 after a full window of quiet samples (CPU below 85% of the foreground
 threshold), so the reference does not drift upward during an overload.
 Recovery starts below 90% of that threshold, and the cached verdict clears
-once pressure has cleared and no finite foreground write limiter remains.
+once pressure has cleared and the active controls have released their groups.
 
 What a *missing* baseline means is the operator's call, and it is the only
 thing separating the first two policies below. `candidate_baseline` is the sole
@@ -448,7 +458,7 @@ Scope and known gaps:
   reads still wait at admission. Streaming bytes are counted separately.
 - Point gets merged from `BatchCommands` (`batch_get_command`) use the limiter
   of the first get for the whole batch (#20112).
-- Reads on a legacy (non-unified) read pool are charged but never wait, since
+- Reads on a non-unified read pool are charged but never wait, since
   that pool has no admission gate; `TikvConfig::validate` warns about it.
 - It is a soft limit. Admission only sees debt that is already charged and a
   delayed read does not check again, so the short-term excess is about one
@@ -492,7 +502,7 @@ Signals:
 - background egress consumption, wait, and uncharged-bytes metrics (see
   "Background Egress Limit")
 - noisy-detection policy, live usage, quiet baseline, and finite write-limit
-  gauges; these describe the historical write policy independently of read VT
+  gauges for the historical policy
 - The process-level `tikv_yatp_fair_pool_*` metrics in
   `tikv_util/src/yatp_pool/metrics.rs` report actual poll CPU/wall time, poll
   duration, CPU-gate Pending attempts, global/group capacity rejections, and
@@ -500,9 +510,8 @@ Signals:
   Workers buffer poll CPU, wall time, and duration observations locally,
   flushing on the runner's one-second activity tick, before parking, and at thread exit.
   Budget debits, VT settlement, and gate Pending counts remain immediate.
-- `READ_POOL_CPU_VEC` continues publishing current CPU and the configured
-  target for RC pools even though their worker count is fixed. Updating these
-  measurements does not reintroduce a CPU feedback controller.
+- `READ_POOL_CPU_VEC` publishes measured CPU and the configured CPU-budget
+  target for group-fair pools even when their worker count is fixed.
 
 Start triage with:
 
@@ -540,8 +549,7 @@ Start triage with:
   accounting in coprocessor/storage; never move this debt into write admission
 - Noisy feedback or arrival-accounting changes:
   inspect `resource_group.rs`, `config.rs`, RPC handler calls to
-  `consume_penalty`, and client health reporting; deprecated read flags must
-  remain inert
+  `consume_penalty`, and client health reporting in both scheduling modes
 - Config knob changes:
   inspect `config.rs`, runtime update sites, metrics, and reviewer-facing docs
 - Pressure-scoring changes (`score.rs`):
@@ -564,8 +572,8 @@ Start triage with:
 - Does it touch `score.rs`? If so, does it affect both the background
   (`worker.rs`) and foreground write (`resource_group.rs`) consumers as
   intended?
-- Does read admission still bypass foreground historical debt without changing
-  write/background delay behavior?
+- Do legacy reads still honor the admission setting and group-fair reads
+  bypass historical debt while preserving write and background delay?
 - Does it preserve the distinction between the new read policy weight and the
   legacy inverse-quota factor used by other pool controllers?
 
@@ -620,7 +628,7 @@ Companion docs:
 - RU:
   request unit used for resource accounting
 - Baseline:
-  shared historical usage reference for foreground write admission
+  shared historical usage reference for foreground admission
 - Admission control:
   delay or reject logic under pressure
 - Virtual time:
@@ -639,7 +647,6 @@ Companion docs:
 
 - `src/server/service/kv.rs` consumes resource-group context at the RPC edge.
 - `src/storage` uses resource-control metadata and limiters during scheduling.
-- `src/read_pool.rs` consumes stable read policies and background admission
-  helpers from `ResourceGroupManager`; its queue owns read fairness and CPU
-  admission.
+- `src/read_pool.rs` selects the unified read scheduler at startup and wires
+  its admission, queue and CPU controls.
 - `components/batch-system` integrates with priority-aware execution.

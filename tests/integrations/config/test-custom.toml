@@ -695,6 +695,7 @@ split.split-balance-score = 0.25
 split.split-contained-score = 0.5
 
 [resource-control]
+read-scheduler = "group-fair"
 enabled = false
 priority-ctl-strategy = "aggressive"
 noisy-detection = "current-usage"

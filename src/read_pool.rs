@@ -20,14 +20,15 @@ use kvproto::{errorpb, kvrpcpb::CommandPri};
 use online_config::{ConfigChange, ConfigManager, ConfigValue, Result as CfgResult};
 use prometheus::{Histogram, IntCounter, IntGauge, core::Metric};
 use resource_control::{
-    AdmissionDecision, CONTROL_TICK, LEEWAY_FACTOR, LEEWAY_FRACTION, READ_POOL_CPU_VEC,
-    ResourceGroupManager, ResourceLimiter, TaskPriority, with_resource_limiter,
+    AdmissionDecision, CONTROL_TICK, ControlledFuture, LEEWAY_FACTOR, LEEWAY_FRACTION,
+    READ_POOL_CPU_VEC, ResourceController, ResourceGroupManager, ResourceLimiter, TaskPriority,
+    with_resource_limiter,
 };
 use thiserror::Error;
 use tikv_util::{
     deadline::Deadline,
     future::async_timeout,
-    resource_control::{TaskMetadata, group_label},
+    resource_control::{TaskMetadata, group_label, priority_from_task_meta},
     sys::{SysQuota, cpu_time::ProcessStat},
     thread_name_prefix::{UNIFIED_READ_POOL_THREAD, matches_thread_name_prefix},
     time::Instant,
@@ -39,7 +40,10 @@ use tikv_util::{
 };
 use tracker::{TlsTrackedFuture, get_tls_tracker_token, set_tls_tracker_token};
 use yatp::{
-    metrics::MULTILEVEL_LEVEL_ELAPSED, pool::Remote, queue::Extras, task::future::TaskCell,
+    metrics::MULTILEVEL_LEVEL_ELAPSED,
+    pool::Remote,
+    queue::{Extras, TaskCell as TaskCellTrait},
+    task::future::TaskCell,
 };
 
 use self::metrics::*;
@@ -57,6 +61,37 @@ const READ_POOL_THREAD_LOW_THRESHOLD: f64 = 0.7;
 // avg running tasks per-thread that indicates read-pool is busy
 const RUNNING_TASKS_PER_THREAD_THRESHOLD: i64 = 3;
 
+/// Backend selected when the unified pool starts. The RC manager and its
+/// scheduling state belong to the same variant for the pool's lifetime.
+#[derive(Clone)]
+pub enum UnifiedReadScheduler {
+    Multilevel,
+    Priority {
+        manager: Arc<ResourceGroupManager>,
+        controller: Arc<ResourceController>,
+    },
+    GroupFair {
+        manager: Arc<ResourceGroupManager>,
+        queue: Arc<FairQueue>,
+    },
+}
+
+impl UnifiedReadScheduler {
+    fn manager(&self) -> Option<&Arc<ResourceGroupManager>> {
+        match self {
+            Self::Multilevel => None,
+            Self::Priority { manager, .. } | Self::GroupFair { manager, .. } => Some(manager),
+        }
+    }
+
+    fn fair_queue(&self) -> Option<&Arc<FairQueue>> {
+        match self {
+            Self::GroupFair { queue, .. } => Some(queue),
+            _ => None,
+        }
+    }
+}
+
 pub enum ReadPool {
     FuturePools {
         read_pool_high: FuturePool,
@@ -65,12 +100,11 @@ pub enum ReadPool {
     },
     Yatp {
         pool: yatp::ThreadPool<TaskCell>,
-        running_tasks: [IntGauge; TaskPriority::PRIORITY_COUNT],
+        running_tasks: Arc<[IntGauge; TaskPriority::PRIORITY_COUNT]>,
         running_threads: IntGauge,
         max_tasks: usize,
         pool_size: usize,
-        fair_queue: Option<Arc<FairQueue>>,
-        resource_manager: Option<Arc<ResourceGroupManager>>,
+        scheduler: UnifiedReadScheduler,
         time_slice_inspector: Arc<TimeSliceInspector>,
     },
 }
@@ -93,8 +127,7 @@ impl ReadPool {
                 running_threads,
                 max_tasks,
                 pool_size,
-                fair_queue,
-                resource_manager,
+                scheduler,
                 time_slice_inspector,
             } => ReadPoolHandle::Yatp {
                 remote: pool.remote().clone(),
@@ -102,8 +135,7 @@ impl ReadPool {
                 running_threads: running_threads.clone(),
                 max_tasks: *max_tasks,
                 pool_size: *pool_size,
-                fair_queue: fair_queue.clone(),
-                resource_manager: resource_manager.clone(),
+                scheduler: scheduler.clone(),
                 time_slice_inspector: time_slice_inspector.clone(),
             },
         }
@@ -119,12 +151,11 @@ pub enum ReadPoolHandle {
     },
     Yatp {
         remote: Remote<TaskCell>,
-        running_tasks: [IntGauge; TaskPriority::PRIORITY_COUNT],
+        running_tasks: Arc<[IntGauge; TaskPriority::PRIORITY_COUNT]>,
         running_threads: IntGauge,
         max_tasks: usize,
         pool_size: usize,
-        fair_queue: Option<Arc<FairQueue>>,
-        resource_manager: Option<Arc<ResourceGroupManager>>,
+        scheduler: UnifiedReadScheduler,
         time_slice_inspector: Arc<TimeSliceInspector>,
     },
 }
@@ -134,9 +165,13 @@ pub enum ReadPoolHandle {
 struct RunningTaskGuard(IntGauge);
 
 impl RunningTaskGuard {
-    fn new(gauge: IntGauge) -> Self {
+    fn track<F: Future>(gauge: IntGauge, f: F) -> impl Future<Output = F::Output> {
         gauge.inc();
-        Self(gauge)
+        let guard = Self(gauge);
+        async move {
+            let _guard = guard;
+            f.await
+        }
     }
 }
 
@@ -154,8 +189,8 @@ struct CancellationState {
 
 type CancellationSlot = Arc<Mutex<CancellationState>>;
 
-/// Cancels an RC read task when its caller stops waiting for the response.
-/// Non-RC pools retain their existing detached-task behavior.
+/// Cancels a group-fair read task when its caller stops waiting for the
+/// response. Other pools keep their existing detached-task behavior.
 pub struct ReadPoolCancellationGuard(Option<CancellationSlot>);
 
 impl ReadPoolCancellationGuard {
@@ -182,16 +217,21 @@ impl Drop for ReadPoolCancellationGuard {
     }
 }
 
-/// Preserve background admission before taking live-task capacity. Foreground
-/// historical admission is bypassed by ResourceGroupManager on the read path.
+/// Admission precedes capacity acquisition so a delayed or rejected request
+/// cannot evict a queued task.
 async fn admit_read_task(
-    resource_manager: Option<&Arc<ResourceGroupManager>>,
-    resource_limiter: Option<&ResourceLimiter>,
+    resource_manager: Option<Arc<ResourceGroupManager>>,
+    resource_limiter: Option<Arc<ResourceLimiter>>,
+    task_priority: TaskPriority,
 ) -> Result<(), ReadPoolError> {
-    if let (Some(manager), Some(limiter)) = (resource_manager, resource_limiter) {
+    if let (Some(manager), Some(limiter)) = (resource_manager, resource_limiter.as_deref()) {
         match manager.admission_decision(true, limiter) {
             AdmissionDecision::Reject => return Err(ReadPoolError::Rejected),
             AdmissionDecision::Delay(delay) => {
+                if task_priority == TaskPriority::High && !manager.uses_group_fair_scheduler() {
+                    warn!("admission delay on high-priority read task";
+                        "group" => limiter.name(), "delay" => ?delay);
+                }
                 let _guard = manager.delay_slot_guard();
                 futures_timer::Delay::new(delay).await;
             }
@@ -253,13 +293,9 @@ impl ReadPoolHandle {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        let cancellation = match self {
-            Self::Yatp {
-                fair_queue: Some(_),
-                ..
-            } => Some(Arc::new(Mutex::new(CancellationState::default()))),
-            _ => None,
-        };
+        let cancellation = self
+            .uses_group_fair_queue()
+            .then(|| Arc::new(Mutex::new(CancellationState::default())));
         let guard = ReadPoolCancellationGuard(cancellation.clone());
         (
             self.spawn_impl(
@@ -327,8 +363,7 @@ impl ReadPoolHandle {
                 remote,
                 running_tasks,
                 max_tasks,
-                fair_queue,
-                resource_manager,
+                scheduler,
                 ..
             } => {
                 let task_priority = TaskPriority::from(metadata.override_priority());
@@ -343,19 +378,62 @@ impl ReadPoolHandle {
                         CommandPri::Low => Some(2),
                     }
                 };
-                let metadata = metadata.to_vec();
                 let remote = remote.clone();
                 let max_tasks = *max_tasks;
-                let fair_queue = fair_queue.clone();
-                let resource_manager = resource_manager.clone();
-                // Capture the request's tracker before returning the admission
-                // future: that future may be polled on a different thread.
+                let manager = scheduler.manager().cloned();
+                let admission =
+                    admit_read_task(manager.clone(), resource_limiter.clone(), task_priority);
+                let mut extras = Extras::new_multilevel(task_id, fixed_level);
+                // Construct the tracked future here, before the submission future
+                // can move to another thread. The legacy controller charges each
+                // poll; the fair queue charges the dispatch through its permit.
+                if let UnifiedReadScheduler::Priority { controller, .. } = scheduler {
+                    let rank = controller.peek_priority_of(&metadata, priority);
+                    let running_tasks = running_tasks.clone();
+                    let finished_gauge = gauge.clone();
+                    let f = ControlledFuture::new(
+                        f.map(move |()| finished_gauge.dec()),
+                        controller.clone(),
+                        metadata.group_name().to_vec(),
+                    );
+                    let f = TlsTrackedFuture::new(with_resource_limiter(
+                        f,
+                        resource_limiter,
+                        true,
+                        true,
+                        manager,
+                        0,
+                    ));
+                    let metadata = metadata.to_vec();
+                    return async move {
+                        admission.await?;
+                        if gauge.get() as usize >= max_tasks {
+                            let mut evicted = remote
+                                .try_evict_lowest(rank)
+                                .ok_or_else(|| full_rejection(&metadata))?;
+                            // A retained waker can outlive this queue entry. Release
+                            // its capacity here; the evicted future cannot complete.
+                            let evicted_priority =
+                                priority_from_task_meta(evicted.mut_extras().metadata());
+                            running_tasks[evicted_priority as usize].dec();
+                            UNIFIED_READ_POOL_EVICTED_TASKS.inc();
+                        }
+                        extras.set_metadata(metadata);
+                        gauge.inc();
+                        remote.spawn(TaskCell::new(f, extras));
+                        Ok(())
+                    }
+                    .boxed();
+                }
+
+                let fair_queue = scheduler.fair_queue().cloned();
+                let metadata = metadata.to_vec();
                 let f = TlsTrackedFuture::new(with_resource_limiter(
                     f,
-                    resource_limiter.clone(),
+                    resource_limiter,
                     true,
-                    true, // retain usage/debt statistics without in-pool sleep
-                    resource_manager.clone(),
+                    true,
+                    manager,
                     0,
                 ));
                 async move {
@@ -365,14 +443,13 @@ impl ReadPoolHandle {
                     {
                         return Err(ReadPoolError::TaskCanceled);
                     }
-                    admit_read_task(resource_manager.as_ref(), resource_limiter.as_deref()).await?;
+                    admission.await?;
                     if cancellation
                         .as_ref()
                         .is_some_and(|slot| slot.lock().unwrap().cancelled)
                     {
                         return Err(ReadPoolError::TaskCanceled);
                     }
-                    let mut extras = Extras::new_multilevel(task_id, fixed_level);
                     let task_cell = if let Some(queue) = fair_queue {
                         // Acquisition includes global and RG limits, and may evict only
                         // queued tasks with a strictly lower business priority.
@@ -390,28 +467,14 @@ impl ReadPoolHandle {
                             }
                             state.handle = Some(handle);
                         }
-                        let guard = RunningTaskGuard::new(gauge);
-                        let future = async move {
-                            let _guard = guard;
-                            f.await;
-                        };
-                        // The permit owns the only new read-pool scheduling charge;
-                        // ControlledFuture must not charge the legacy controller too.
-                        TaskCell::new(permit.wrap(future), extras)
+                        TaskCell::new(permit.wrap(RunningTaskGuard::track(gauge, f)), extras)
                     } else {
                         // Preserve the non-RC pool's per-priority capacity semantics.
                         if gauge.get() as usize >= max_tasks {
                             return Err(full_rejection(&metadata));
                         }
                         extras.set_metadata(metadata);
-                        let guard = RunningTaskGuard::new(gauge);
-                        TaskCell::new(
-                            async move {
-                                let _guard = guard;
-                                f.await;
-                            },
-                            extras,
-                        )
+                        TaskCell::new(RunningTaskGuard::track(gauge, f), extras)
                     };
                     remote.spawn(task_cell);
                     Ok(())
@@ -500,9 +563,10 @@ impl ReadPoolHandle {
                 running_threads,
                 max_tasks,
                 pool_size,
-                fair_queue,
+                scheduler,
                 ..
             } => {
+                let fair_queue = scheduler.fair_queue();
                 if let Some(queue) = fair_queue {
                     // Custom YATP queues may be polled by surplus workers.
                     // Bound dispatches in the shared queue as well, including
@@ -529,11 +593,11 @@ impl ReadPoolHandle {
             ReadPoolHandle::Yatp {
                 max_tasks,
                 pool_size,
-                fair_queue,
+                scheduler,
                 ..
             } => {
                 *max_tasks = tasks_per_thread.saturating_mul(*pool_size);
-                if let Some(queue) = fair_queue {
+                if let Some(queue) = scheduler.fair_queue() {
                     queue.set_max_tasks(*max_tasks);
                 }
             }
@@ -571,15 +635,15 @@ impl ReadPoolHandle {
             .map(|s| s * (self.get_queue_size_per_worker() as u32))
     }
 
-    /// Whether this pool schedules through the resource-group fair queue.
+    pub(crate) fn group_fair_queue(&self) -> Option<&Arc<FairQueue>> {
+        match self {
+            Self::Yatp { scheduler, .. } => scheduler.fair_queue(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn uses_group_fair_queue(&self) -> bool {
-        matches!(
-            self,
-            Self::Yatp {
-                fair_queue: Some(_),
-                ..
-            }
-        )
+        self.group_fair_queue().is_some()
     }
 
     /// Bytes, not `&str`: most requests never need the name, so skip UTF-8.
@@ -591,10 +655,21 @@ impl ReadPoolHandle {
         if busy_threshold.is_zero() {
             return Ok(());
         }
-        // Whole-pool FIFO wait cannot estimate a request's wait in a weighted
-        // group queue with MLFQ. Keep the capacity/CPU gates, but do not redirect
-        // one group's reads based on another group's backlog.
-        if self.uses_group_fair_queue() {
+        // A whole-pool estimate cannot describe a group's wait in the fair
+        // queue. The priority pool yields to its protection only once it has
+        // attributed the overload to a specific group.
+        let skip = match self {
+            Self::Yatp {
+                scheduler: UnifiedReadScheduler::GroupFair { .. },
+                ..
+            } => true,
+            Self::Yatp {
+                scheduler: UnifiedReadScheduler::Priority { manager, .. },
+                ..
+            } => manager.protects_reads() && manager.has_noisy_groups(),
+            _ => false,
+        };
+        if skip {
             let group = std::str::from_utf8(resource_group).unwrap_or_default();
             UNIFIED_READ_POOL_BUSY_THRESHOLD_SKIPPED
                 .with_label_values(&[group_label(group)])
@@ -788,43 +863,51 @@ pub fn build_yatp_read_pool_with_name<E: Engine, R: FlowStatsReporter>(
     let max_tasks = config
         .max_tasks_per_worker
         .saturating_mul(config.max_thread_count);
-    let fair_queue = resource_manager.as_ref().map(|manager| {
-        if config.cpu_threshold != 0.0 {
-            warn!("readpool.unified.cpu-threshold is ignored with resource control; use read-cpu-ratio");
+    let (scheduler, pool) = if let Some(manager) = resource_manager {
+        if let Some(queue) = manager.new_fair_queue(FairQueueConfig {
+            max_tasks,
+            max_tasks_per_group: config.max_tasks_per_resource_group,
+            cpu_cores: SysQuota::cpu_cores_quota(),
+            cpu_ratio: config.read_cpu_ratio,
+            cpu_refill_interval: config.cpu_refill_interval.0,
+            slice_precharge: config.slice_precharge.0,
+            max_idle_service_lag: config.max_idle_service_lag.0,
+            max_time_slice: config.max_time_slice.0,
+        }) {
+            if config.cpu_threshold != 0.0 {
+                warn!(
+                    "readpool.unified.cpu-threshold is ignored with group-fair scheduling; use read-cpu-ratio"
+                );
+            }
+            // Reserve workers may pop from a custom queue before parking.
+            // Install the dispatch limit before starting any worker.
+            queue.set_parallelism(config.max_thread_count);
+            let pool = builder.build_fair_pool(queue.clone());
+            (UnifiedReadScheduler::GroupFair { manager, queue }, pool)
+        } else {
+            let controller = manager.derive_controller(UNIFIED_READ_POOL_THREAD.into(), true);
+            let pool = builder.build_priority_pool(controller.clone());
+            (
+                UnifiedReadScheduler::Priority {
+                    manager,
+                    controller,
+                },
+                pool,
+            )
         }
-        let queue = FairQueue::new(
-            manager.clone(),
-            FairQueueConfig {
-                max_tasks,
-                max_tasks_per_group: config.max_tasks_per_resource_group,
-                cpu_cores: SysQuota::cpu_cores_quota(),
-                cpu_ratio: config.read_cpu_ratio,
-                cpu_refill_interval: config.cpu_refill_interval.0,
-                slice_precharge: config.slice_precharge.0,
-                max_idle_service_lag: config.max_idle_service_lag.0,
-                max_time_slice: config.max_time_slice.0,
-            },
-        );
-        // YATP physically starts extra workers to support online growth. Its
-        // custom queue path can pop before parking those surplus workers.
-        // Install the bound before any worker starts, while retaining the
-        // reserve threads needed by scale_pool_size.
-        queue.set_parallelism(config.max_thread_count);
-        manager.register_read_pool(&queue);
-        queue
-    });
-    let pool = if let Some(queue) = fair_queue.as_ref() {
-        builder.build_fair_pool(queue.clone())
     } else {
-        builder.build_multi_level_pool()
+        (
+            UnifiedReadScheduler::Multilevel,
+            builder.build_multi_level_pool(),
+        )
     };
     let time_slice_inspector = Arc::new(TimeSliceInspector::new(&unified_read_pool_name));
     ReadPool::Yatp {
         pool,
-        running_tasks: TaskPriority::priorities().map(|p| {
+        running_tasks: Arc::new(TaskPriority::priorities().map(|p| {
             UNIFIED_READ_POOL_RUNNING_TASKS
                 .with_label_values(&[&unified_read_pool_name, p.as_str()])
-        }),
+        })),
         running_threads: {
             let running_threads =
                 UNIFIED_READ_POOL_RUNNING_THREADS.with_label_values(&[&unified_read_pool_name]);
@@ -833,8 +916,7 @@ pub fn build_yatp_read_pool_with_name<E: Engine, R: FlowStatsReporter>(
         },
         max_tasks,
         pool_size: config.max_thread_count,
-        fair_queue,
-        resource_manager,
+        scheduler,
         time_slice_inspector,
     }
 }
@@ -906,7 +988,9 @@ impl ReadPoolCpuTimeTracker {
 
         let mut current_total_cpu_time = 0i64;
         let pid = tikv_util::sys::thread::process_id();
-        let tids: Vec<_> = tikv_util::sys::thread::thread_ids(pid).unwrap();
+        let Ok(tids) = tikv_util::sys::thread::thread_ids::<Vec<_>>(pid) else {
+            return self.prev_cpu_usage_per_second;
+        };
         // Collect CPU stats for each cached read pool worker thread
         for &tid in &tids {
             if let Ok(stat) = full_thread_stat(pid, tid) {
@@ -992,7 +1076,7 @@ impl Runnable for ReadPoolConfigRunner {
                     let fair_tasks_per_worker = match &self.handle {
                         ReadPoolHandle::Yatp {
                             max_tasks,
-                            fair_queue: Some(_),
+                            scheduler: UnifiedReadScheduler::GroupFair { .. },
                             ..
                         } => Some(max_tasks.saturating_div(self.core_thread_count)),
                         _ => None,
@@ -1016,15 +1100,9 @@ impl Runnable for ReadPoolConfigRunner {
             }
             Task::CpuThreshold(s) => {
                 self.cpu_threshold = s;
-                if matches!(
-                    &self.handle,
-                    ReadPoolHandle::Yatp {
-                        fair_queue: Some(_),
-                        ..
-                    }
-                ) {
+                if self.handle.uses_group_fair_queue() {
                     warn!(
-                        "readpool.unified.cpu-threshold is ignored with resource control; use read-cpu-ratio"
+                        "readpool.unified.cpu-threshold is ignored with group-fair scheduling; use read-cpu-ratio"
                     );
                 }
             }
@@ -1062,10 +1140,8 @@ impl ReadPoolConfigRunner {
     // off, which is the only case where there is no verdict to follow.
     fn control_tick(&self) -> Duration {
         match &self.handle {
-            ReadPoolHandle::Yatp {
-                resource_manager, ..
-            } => resource_manager
-                .as_ref()
+            ReadPoolHandle::Yatp { scheduler, .. } => scheduler
+                .manager()
                 .map_or(CONTROL_TICK, |rm| rm.control_tick()),
             _ => CONTROL_TICK,
         }
@@ -1073,35 +1149,48 @@ impl ReadPoolConfigRunner {
 
     // Adjust pool size using based on thread utilization or cpu utilization.
     fn adjust_pool_size(&mut self) {
-        // The shared CPU gate owns the RC read budget. Keep enough configured
-        // workers to use that budget instead of interpreting gate-induced idle
-        // time as a reason to repeatedly shrink the pool.
-        let fair_cpu_budget = match &self.handle {
-            ReadPoolHandle::Yatp {
-                fair_queue: Some(queue),
-                ..
-            } => Some(queue.cpu_budget_cores()),
-            _ => None,
-        };
         let read_pool_cpu = self.cpu_time_tracker.get_unified_read_pool_cpu();
-        let target_cpu_cores = fair_cpu_budget.unwrap_or_else(|| {
-            if self.cpu_threshold > 0.0 {
-                self.cpu_threshold * SysQuota::cpu_cores_quota()
-            } else {
-                SysQuota::cpu_cores_quota()
-            }
-        });
-        // Keep observability current even when worker autoscaling is disabled.
-        // In RC mode the target reflects the queue's fixed CPU gate budget;
-        // this periodic measurement does not adjust that budget.
         READ_POOL_CPU_VEC
             .with_label_values(&["current"])
             .set(read_pool_cpu * 100.0);
+        let manager = match &self.handle {
+            ReadPoolHandle::Yatp {
+                scheduler: UnifiedReadScheduler::GroupFair { queue, .. },
+                ..
+            } => {
+                // Gate-induced idle time must not shrink the pool below its CPU budget.
+                READ_POOL_CPU_VEC
+                    .with_label_values(&["target"])
+                    .set(queue.cpu_budget_cores() * 100.0);
+                self.reset_thread_count();
+                return;
+            }
+            ReadPoolHandle::Yatp { scheduler, .. } => scheduler.manager().cloned(),
+            _ => unreachable!(),
+        };
+        let configured_cpu = if self.cpu_threshold > 0.0 {
+            self.cpu_threshold * SysQuota::cpu_cores_quota()
+        } else {
+            SysQuota::cpu_cores_quota()
+        };
+        let (target_cpu_cores, scale_out_allowed) = match &manager {
+            Some(manager) if self.auto_adjust => (
+                configured_cpu.min(
+                    manager
+                        .compute_read_pool_target_cpu(read_pool_cpu, self.interval.as_secs_f64()),
+                ),
+                manager.read_pool_scale_up_allowed(),
+            ),
+            _ => (configured_cpu, true),
+        };
         READ_POOL_CPU_VEC
             .with_label_values(&["target"])
             .set(target_cpu_cores * 100.0);
-        if !self.auto_adjust || fair_cpu_budget.is_some() {
+        if !self.auto_adjust {
             self.reset_thread_count();
+            if let Some(manager) = manager {
+                manager.reset_group_priorities();
+            }
             return;
         }
 
@@ -1117,6 +1206,7 @@ impl ReadPoolConfigRunner {
 
         // Thread-utilization ladder (process CPU, thread usage, queue depth).
         let busy_thread_scale_out = self.cur_thread_count < self.max_thread_count
+            && scale_out_allowed
             && process_cpu * (self.cur_thread_count as f64 + 1.0) / (self.cur_thread_count as f64)
                 < target_cpu_cores
             && thread_usage > self.cur_thread_count as f64 * READ_POOL_THREAD_HIGH_THRESHOLD
@@ -1128,7 +1218,8 @@ impl ReadPoolConfigRunner {
 
         let busy_cpu_scale_in = read_pool_cpu > (1.0 + LEEWAY_FRACTION) * target_cpu_cores;
         let busy_cpu_scale_out = read_pool_cpu < LEEWAY_FACTOR * target_cpu_cores
-            && self.cur_thread_count < self.core_thread_count;
+            && self.cur_thread_count < self.core_thread_count
+            && scale_out_allowed;
 
         let new_thread_count = if busy_cpu_scale_in {
             // CPU threshold takes precedence over busy thread scaling conditions
@@ -1151,6 +1242,13 @@ impl ReadPoolConfigRunner {
         };
 
         self.set_thread_count(new_thread_count);
+        if let Some(manager) = manager {
+            if busy_cpu_scale_in {
+                manager.deprioritize_over_quota_groups();
+            } else if self.cur_thread_count == self.core_thread_count {
+                manager.reset_group_priorities();
+            }
+        }
     }
 
     /// Resizes the pool, no-op if it is already at `new_thread_count`.
@@ -1296,6 +1394,10 @@ mod metrics {
             &["name"]
         )
         .unwrap();
+        pub static ref UNIFIED_READ_POOL_EVICTED_TASKS: IntCounter = register_int_counter!(
+            "tikv_unified_read_pool_evicted_tasks",
+            "Number of tasks evicted from the unified read pool by higher-priority tasks"
+        ).unwrap();
         // Splits the two ServerIsBusy sources: wait gate and capacity gate.
         pub static ref UNIFIED_READ_POOL_BUSY_THRESHOLD_REJECTED: IntCounterVec =
             register_int_counter_vec!(
@@ -1339,11 +1441,21 @@ mod tests {
     use futures_executor::block_on;
     use kvproto::kvrpcpb::ResourceControlContext;
     use raftstore::store::{ReadStats, WriteStats};
-    use resource_control::{ResourceGroupManager, config::Config as ResourceControlConfig};
+    use resource_control::{
+        ResourceGroupManager,
+        config::{Config as ResourceControlConfig, ReadScheduler},
+    };
     use tikv_util::resource_control::DEFAULT_RESOURCE_GROUP_NAME;
 
     use super::*;
     use crate::storage::TestEngineBuilder;
+
+    fn fair_group_manager() -> Arc<ResourceGroupManager> {
+        Arc::new(ResourceGroupManager::new(ResourceControlConfig {
+            read_scheduler: ReadScheduler::GroupFair,
+            ..Default::default()
+        }))
+    }
 
     #[derive(Clone)]
     struct DummyReporter;
@@ -1917,12 +2029,21 @@ mod tests {
 
     #[test]
     fn test_admission_future_preserves_request_tracker() {
-        for controlled in [false, true] {
+        for mode in [
+            None,
+            Some(ReadScheduler::Legacy),
+            Some(ReadScheduler::GroupFair),
+        ] {
             let config = UnifiedReadPoolConfig {
                 max_thread_count: 1,
                 ..Default::default()
             };
-            let manager = controlled.then(|| Arc::new(ResourceGroupManager::default()));
+            let manager = mode.map(|read_scheduler| {
+                Arc::new(ResourceGroupManager::new(ResourceControlConfig {
+                    read_scheduler,
+                    ..Default::default()
+                }))
+            });
             let pool = build_yatp_read_pool(
                 &config,
                 DummyReporter,
@@ -1954,9 +2075,7 @@ mod tests {
             )) {
                 futures::future::Either::Left((result, _)) => result.unwrap(),
                 futures::future::Either::Right(((), _pending_task)) => {
-                    panic!(
-                        "tracker propagation task did not finish within 10s: controlled={controlled}"
-                    );
+                    panic!("tracker propagation task did not finish within 10s: mode={mode:?}");
                 }
             };
             tracker::GLOBAL_TRACKERS.remove(token);
@@ -1967,8 +2086,42 @@ mod tests {
     }
 
     #[test]
+    fn test_legacy_pool_pressure_and_phase_release() {
+        let manager = Arc::new(ResourceGroupManager::new(ResourceControlConfig {
+            enable_fair_scheduling: true,
+            ..Default::default()
+        }));
+        let (mut runner, worker) = test_runner(true, Some(manager.clone()));
+        let controller = match &runner.handle {
+            ReadPoolHandle::Yatp {
+                scheduler: UnifiedReadScheduler::Priority { controller, .. },
+                ..
+            } => controller.clone(),
+            _ => panic!("the default RC pool must use the legacy priority controller"),
+        };
+
+        manager.set_bg_cpu_at_floor(true);
+        manager.online_adjust_resource_quota(90.0);
+        runner.cpu_time_tracker.set_test_cpu_utilization(4.0);
+        for _ in 0..20 {
+            runner.adjust_pool_size();
+        }
+        assert_eq!(runner.cur_thread_count, 3);
+
+        let group = DEFAULT_RESOURCE_GROUP_NAME;
+        manager.record_ru_consumption(group, 1000);
+        controller.set_group_phase(group.as_bytes(), true);
+        let phase_one = controller.get_priority(group.as_bytes(), CommandPri::Normal);
+        runner.auto_adjust = false;
+        runner.adjust_pool_size();
+        assert_eq!(runner.cur_thread_count, runner.core_thread_count);
+        assert!(controller.get_priority(group.as_bytes(), CommandPri::Normal) < phase_one);
+        worker.stop();
+    }
+
+    #[test]
     fn test_fair_pool_keeps_configured_workers() {
-        let manager = Arc::new(ResourceGroupManager::default());
+        let manager = fair_group_manager();
         let (mut runner, worker) = test_runner(true, Some(manager));
         runner.cpu_threshold = 0.01;
         runner.cpu_time_tracker.set_test_cpu_utilization(100.0);
@@ -1992,7 +2145,7 @@ mod tests {
                 &config,
                 DummyReporter,
                 TestEngineBuilder::new().build().unwrap(),
-                controlled.then(|| Arc::new(ResourceGroupManager::default())),
+                controlled.then(fair_group_manager),
                 CleanupMethod::InPlace,
                 false,
             );
@@ -2014,14 +2167,9 @@ mod tests {
                     Err(ReadPoolError::TaskCanceled)
                 ));
                 assert!(block_on(rx).is_err());
-                if let ReadPoolHandle::Yatp {
-                    fair_queue: Some(queue),
-                    ..
-                } = handle
-                {
-                    assert_eq!(queue.snapshot().live_tasks, 0);
-                    assert_eq!(queue.snapshot().queued, 0);
-                }
+                let queue = handle.group_fair_queue().unwrap();
+                assert_eq!(queue.snapshot().live_tasks, 0);
+                assert_eq!(queue.snapshot().queued, 0);
             } else {
                 // The public guard must not alter non-RC detached-task behavior.
                 block_on(admission).unwrap();
@@ -2037,7 +2185,7 @@ mod tests {
             max_tasks_per_worker: 2,
             ..Default::default()
         };
-        let manager = Arc::new(ResourceGroupManager::default());
+        let manager = fair_group_manager();
         let pool = build_yatp_read_pool(
             &config,
             DummyReporter,
@@ -2047,13 +2195,7 @@ mod tests {
             false,
         );
         let handle = pool.handle();
-        let queue = match &handle {
-            ReadPoolHandle::Yatp {
-                fair_queue: Some(queue),
-                ..
-            } => queue.clone(),
-            _ => unreachable!(),
-        };
+        let queue = handle.group_fair_queue().unwrap();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         block_on(handle.spawn(
@@ -2110,7 +2252,7 @@ mod tests {
             &config,
             DummyReporter,
             TestEngineBuilder::new().build().unwrap(),
-            Some(Arc::new(ResourceGroupManager::default())),
+            Some(fair_group_manager()),
             CleanupMethod::InPlace,
             false,
         );
@@ -2159,13 +2301,7 @@ mod tests {
         // its dispatch slot so the second task can run. Both retain live
         // capacity until their independent IO waiters complete.
         started2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let queue = match &existing_handle {
-            ReadPoolHandle::Yatp {
-                fair_queue: Some(queue),
-                ..
-            } => queue,
-            _ => unreachable!(),
-        };
+        let queue = existing_handle.group_fair_queue().unwrap();
         assert_eq!(queue.snapshot().live_tasks, 2);
         drop((tx1, tx2));
     }
@@ -2184,7 +2320,7 @@ mod tests {
 
         for control in [false, true] {
             let name = format!("test_yatp_task_poll_duration_metric_{}", control);
-            let resource_manager = control.then(|| Arc::new(ResourceGroupManager::default()));
+            let resource_manager = control.then(fair_group_manager);
             let config = UnifiedReadPoolConfig {
                 min_thread_count: 1,
                 max_thread_count: 2,
@@ -2272,13 +2408,22 @@ mod tests {
         //   here, so all tasks are "medium".
         // - Resource group priority (1 vs 16) controls the strict business-priority
         //   comparison. Only the higher-priority group may evict queued work.
-        let resource_manager = Arc::new(ResourceGroupManager::default());
+        for read_scheduler in [ReadScheduler::Legacy, ReadScheduler::GroupFair] {
+            test_yatp_eviction_with(read_scheduler);
+        }
+    }
+
+    fn test_yatp_eviction_with(read_scheduler: ReadScheduler) {
+        let resource_manager = Arc::new(ResourceGroupManager::new(ResourceControlConfig {
+            read_scheduler,
+            ..Default::default()
+        }));
         let low_group = new_resource_group_ru("low_group".into(), 5000, 1);
         resource_manager.add_resource_group(low_group);
         let high_group = new_resource_group_ru("high_group".into(), 5000, 16);
         resource_manager.add_resource_group(high_group);
 
-        let name = "test-yatp-eviction";
+        let name = format!("test-yatp-eviction-{read_scheduler:?}");
 
         let config = UnifiedReadPoolConfig {
             min_thread_count: 1,
@@ -2319,9 +2464,11 @@ mod tests {
         // async-only future (oneshot::channel::await) would return Pending
         // immediately, letting the worker loop back and drain tasks 2-4 from
         // the queue before the eviction attempt — causing a race.
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (block_tx, block_rx) = std::sync::mpsc::channel::<()>();
         let task1 = async move {
-            let _ = block_rx.recv();
+            started_tx.send(()).unwrap();
+            let _ = block_rx.recv_timeout(Duration::from_secs(10));
         };
         block_on(handle.spawn(
             task1,
@@ -2333,7 +2480,7 @@ mod tests {
         .unwrap();
 
         // Wait for task1 to be picked up and block the worker.
-        thread::sleep(Duration::from_millis(300));
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
         // Tasks 2-4: these will sit in the global queue since the worker is
         // blocked by task1.
@@ -2404,9 +2551,13 @@ mod tests {
         assert!(
             match &handle {
                 ReadPoolHandle::Yatp {
-                    fair_queue: Some(queue),
+                    scheduler: UnifiedReadScheduler::GroupFair { queue, .. },
                     ..
                 } => queue.snapshot().evicted_tasks >= 1,
+                ReadPoolHandle::Yatp {
+                    scheduler: UnifiedReadScheduler::Priority { .. },
+                    ..
+                } => UNIFIED_READ_POOL_EVICTED_TASKS.get() >= 1,
                 _ => false,
             },
             "eviction counter should be incremented"
@@ -2414,8 +2565,7 @@ mod tests {
 
         // Unblock task1 so the worker thread can resume and the pool can
         // shut down cleanly.
-        let _ = block_tx.send(());
-        thread::sleep(Duration::from_millis(300));
+        block_tx.send(()).unwrap();
     }
 
     #[test]
@@ -2496,15 +2646,23 @@ mod tests {
     }
 
     #[test]
-    fn test_busy_threshold_skips_group_fair_queue() {
+    fn test_busy_threshold_with_read_scheduler() {
+        for read_scheduler in [ReadScheduler::Legacy, ReadScheduler::GroupFair] {
+            check_busy_threshold_with(read_scheduler);
+        }
+    }
+
+    fn check_busy_threshold_with(read_scheduler: ReadScheduler) {
         let config = UnifiedReadPoolConfig {
             min_thread_count: 1,
             max_thread_count: 1,
             max_tasks_per_worker: 100,
             ..Default::default()
         };
-        let resource_manager =
-            Arc::new(ResourceGroupManager::new(ResourceControlConfig::default()));
+        let resource_manager = Arc::new(ResourceGroupManager::new(ResourceControlConfig {
+            read_scheduler,
+            ..Default::default()
+        }));
         resource_manager.add_resource_group(new_resource_group_ru("rc".into(), 5000, 1));
         let engine = TestEngineBuilder::new().build().unwrap();
         let pool = build_yatp_read_pool_with_name(
@@ -2513,7 +2671,7 @@ mod tests {
             engine,
             Some(resource_manager.clone()),
             CleanupMethod::InPlace,
-            "test-busy-threshold-rc".to_owned(),
+            format!("test-busy-threshold-{read_scheduler:?}"),
             false,
         );
         let handle = pool.handle();
@@ -2537,14 +2695,15 @@ mod tests {
             "the wait is still measured, and still reported as a metric"
         );
 
-        // Group fair scheduling is active without a historical/noisy verdict.
+        // Only the group-fair queue ignores the whole-pool estimate before
+        // history has identified an overloaded group.
+        assert!(!resource_manager.has_noisy_groups());
         let skipped = UNIFIED_READ_POOL_BUSY_THRESHOLD_SKIPPED.with_label_values(&["rc"]);
         let before = skipped.get();
-        assert!(!resource_manager.has_noisy_groups());
-        handle.check_busy_threshold(threshold, b"rc").unwrap();
-        assert_eq!(skipped.get(), before + 1);
-        // Deprecated flags must not change scheduling or restore the invalid
-        // whole-pool estimate. The global/per-group hard caps still apply.
+        let fair = read_scheduler == ReadScheduler::GroupFair;
+        assert_eq!(handle.check_busy_threshold(threshold, b"rc").is_ok(), fair);
+        assert_eq!(skipped.get() - before, u64::from(fair));
+
         resource_manager
             .get_config()
             .update(|c| -> Result<(), ()> {
@@ -2554,8 +2713,18 @@ mod tests {
             })
             .unwrap();
         resource_manager.refresh_cached_config();
+        if !fair {
+            handle
+                .check_busy_threshold(threshold, b"rc")
+                .expect_err("no overload yet");
+            resource_manager.record_ru_consumption("rc", 10_000_000);
+            resource_manager.set_bg_cpu_at_floor(true);
+            resource_manager.online_adjust_resource_quota(90.0);
+            resource_manager.online_adjust_resource_quota(90.0);
+            assert!(resource_manager.has_noisy_groups());
+        }
         handle.check_busy_threshold(threshold, b"rc").unwrap();
-        assert_eq!(skipped.get(), before + 2);
+        assert_eq!(skipped.get() - before, u64::from(fair) + 1);
         running_tasks[0].sub(500);
     }
 
@@ -2639,20 +2808,14 @@ mod tests {
             },
             DummyReporter,
             TestEngineBuilder::new().build().unwrap(),
-            Some(Arc::new(ResourceGroupManager::default())),
+            Some(fair_group_manager()),
             CleanupMethod::InPlace,
             "test-fair-pool-parallelism".to_owned(),
             false,
         );
         let handle = pool.handle();
         let mut config_handle = pool.handle();
-        let queue = match &handle {
-            ReadPoolHandle::Yatp {
-                fair_queue: Some(queue),
-                ..
-            } => queue,
-            _ => unreachable!(),
-        };
+        let queue = handle.group_fair_queue().unwrap();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let mut releases = Vec::new();
         for id in 0..3 {
@@ -2719,6 +2882,7 @@ mod tests {
         use std::sync::mpsc::{self, TryRecvError};
 
         let manager = Arc::new(ResourceGroupManager::new(ResourceControlConfig {
+            read_scheduler: ReadScheduler::GroupFair,
             admission_max_delayed_count: 1,
             ..Default::default()
         }));
@@ -2741,7 +2905,7 @@ mod tests {
         let handle = pool.handle();
         let (queue, running_tasks) = match &handle {
             ReadPoolHandle::Yatp {
-                fair_queue: Some(queue),
+                scheduler: UnifiedReadScheduler::GroupFair { queue, .. },
                 running_tasks,
                 ..
             } => (queue.clone(), running_tasks.clone()),

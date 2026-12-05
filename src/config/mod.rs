@@ -2514,10 +2514,10 @@ pub struct UnifiedReadPoolConfig {
     /// global limit across all groups.
     #[online_config(skip)]
     pub max_tasks_per_resource_group: usize,
-    /// Unified RC read-pool CPU budget as a fraction of the process CPU quota.
+    /// Group-fair read-pool CPU budget as a fraction of the process CPU quota.
     #[online_config(skip)]
     pub read_cpu_ratio: f64,
-    /// Minimum wall time between refills of the unified RC read-pool CPU
+    /// Minimum wall time between refills of the group-fair read-pool CPU
     /// budget.
     #[online_config(skip)]
     pub cpu_refill_interval: ReadableDuration,
@@ -2532,8 +2532,9 @@ pub struct UnifiedReadPoolConfig {
     /// Cooperative execution target; indivisible operations may exceed it.
     #[online_config(skip)]
     pub max_time_slice: ReadableDuration,
-    /// Only applies without resource control. RC pools keep configured workers
-    /// and use the shared CPU gate to control execution.
+    /// Automatically adjust the worker count with the legacy scheduler or
+    /// without RC. Group-fair pools keep the configured worker count and
+    /// use a shared CPU gate.
     pub auto_adjust_pool_size: bool,
     /// Maximum CPU usage percentage for the unified read pool (0.0-1.0).
     /// When set to 0, uses the busy thread scaling algorithm only.
@@ -2543,8 +2544,7 @@ pub struct UnifiedReadPoolConfig {
     /// - Prevents scale up when it would exceed threshold - 10% leeway Example:
     ///   0.8 means read pool should not use more than 80% of available CPU
     ///   cores.
-    /// Ignored when resource control is enabled: read-cpu-ratio owns the CPU
-    /// budget and the pool stays at max-thread-count.
+    /// Group-fair pools use read-cpu-ratio and keep max-thread-count workers.
     pub cpu_threshold: f64,
     // FIXME: Add more configs when they are effective in yatp
 }
@@ -6170,6 +6170,10 @@ mod tests {
                 "100".to_owned(),
             ),
             ("raftstore.prevote".to_owned(), "false".to_owned()),
+            (
+                "resource-control.read-scheduler".to_owned(),
+                "group-fair".to_owned(),
+            ),
             (
                 "readpool.unified.cpu-refill-interval".to_owned(),
                 "1ms".to_owned(),

@@ -25,7 +25,7 @@ use raftstore::{
     store::Config as RaftstoreConfig,
 };
 use resource_control::config::{
-    Config as ResourceControlConfig, NoisyDetection, PriorityCtlStrategy,
+    Config as ResourceControlConfig, NoisyDetection, PriorityCtlStrategy, ReadScheduler,
 };
 use security::SecurityConfig;
 use slog::Level;
@@ -925,6 +925,7 @@ fn test_serde_custom_tikv_config() {
         .optimize_for(value.coprocessor.region_max_size());
     value.resource_control = ResourceControlConfig {
         enabled: false,
+        read_scheduler: ReadScheduler::GroupFair,
         priority_ctl_strategy: PriorityCtlStrategy::Aggressive,
         noisy_detection: NoisyDetection::CurrentUsage,
         bg_cpu_throttle_threshold: 60.0,

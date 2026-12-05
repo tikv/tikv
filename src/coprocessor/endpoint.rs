@@ -1917,6 +1917,17 @@ mod tests {
         fn report_write_stats(&self, _: WriteStats) {}
     }
 
+    fn resource_manager_with_scheduler(
+        mode: resource_control::config::ReadScheduler,
+    ) -> Arc<ResourceGroupManager> {
+        Arc::new(ResourceGroupManager::new(
+            resource_control::config::Config {
+                read_scheduler: mode,
+                ..Default::default()
+            },
+        ))
+    }
+
     fn build_yatp_copr(config: Config) -> (Endpoint<RocksEngine>, ReadPool) {
         build_yatp_copr_with_resource_control(config, None)
     }
@@ -1947,7 +1958,8 @@ mod tests {
     }
 
     fn assert_queued_rc_request_cancellation(streaming: bool) {
-        let manager = Arc::new(ResourceGroupManager::default());
+        let manager =
+            resource_manager_with_scheduler(resource_control::config::ReadScheduler::GroupFair);
         let pool = build_yatp_read_pool(
             &UnifiedReadPoolConfig {
                 max_thread_count: 1,
@@ -1961,13 +1973,7 @@ mod tests {
             false,
         );
         let handle = pool.handle();
-        let queue = match &handle {
-            ReadPoolHandle::Yatp {
-                fair_queue: Some(queue),
-                ..
-            } => queue.clone(),
-            _ => unreachable!(),
-        };
+        let queue = handle.group_fair_queue().unwrap().clone();
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         block_on(handle.spawn(
@@ -2507,32 +2513,37 @@ mod tests {
     }
 
     #[test]
-    fn test_fair_pool_request_and_finalizer_semaphores() {
-        for background_limit in [None, Some(0), Some(3)] {
-            let config = Config {
-                end_point_max_concurrency: 1,
-                end_point_max_bg_concurrency: background_limit,
-                ..Default::default()
-            };
-            let (copr, _read_pool) = build_yatp_copr_with_resource_control(
-                config,
-                Some(Arc::new(ResourceGroupManager::default())),
-            );
-            assert!(copr.read_pool.uses_group_fair_queue());
-            for group in [SemaphoreGroup::Shared, SemaphoreGroup::BackgroundLimited] {
-                let semaphore = copr.request_semaphore(group);
-                let finalizer =
-                    copr.build_batch_merge_finalizer(kvrpcpb::Context::default(), 0, group);
-                if group == SemaphoreGroup::BackgroundLimited && background_limit == Some(3) {
-                    let semaphore = semaphore.unwrap();
-                    assert_eq!(semaphore.available_permits(), 3);
-                    assert!(Arc::ptr_eq(
-                        &semaphore,
-                        finalizer.semaphore.as_ref().unwrap()
-                    ));
-                } else {
-                    assert!(semaphore.is_none());
-                    assert!(finalizer.semaphore.is_none());
+    fn test_rc_scheduler_request_and_finalizer_semaphores() {
+        use resource_control::config::ReadScheduler;
+
+        for mode in [ReadScheduler::Legacy, ReadScheduler::GroupFair] {
+            for background_limit in [None, Some(0), Some(3)] {
+                let config = Config {
+                    end_point_max_concurrency: 1,
+                    end_point_max_bg_concurrency: background_limit,
+                    ..Default::default()
+                };
+                let (copr, _read_pool) = build_yatp_copr_with_resource_control(
+                    config,
+                    Some(resource_manager_with_scheduler(mode)),
+                );
+                for group in [SemaphoreGroup::Shared, SemaphoreGroup::BackgroundLimited] {
+                    let expected = if group == SemaphoreGroup::BackgroundLimited
+                        && background_limit == Some(3)
+                    {
+                        Some(3)
+                    } else {
+                        (mode == ReadScheduler::Legacy).then_some(1)
+                    };
+                    let semaphore = copr.request_semaphore(group);
+                    assert_eq!(semaphore.as_ref().map(|s| s.available_permits()), expected);
+                    let finalizer =
+                        copr.build_batch_merge_finalizer(kvrpcpb::Context::default(), 0, group);
+                    match (semaphore, finalizer.semaphore) {
+                        (Some(request), Some(merge)) => assert!(Arc::ptr_eq(&request, &merge)),
+                        (None, None) => (),
+                        _ => panic!("finalizer must use the request semaphore policy"),
+                    }
                 }
             }
         }
@@ -2565,7 +2576,8 @@ mod tests {
             }
         }
 
-        let manager = Arc::new(ResourceGroupManager::default());
+        let manager =
+            resource_manager_with_scheduler(resource_control::config::ReadScheduler::GroupFair);
         for name in ["busy", "other"] {
             let mut group = ResourceGroup::new();
             group.set_name(name.to_owned());

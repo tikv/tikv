@@ -2975,10 +2975,15 @@ mod tests {
     }
 
     #[test]
-    fn test_health_feedback_attacher_keeps_noisy_groups_present_when_write_gate_changes() {
+    fn test_group_fair_health_feedback_keeps_noisy_groups_present_when_write_gate_changes() {
         let health_controller = HealthController::new();
         let seq = Arc::new(AtomicU64::new(1));
-        let resource_manager = Arc::new(ResourceGroupManager::default());
+        let resource_manager = Arc::new(ResourceGroupManager::new(
+            resource_control::config::Config {
+                read_scheduler: resource_control::config::ReadScheduler::GroupFair,
+                ..Default::default()
+            },
+        ));
 
         let mut a = HealthFeedbackAttacher::new(
             1,
@@ -2992,7 +2997,7 @@ mod tests {
                 .get_config()
                 .update(|cfg| -> Result<(), ()> {
                     cfg.enable_write_admission_control = write_admission;
-                    // These compatibility flags no longer classify reads.
+                    // Group-fair reads do not classify groups from usage history.
                     cfg.enable_fair_scheduling = true;
                     cfg.enable_read_admission_control = true;
                     Ok(())

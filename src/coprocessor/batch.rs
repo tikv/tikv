@@ -152,8 +152,7 @@ impl BatchMergeFinalizer {
         // high command priority and the highest group priority put it in
         // the top level and tier so a throttled group's finished results
         // are not starved behind other groups' scans. The group name stays,
-        // so the merge's CPU is attributed to the request's group and counts
-        // against its high-priority scheduling lane's virtual time.
+        // so the merge charges the request's resource group at either priority.
         resource_control_ctx.override_priority = HIGH_PRIORITY as u64;
         let metadata = TaskMetadata::from_ctx(&resource_control_ctx);
         let (submission, cancellation) =
@@ -631,17 +630,16 @@ mod tests {
             },
             DummyReporter,
             TestEngineBuilder::new().build().unwrap(),
-            Some(Arc::new(ResourceGroupManager::default())),
+            Some(Arc::new(ResourceGroupManager::new(
+                resource_control::config::Config {
+                    read_scheduler: resource_control::config::ReadScheduler::GroupFair,
+                    ..Default::default()
+                },
+            ))),
             CleanupMethod::InPlace,
             false,
         );
-        let queue = match pool.handle() {
-            ReadPoolHandle::Yatp {
-                fair_queue: Some(queue),
-                ..
-            } => queue,
-            _ => unreachable!(),
-        };
+        let queue = pool.handle().group_fair_queue().unwrap().clone();
         (pool, queue)
     }
 

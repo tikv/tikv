@@ -193,7 +193,7 @@ impl TaskScheduleHistograms {
 }
 
 #[derive(Clone)]
-pub struct YatpPoolRunner<T: PoolTicker> {
+pub struct YatpPoolRunner<T: PoolTicker, const GROUP_FAIR: bool = false> {
     inner: FutureRunner,
     ticker: TickerWrapper<T>,
     props: Option<GroupProperties>,
@@ -207,7 +207,7 @@ pub struct YatpPoolRunner<T: PoolTicker> {
     schedule_exec_durations: TaskScheduleHistograms,
 }
 
-impl<T: PoolTicker> Runner for YatpPoolRunner<T> {
+impl<T: PoolTicker, const GROUP_FAIR: bool> Runner for YatpPoolRunner<T, GROUP_FAIR> {
     type TaskCell = TaskCell;
 
     fn start(&mut self, local: &mut Local<Self::TaskCell>) {
@@ -228,7 +228,8 @@ impl<T: PoolTicker> Runner for YatpPoolRunner<T> {
     }
 
     fn handle(&mut self, local: &mut Local<Self::TaskCell>, mut task_cell: Self::TaskCell) -> bool {
-        let _dispatch = fair_queue::DispatchGuard::install();
+        // Only the custom queue puts a dispatch reservation in worker-local storage.
+        let _dispatch = GROUP_FAIR.then(fair_queue::DispatchGuard::install);
         let extras = task_cell.mut_extras();
         let priority = priority_from_task_meta(extras.metadata());
         let start_time =
@@ -287,7 +288,7 @@ impl<T: PoolTicker> Runner for YatpPoolRunner<T> {
     }
 }
 
-impl<T: PoolTicker> YatpPoolRunner<T> {
+impl<T: PoolTicker, const GROUP_FAIR: bool> YatpPoolRunner<T, GROUP_FAIR> {
     fn new(
         inner: FutureRunner,
         ticker: TickerWrapper<T>,
@@ -464,7 +465,7 @@ impl<T: PoolTicker> YatpPoolBuilder<T> {
     }
 
     pub fn build_single_level_pool(self) -> ThreadPool<TaskCell> {
-        let (builder, runner) = self.create_builder();
+        let (builder, runner) = self.create_builder::<false>();
         builder.build_with_queue_and_runner(
             yatp::queue::QueueType::SingleLevel,
             yatp::pool::CloneRunnerBuilder(runner),
@@ -482,7 +483,7 @@ impl<T: PoolTicker> YatpPoolBuilder<T> {
                 .cleanup_interval(self.cleanup_method.preferred_interval()),
         );
         let pending_task = self.try_spawn_cleanup(multilevel_builder.cleanup_fn());
-        let (builder, read_pool_runner) = self.create_builder();
+        let (builder, read_pool_runner) = self.create_builder::<false>();
         let runner_builder =
             multilevel_builder.runner_builder(CloneRunnerBuilder(read_pool_runner));
         let pool = builder
@@ -508,7 +509,7 @@ impl<T: PoolTicker> YatpPoolBuilder<T> {
             priority_provider,
         );
         let pending_task = self.try_spawn_cleanup(priority_builder.cleanup_fn());
-        let (builder, read_pool_runner) = self.create_builder();
+        let (builder, read_pool_runner) = self.create_builder::<false>();
         let runner_builder = priority_builder.runner_builder(CloneRunnerBuilder(read_pool_runner));
         let pool = builder
             .build_with_queue_and_runner(QueueType::Priority(priority_builder), runner_builder);
@@ -529,7 +530,7 @@ impl<T: PoolTicker> YatpPoolBuilder<T> {
         );
         // Group histories clean themselves on insertion. No internal cleanup
         // future needs an admission permit or competes for CPU budget.
-        let (builder, runner) = self.create_builder();
+        let (builder, runner) = self.create_builder::<true>();
         let runner_builder = queue_builder.runner_builder(CloneRunnerBuilder(runner));
         builder.build_with_queue_and_runner(queue_builder.into(), runner_builder)
     }
@@ -567,7 +568,9 @@ impl<T: PoolTicker> YatpPoolBuilder<T> {
         self.cleanup_method.try_spawn(cleanup)
     }
 
-    fn create_builder(mut self) -> (yatp::Builder, YatpPoolRunner<T>) {
+    fn create_builder<const GROUP_FAIR: bool>(
+        mut self,
+    ) -> (yatp::Builder, YatpPoolRunner<T, GROUP_FAIR>) {
         let name = self.name_prefix.unwrap_or_else(|| "yatp_pool".to_string());
         let mut builder = yatp::Builder::new(thd_name!(name));
         builder

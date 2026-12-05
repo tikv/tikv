@@ -68,11 +68,10 @@ High-risk service contracts:
 - region-error and timeout mapping from storage/raftstore to RPCs
 - `HealthFeedback.noisy_groups` presence is distinct from an empty name list.
   Without a resource manager the field stays absent. With a manager it stays
-  present, including when foreground write admission is disabled, so an empty
-  verdict clears earlier client state. Historical noisy names are exposed only
-  when `enable-write-admission-control` is enabled; the deprecated read flags
-  do not enable them. These names come from shared read/write usage attribution,
-  not from the unified read pool's weighted fair scheduler.
+  present so an empty verdict clears earlier client state. Write admission
+  enables reporting in both read-scheduler modes. In `legacy`, enabling
+  `enable-fair-scheduling` or `enable-read-admission-control` also enables
+  reporting. The names come from shared historical read/write usage.
 
 ## Start Here
 

@@ -101,11 +101,9 @@
 
 ## Configurations for the single thread pool serving read requests.
 [readpool.unified]
-## With resource control enabled, this pool keeps max-thread-count workers.
-## auto-adjust-pool-size and cpu-threshold do not control the RC pool;
-## read-cpu-ratio sets its CPU gate budget. Existing explicit quota-limiter and
-## background limits still apply. Without resource control, the existing thread
-## autoscaling and cpu-threshold behavior is unchanged.
+## With resource-control.read-scheduler = "group-fair" and resource control enabled,
+## the pool keeps max-thread-count workers and uses read-cpu-ratio for its CPU
+## budget. The legacy scheduler supports auto-adjust-pool-size and cpu-threshold.
 
 ## The minimal working thread count of the thread pool.
 # min-thread-count = 1
@@ -117,13 +115,12 @@
 ## Size of the stack for each thread in the thread pool.
 # stack-size = "10MB"
 
-## Live-task capacity per configured worker. With resource control enabled,
+## Live-task capacity per configured worker. With the group-fair scheduler,
 ## this times max-thread-count is the global limit across all resource groups
 ## and priorities, including queued, running, and async-waiting admitted tasks.
 # max-tasks-per-worker = 2000
 
-## The following settings apply to RC unified read pools and require
-## a restart to take effect.
+## The following settings apply to the group-fair scheduler and require a restart.
 
 ## Base live-task capacity per resource group, scaled by its positive quota weight
 ## with a minimum and an upper bound. The global live-task limit still applies.
@@ -203,11 +200,18 @@
 
 [resource-control]
 ## Whether to enable resource control.
-## When set to true, TiKV will use the priority queue to schedule the queued read/write requests from
-## foreground users. The scheduling priority of a request is inversely related to the amount of resources
-## already consumed by the resource group that receives this request, and positively related to the quota
-## of the corresponding resource group.
 # enabled = true
+
+## Scheduler for a resource-controlled unified read pool. Requires a TiKV restart.
+## "legacy" uses the priority queue and honors the two protection settings below.
+## "group-fair" schedules resource groups by weighted virtual time, then picks
+## tasks within the selected group. It uses the CPU budget under readpool.unified.
+# read-scheduler = "legacy"
+
+## In legacy mode, deprioritize noisy groups when the read pool scales down.
+# enable-fair-scheduling = false
+## In legacy mode, apply historical CPU admission control to foreground reads.
+# enable-read-admission-control = false
 
 ## Include CPU time and write bytes from other TiKV stores, reported by clients,
 ## in the unified read pool's per-resource-group virtual time. Online changes
@@ -223,10 +227,8 @@
 # priority-ctl-strategy = "moderate"
 
 ## How resource control attributes a foreground CPU overload using shared
-## read/write usage. The selected groups' historical limiter applies only to
-## foreground write admission; unified reads use weighted group scheduling and
-## their own CPU budget. Client noisy-group feedback is enabled only with
-## enable-write-admission-control.
+## read/write usage. These groups can be throttled by foreground write admission
+## in either mode, and by the read protection settings in legacy mode.
 ## Value options:
 ## - "baseline". Blame the groups furthest above their own quiet-window baseline,
 ##               so a group that is simply large is not blamed for an overload
@@ -297,8 +299,7 @@
 
 ## Period of quota adjustment and historical noisy-group detection while the node is quiet.
 ## A group is named only after two ticks of sustained overshoot, so this is how long an idle
-## node takes to notice load. RC unified read pools keep their configured worker count and
-## use readpool.unified.read-cpu-ratio for their separate CPU budget.
+## node takes to notice load. The legacy read pool also uses this interval to adjust workers.
 ## Range 1s to 60s. Not hot-reloadable; changing it requires a restart.
 # normal-control-interval = "10s"
 

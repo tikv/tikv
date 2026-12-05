@@ -72,10 +72,9 @@ It is a read-heavy hot path and directly impacts query latency.
   and with the highest resource-group override priority, which places it in
   the top scheduling tier so a throttled group's completed results are not
   starved behind other groups' scans in the priority queue. The request's
-  group name is kept for CPU attribution. In the fair pool its CPU advances
-  that group's high-priority scheduling lane's virtual time; this does not
-  charge the virtual time of its other priority lanes. Pool-full
-  rejection remains possible and returns no partial data.
+  group name is kept for CPU attribution. In the group-fair pool, all
+  priorities in the same group share the VT charged for finalization.
+  Pool-full rejection remains possible and returns no partial data.
   This applies to both serial and concurrent batches with merging enabled.
   Pool and semaphore waits have no time limit, so they may retain buffered
   results after the client times out. Dropping the caller cancels a merge still
@@ -107,8 +106,9 @@ collection and finalization are in `src/coprocessor/batch.rs`.
   `src/coprocessor/readpool_impl.rs::build_read_pool`,
   `src/coprocessor/endpoint.rs::Endpoint::new`, and
   `src/server/service/kv.rs` as the RPC entry path.
-- `Endpoint::new` selects semaphores from the actual read-pool mode. Legacy
-  Yatp pools use a shared semaphore controlled by
+- `Endpoint::new` selects semaphores from the actual read-pool mode.
+  `resource-control.read-scheduler = "legacy"` (the default) and the non-RC
+  unified pool use a shared semaphore controlled by
   `server.end-point-max-concurrency`. Resource-group fair pools omit it:
   whole-request permits held across yields would prevent other groups from
   reaching the fair scheduler. Fair-pool CPU and live-task limits still apply.
@@ -129,14 +129,14 @@ collection and finalization are in `src/coprocessor/batch.rs`.
 - Online config is limited but real: `Endpoint::config_manager()` exposes
   `CopConfigManager`, which currently updates memory quota. If config scope
   expands, update lifecycle and operational sections in this guide together.
-- In an RC unified read pool, the unary response future and the entire
+- In the group-fair pool, the unary response future and the entire
   streaming response own a `ReadPoolCancellationGuard`. Dropping either
   cancels its queued task without waiting for the CPU gate to reopen and
   releases the task's live-capacity and memory permits. An IO-waiting inner
   future can also be dropped without waiting for its external operation to
   complete. A running poll sees cancellation when it returns; synchronous
-  execution is not forcibly interrupted. Non-RC pools keep their existing
-  detached behavior.
+  execution is not forcibly interrupted. Legacy and non-RC pools retain
+  their existing cancellation behavior.
 
 ## Data Model And Metadata Contracts
 
@@ -272,7 +272,7 @@ collection and finalization are in `src/coprocessor/batch.rs`.
   is delivery of admitted work, not new work: it neither waits for
   background-limiter admission nor queues below lower-priority new scans. Its
   CPU stays attributed to the request's group and, in the fair pool, is charged
-  to the high-priority lane. Fair-pool capacity and CPU gating still apply.
+  to the shared group VT. Fair-pool capacity and CPU gating still apply.
 - Serial batch execution must keep at most one task from the request active
   without changing result-merging or response-order semantics.
 
