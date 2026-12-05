@@ -130,12 +130,14 @@ Hot contracts to review carefully:
 ## Cross-Component Contract: Unified Read Pool
 
 With resource control enabled, TiKV constructs one pool at startup according to
-`resource-control.read-scheduler`. Changing the mode requires restarting TiKV.
+`resource-control.read-scheduler`. Omission selects `group-fair`, including on
+upgrade. To keep using the priority pool and its historical read protections,
+set `read-scheduler = "legacy"` before restarting TiKV.
 
 | Mode | Scheduling and admission | Concurrency and CPU |
 | --- | --- | --- |
-| `legacy` (default) | The priority pool uses `ResourceController`. `enable-fair-scheduling` enables historical Phase 0/1 ordering. `enable-read-admission-control` enables foreground admission based on group debt. | The shared Cop semaphore and the configured read-pool autoscaler retain their existing behavior. |
-| `group-fair` | The queue selects a resource group by priority and weighted VT, then uses MLFQ within that group and priority. Foreground reads use queue admission and bypass historical debt. | The queue bounds live tasks, active dispatches and CPU usage. Ordinary Cop requests bypass the shared semaphore. |
+| `group-fair` (default) | The queue selects a resource group by priority and weighted VT, then uses MLFQ within that group and priority. Foreground reads use queue admission and bypass historical debt. | The queue bounds live tasks, active dispatches and CPU usage. Ordinary Cop requests bypass the shared semaphore. |
+| `legacy` | The priority pool uses `ResourceController`. `enable-fair-scheduling` enables historical Phase 0/1 ordering. `enable-read-admission-control` enables foreground admission based on group debt. | The shared Cop semaphore and the configured read-pool autoscaler retain their existing behavior. |
 
 Without resource control, the existing unified multilevel pool remains in use.
 Both RC modes honor `resource-control.enable-read-pool-remote-penalty`

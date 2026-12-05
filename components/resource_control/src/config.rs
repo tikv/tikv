@@ -11,8 +11,8 @@ use crate::{CONTROL_TICK, CONTROL_TICK_OVERLOADED};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReadScheduler {
-    #[default]
     Legacy,
+    #[default]
     GroupFair,
 }
 
@@ -436,20 +436,23 @@ mod tests {
 
     #[test]
     fn test_read_scheduler_selection() {
-        assert_eq!(Config::default().read_scheduler, ReadScheduler::Legacy);
-        let legacy: Config = serde_json::from_str(r#"{"enable-fair-scheduling":true}"#).unwrap();
-        assert!(legacy.reports_noisy_groups());
-        let mut switched = legacy.clone();
-        switched.read_scheduler = ReadScheduler::GroupFair;
-        assert!(
-            legacy.diff(&switched).is_empty(),
-            "scheduler changes require a restart"
-        );
+        assert_eq!(Config::default().read_scheduler, ReadScheduler::GroupFair);
         let mut fair: Config = serde_json::from_str(
-            r#"{"read-scheduler":"group-fair","enable-fair-scheduling":true,"enable-read-admission-control":true}"#,
-        ).unwrap();
+            r#"{"enable-fair-scheduling":true,"enable-read-admission-control":true}"#,
+        )
+        .unwrap();
+        assert_eq!(fair.read_scheduler, ReadScheduler::GroupFair);
         assert!(!fair.protects_reads());
         assert!(!fair.reports_noisy_groups());
+        let legacy: Config = serde_json::from_str(
+            r#"{"read-scheduler":"legacy","enable-fair-scheduling":true,"enable-read-admission-control":true}"#,
+        ).unwrap();
+        assert_eq!(legacy.read_scheduler, ReadScheduler::Legacy);
+        assert!(legacy.reports_noisy_groups());
+        assert!(
+            legacy.diff(&fair).is_empty(),
+            "scheduler changes require a restart"
+        );
         fair.enable_write_admission_control = true;
         assert!(fair.reports_noisy_groups());
         assert!(serde_json::from_str::<Config>(r#"{"read-scheduler":"unknown"}"#).is_err());
@@ -606,7 +609,10 @@ mod tests {
     /// copy the coprocessor reads per request on the next tick's refresh.
     #[test]
     fn test_online_change_reaches_cached_noisy_reporting_gate() {
-        let resource_ctl = crate::ResourceGroupManager::new(Config::default());
+        let resource_ctl = crate::ResourceGroupManager::new(Config {
+            read_scheduler: ReadScheduler::Legacy,
+            ..Config::default()
+        });
         let mut mgr = ResourceContrlCfgMgr::new(resource_ctl.get_config().clone());
         assert!(!resource_ctl.reports_noisy_groups());
 
@@ -625,7 +631,10 @@ mod tests {
     /// Write admission alone reports noisy groups but does not protect reads.
     #[test]
     fn test_write_admission_alone_does_not_protect_reads() {
-        let resource_ctl = crate::ResourceGroupManager::new(Config::default());
+        let resource_ctl = crate::ResourceGroupManager::new(Config {
+            read_scheduler: ReadScheduler::Legacy,
+            ..Config::default()
+        });
         let mut mgr = ResourceContrlCfgMgr::new(resource_ctl.get_config().clone());
 
         let mut change = ConfigChange::new();
