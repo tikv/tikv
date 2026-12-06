@@ -187,8 +187,13 @@ High-risk contracts:
   generation, transport, application, and cleanup are all coupled.
 - Local reads must only bypass raft when lease and read-progress guarantees are
   valid. With `raftstore.enable-ptp-lease-fence`, each Classic store samples
-  `/dev/ptp_hyperv` every millisecond. A 50 ms offset change, a stalled or
-  unreadable clock, or a 50 ms sample gap revokes local reads. Two consistent
+  `/dev/ptp_hyperv` every millisecond. Cap the local lease at the election
+  timeout minus one tick and a 50 ms clock-error margin (8.950 s by default).
+  If the margin uses the whole interval, the store serves quorum reads.
+  The sampler tracks the full range of PTP minus RAW offsets over the longest
+  eligible lease, including the preceding sample and both measurements' timing
+  uncertainty. A range reaching 50 ms, a stalled or unreadable clock, or a
+  50 ms sample gap revokes local reads across the store. Two consistent
   samples reopen admission. Only a quorum round sent after reopening can then
   authorize a region. Cached snapshots and pending ReadIndex batches must
   belong to that window. Detection starts when the guest observes the clock

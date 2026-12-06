@@ -2090,7 +2090,7 @@ impl<EK: KvEngine, ER: RaftEngine> RaftBatchSystem<EK, ER> {
         )?;
 
         let ptp_clock = if cfg.value().enable_ptp_lease_fence {
-            let (clock, monitor) = PtpClock::start()?;
+            let (clock, monitor) = PtpClock::start(cfg.value().ptp_lease_cap())?;
             workers.on_stop_hooks.push(Box::new(move || drop(monitor)));
             Some(clock)
         } else {

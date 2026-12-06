@@ -19,7 +19,10 @@ use tikv_util::{
 };
 use time::Duration as TimeDuration;
 
-use super::worker::{RaftStoreBatchComponent, RefreshConfigTask};
+use super::{
+    ptp::PTP_LEASE_MARGIN,
+    worker::{RaftStoreBatchComponent, RefreshConfigTask},
+};
 use crate::{Result, coprocessor::config::RAFTSTORE_V2_SPLIT_SIZE};
 
 const DISK_HANG_TIMEOUT_MIN: ReadableDuration = ReadableDuration::secs(30);
@@ -812,7 +815,23 @@ impl Config {
     }
 
     pub fn raft_store_max_leader_lease(&self) -> TimeDuration {
-        TimeDuration::try_from(self.raft_store_max_leader_lease.0).unwrap()
+        let configured = self.raft_store_max_leader_lease.0;
+        let effective = if self.enable_ptp_lease_fence {
+            configured.min(self.ptp_lease_cap())
+        } else {
+            configured
+        };
+        TimeDuration::try_from(effective).unwrap()
+    }
+
+    pub(super) fn ptp_lease_cap(&self) -> Duration {
+        // The first election tick may follow a heartbeat immediately.
+        let full_ticks = self.raft_election_timeout_ticks.saturating_sub(1) as u64;
+        let election_floor_ms = self
+            .raft_base_tick_interval
+            .as_millis()
+            .saturating_mul(full_ticks);
+        Duration::from_millis(election_floor_ms).saturating_sub(PTP_LEASE_MARGIN)
     }
 
     pub fn raft_base_tick_interval(&self) -> TimeDuration {
@@ -1654,7 +1673,12 @@ mod tests {
     fn test_ptp_lease_fence_config() {
         let mut cfg = Config::new();
         assert!(!cfg.enable_ptp_lease_fence);
+        assert_eq!(cfg.raft_store_max_leader_lease(), TimeDuration::seconds(9));
         cfg.enable_ptp_lease_fence = true;
+        assert_eq!(
+            cfg.raft_store_max_leader_lease(),
+            TimeDuration::milliseconds(8950)
+        );
         cfg.optimize_for(false);
         let split_size = ReadableSize::mb(96);
         cfg.validate(split_size, false, ReadableSize(0), false)
@@ -1663,6 +1687,31 @@ mod tests {
             .validate(split_size, false, ReadableSize(0), true)
             .unwrap_err();
         assert!(err.to_string().contains("requires Classic raftstore"));
+
+        cfg.raft_store_max_leader_lease = ReadableDuration::secs(5);
+        assert_eq!(cfg.raft_store_max_leader_lease(), TimeDuration::seconds(5));
+        cfg.raft_base_tick_interval = ReadableDuration::millis(10);
+        cfg.raft_store_max_leader_lease = ReadableDuration::millis(90);
+        cfg.validate(split_size, false, ReadableSize(0), false)
+            .unwrap();
+        assert_eq!(
+            cfg.raft_store_max_leader_lease(),
+            TimeDuration::milliseconds(40)
+        );
+        cfg.raft_base_tick_interval = ReadableDuration::millis(5);
+        cfg.raft_store_max_leader_lease = ReadableDuration::millis(45);
+        cfg.validate(split_size, false, ReadableSize(0), false)
+            .unwrap();
+        assert_eq!(
+            cfg.raft_store_max_leader_lease(),
+            TimeDuration::milliseconds(0)
+        );
+        let (clock, _monitor) = crate::store::ptp::PtpClock::start(cfg.ptp_lease_cap()).unwrap();
+        assert!(
+            clock
+                .grant_after(tikv_util::time::monotonic_raw_now())
+                .is_none()
+        );
     }
 
     #[test]

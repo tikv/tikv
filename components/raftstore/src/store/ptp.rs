@@ -4,6 +4,7 @@
 //! clock diverges from the guest's monotonic raw clock.
 
 use std::{
+    collections::VecDeque,
     fs::File,
     io,
     sync::{
@@ -25,7 +26,7 @@ use tikv_util::{
 const DEVICE: &str = "/dev/ptp_hyperv";
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(1);
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
-const MAX_OFFSET_CHANGE_NS: i128 = 50_000_000;
+pub(super) const PTP_LEASE_MARGIN: Duration = Duration::from_millis(50);
 const MAX_SAMPLE_AGE_NS: u64 = 50_000_000;
 const CLOSED: u64 = u64::MAX;
 
@@ -64,9 +65,13 @@ impl PtpClock {
         (nanos(sent) > since).then_some(since)
     }
 
-    pub(super) fn start() -> io::Result<(Arc<Self>, PtpMonitor)> {
+    pub(super) fn start(lease_cap: Duration) -> io::Result<(Arc<Self>, PtpMonitor)> {
         let clock = Self::new();
-        let mut sampler = Sampler::new(clock.clone());
+        if lease_cap.is_zero() {
+            warn!("using quorum reads because the PTP margin leaves no time for a local lease");
+            return Ok((clock, PtpMonitor(None)));
+        }
+        let mut sampler = Sampler::new(clock.clone(), lease_cap);
         let (tx, rx) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("ptp-lease-monitor".into())
@@ -104,42 +109,67 @@ impl Drop for PtpMonitor {
 
 struct Sampler {
     clock: Arc<PtpClock>,
-    anchor: Option<i128>,
+    history_ns: u64,
+    // Monotone queues. Their fronts bound every retained sample's PTP - RAW offset.
+    min_offsets: VecDeque<(u64, i128)>,
+    max_offsets: VecDeque<(u64, i128)>,
     last: Option<(u64, i128)>,
 }
 
 impl Sampler {
-    fn new(clock: Arc<PtpClock>) -> Self {
+    fn new(clock: Arc<PtpClock>, lease_cap: Duration) -> Self {
+        // Include the last sample before the oldest still-eligible send. The election
+        // cap also covers peers created after an online increase of the configured
+        // lease.
+        let history_ns = u64::try_from(lease_cap.as_nanos())
+            .unwrap_or(u64::MAX)
+            .saturating_add(MAX_SAMPLE_AGE_NS);
         Self {
             clock,
-            anchor: None,
+            history_ns,
+            min_offsets: VecDeque::new(),
+            max_offsets: VecDeque::new(),
             last: None,
         }
     }
 
     fn close(&mut self) {
         self.clock.since.store(CLOSED, Ordering::Release);
-        self.anchor = None;
+        self.min_offsets.clear();
+        self.max_offsets.clear();
         self.last = None;
     }
 
     fn observe(&mut self, before: u64, ptp: i128, after: u64) {
         let span = after - before;
-        if span >= MAX_SAMPLE_AGE_NS {
+        let margin = PTP_LEASE_MARGIN.as_nanos() as i128;
+        if i128::from(span) >= margin {
             self.close();
             return;
         }
-        let midpoint = before + span / 2;
-        let offset = ptp - i128::from(midpoint);
+        let oldest = after.saturating_sub(self.history_ns);
+        for offsets in [&mut self.min_offsets, &mut self.max_offsets] {
+            while offsets.front().is_some_and(|&(at, _)| at < oldest) {
+                offsets.pop_front();
+            }
+        }
+        // clock_gettime sampled PTP somewhere inside [before, after]. Compare the
+        // widest possible difference, including uncertainty at both endpoints.
+        let low = ptp - i128::from(after);
+        let high = ptp - i128::from(before);
         let stable = self
-            .anchor
-            .is_some_and(|a| (offset - a).abs() < MAX_OFFSET_CHANGE_NS)
+            .last
+            .is_some_and(|(last, last_ptp)| after - last < MAX_SAMPLE_AGE_NS && ptp > last_ptp)
             && self
-                .last
-                .is_some_and(|(last, last_ptp)| after - last < MAX_SAMPLE_AGE_NS && ptp > last_ptp);
+                .min_offsets
+                .front()
+                .is_some_and(|&(_, min)| high - min < margin)
+            && self
+                .max_offsets
+                .front()
+                .is_some_and(|&(_, max)| max - low < margin);
         if !stable {
             self.close();
-            self.anchor = Some(offset);
         } else if self.clock.since.load(Ordering::Relaxed) == CLOSED {
             // Take the cutoff at publication. A completion delayed between
             // taking the second sample and reopening still needs a new round.
@@ -147,6 +177,14 @@ impl Sampler {
                 .since
                 .store(nanos(monotonic_raw_now()), Ordering::Release);
         }
+        while self.min_offsets.back().is_some_and(|&(_, min)| min >= low) {
+            self.min_offsets.pop_back();
+        }
+        self.min_offsets.push_back((after, low));
+        while self.max_offsets.back().is_some_and(|&(_, max)| max <= high) {
+            self.max_offsets.pop_back();
+        }
+        self.max_offsets.push_back((after, high));
         self.last = Some((after, ptp));
         self.clock.sampled_at.store(after, Ordering::Release);
     }
@@ -241,7 +279,7 @@ mod tests {
     #[test]
     fn test_ptp_reopen_requires_fresh_quorum_for_each_region() {
         let clock = PtpClock::new();
-        let mut sampler = Sampler::new(clock.clone());
+        let mut sampler = Sampler::new(clock.clone(), Duration::from_secs(9));
         let lease = || Lease::new(LeaseDuration::seconds(9), LeaseDuration::seconds(1));
         let mut a = lease();
         let mut b = lease();
@@ -255,7 +293,8 @@ mod tests {
         let cached = a.maybe_new_remote_lease(1).unwrap();
         assert_eq!(cached.inspect(Some(old)), LeaseState::Valid);
 
-        // Two increments, each below the threshold, cross the anchor cumulatively.
+        // Two increments, each below the threshold, exhaust the lease margin
+        // cumulatively.
         sample(&mut sampler, 30_000_000);
         sample(&mut sampler, 60_000_000);
         assert!(!renew(&mut a, old));
@@ -278,9 +317,91 @@ mod tests {
     }
 
     #[test]
+    fn test_ptp_pause_near_election_expires_only_old_lease() {
+        let cfg = crate::store::Config {
+            enable_ptp_lease_fence: true,
+            ..Default::default()
+        };
+        let clock = PtpClock::new();
+        let mut sampler = Sampler::new(clock.clone(), cfg.ptp_lease_cap());
+        let mut lease = Lease::new(
+            cfg.raft_store_max_leader_lease(),
+            cfg.renew_leader_lease_advance_duration(),
+        );
+        let mut recent = Lease::new(
+            cfg.raft_store_max_leader_lease(),
+            cfg.renew_leader_lease_advance_duration(),
+        );
+        sample(&mut sampler, 0);
+        sample(&mut sampler, 0);
+        let sent = monotonic_raw_now();
+        assert!(lease.renew_in_window(sent, Some(&clock)));
+        let remote = lease.maybe_new_remote_lease(1).unwrap();
+
+        let start = nanos(sent);
+        for ms in (0..=8980).step_by(20) {
+            let t = start + ms * 1_000_000;
+            sampler.observe(t, i128::from(t), t);
+            if ms == 8000 {
+                assert!(recent.renew_in_window(sent + LeaseDuration::seconds(8), Some(&clock)));
+            }
+        }
+        let recent_remote = recent.maybe_new_remote_lease(1).unwrap();
+        // At 9030 ms the new leader can already have committed. The guest RAW
+        // clock lost 40 ms, within the store-wide 50 ms allowance.
+        let read = sent + LeaseDuration::milliseconds(8990);
+        let raw = nanos(read);
+        sampler.observe(raw, i128::from(raw) + 40_000_000, raw);
+        assert_eq!(lease.inspect(Some(read)), LeaseState::Expired);
+        assert_eq!(remote.inspect(Some(read)), LeaseState::Expired);
+        assert_eq!(recent.inspect(Some(read)), LeaseState::Valid);
+        assert_eq!(recent_remote.inspect(Some(read)), LeaseState::Valid);
+    }
+
+    #[test]
+    fn test_ptp_drift_and_offset_step() {
+        let clock = PtpClock::new();
+        let mut sampler = Sampler::new(clock.clone(), Duration::from_secs(9));
+        let start = nanos(monotonic_raw_now());
+        // Each 20 ms of RAW adds 1 us of negative offset (-50 ppm). The
+        // accumulated drift exceeds 50 ms over the run, but stays below 1 ms
+        // in any lease.
+        for i in 0..=60_000 {
+            let raw = start + i * 20_000_000;
+            sampler.observe(raw, i128::from(raw) - i128::from(i * 1000), raw);
+            if i > 0 {
+                assert_ne!(clock.since.load(Ordering::Acquire), CLOSED);
+            }
+        }
+        let raw = start + 60_001 * 20_000_000;
+        // From -60 ms to +20 ms in one sample.
+        sampler.observe(raw, i128::from(raw) + 20_000_000, raw);
+        assert_eq!(clock.since.load(Ordering::Acquire), CLOSED);
+    }
+
+    #[test]
+    fn test_ptp_offset_measurement_uncertainty() {
+        let clock = PtpClock::new();
+        let mut sampler = Sampler::new(clock.clone(), Duration::from_secs(9));
+        let start = nanos(monotonic_raw_now());
+        let ms = 1_000_000;
+        sampler.observe(start, i128::from(start), start);
+        sampler.observe(start + ms, i128::from(start + 11 * ms), start + 21 * ms);
+        assert_ne!(clock.window(), CLOSED);
+        // Midpoints differ by 35 ms. Each sample has 10 ms of uncertainty,
+        // so the two actual offsets could be 55 ms apart.
+        sampler.observe(
+            start + 25 * ms,
+            i128::from(start + 70 * ms),
+            start + 45 * ms,
+        );
+        assert_eq!(clock.window(), CLOSED);
+    }
+
+    #[test]
     fn test_ptp_sampling_gap_and_backward_step() {
         let clock = PtpClock::new();
-        let mut sampler = Sampler::new(clock.clone());
+        let mut sampler = Sampler::new(clock.clone(), Duration::from_secs(9));
         let raw = nanos(monotonic_raw_now());
         sampler.observe(raw, 10, raw);
         sampler.observe(raw + 1, 11, raw + 1);
@@ -295,7 +416,7 @@ mod tests {
         sampler.observe(late, i128::from(MAX_SAMPLE_AGE_NS) + 11, late);
         assert_eq!(clock.window(), CLOSED);
         sampler.observe(late, 12, late + MAX_SAMPLE_AGE_NS);
-        assert!(sampler.anchor.is_none());
+        assert!(sampler.last.is_none());
 
         // The read side must also close when the monitor stops running.
         sample(&mut sampler, 0);
