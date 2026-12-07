@@ -60,11 +60,11 @@ impl PtpClock {
         if deadline == 0 {
             // Also fence readers that already loaded the previous deadline.
             self.since.store(u64::MAX, Ordering::Release);
-        } else {
-            let now = nanos(monotonic_raw_now());
-            if previous <= now {
-                self.since.store(now, Ordering::Release);
-            }
+        } else if previous == 0 || (deadline == DEVICE_UNAVAILABLE && self.window().is_none()) {
+            // A good sample can refresh a stale window. An I/O error alone
+            // cannot revalidate it, so start with a fresh quorum cutoff.
+            self.since
+                .store(nanos(monotonic_raw_now()), Ordering::Release);
         }
         self.deadline.store(deadline, Ordering::Release);
         if (previous == 0) != (deadline == 0) {
@@ -122,23 +122,21 @@ struct Sampler {
     // Monotone queues. Their fronts bound every retained sample's PTP - RAW offset.
     min_offsets: VecDeque<(u64, i128)>,
     max_offsets: VecDeque<(u64, i128)>,
-    last: Option<(u64, i128)>,
+    last_ptp: Option<i128>,
 }
 
 impl Sampler {
     fn new(cfg: &Config) -> Self {
-        // Include the last sample before the oldest still-eligible send. The election
-        // cap also covers peers created after an online increase of the configured
-        // lease.
+        // Use the election cap to also cover peers created after an online
+        // increase of the configured lease.
         let threshold = cfg.ptp_lease_fence_threshold.0;
-        let history = cfg.ptp_lease_cap().saturating_add(threshold);
         Self {
             clock: Arc::default(),
             threshold_ns: u64::try_from(threshold.as_nanos()).unwrap_or(u64::MAX),
-            history_ns: u64::try_from(history.as_nanos()).unwrap_or(u64::MAX),
+            history_ns: u64::try_from(cfg.ptp_lease_cap().as_nanos()).unwrap_or(u64::MAX),
             min_offsets: VecDeque::new(),
             max_offsets: VecDeque::new(),
-            last: None,
+            last_ptp: None,
         }
     }
 
@@ -146,21 +144,26 @@ impl Sampler {
         self.clock.publish(0);
         self.min_offsets.clear();
         self.max_offsets.clear();
-        self.last = None;
+        self.last_ptp = None;
     }
 
     fn observe(&mut self, before: u64, ptp: i128, after: u64) {
         let span = after - before;
         let margin = i128::from(self.threshold_ns);
         if i128::from(span) >= margin {
-            self.close();
+            // Discard the imprecise reading. Even after an I/O outage, readers
+            // must now wait for a precise sample; keep the last good baseline.
+            self.clock.deadline.fetch_min(after, Ordering::Release);
             return;
         }
         let oldest = after.saturating_sub(self.history_ns);
         for offsets in [&mut self.min_offsets, &mut self.max_offsets] {
-            // Keep the last successful sample to compare across device outages,
-            // including outages longer than a lease.
-            while offsets.len() > 1 && offsets[0].0 < oldest {
+            // A quorum round can start anywhere between two samples. Retain
+            // the preceding offset until leases from that interval expire.
+            if let Some(last) = offsets.back_mut() {
+                last.0 = after;
+            }
+            while offsets.front().is_some_and(|&(end, _)| end < oldest) {
                 offsets.pop_front();
             }
         }
@@ -168,15 +171,14 @@ impl Sampler {
         // widest possible difference, including uncertainty at both endpoints.
         let low = ptp - i128::from(after);
         let high = ptp - i128::from(before);
-        let recovering = self.clock.deadline.load(Ordering::Relaxed) == DEVICE_UNAVAILABLE;
-        let stable = match self.last {
-            Some((last, last_ptp)) => {
-                (recovering || after - last < self.threshold_ns)
-                    && ptp > last_ptp
+        let stable = match self.last_ptp {
+            Some(last_ptp) => {
+                ptp > last_ptp
                     && high - self.min_offsets[0].1 < margin
                     && self.max_offsets[0].1 - low < margin
             }
-            None => recovering, // Establish a baseline after device unavailability.
+            // An I/O error at startup may already have admitted Raft leases.
+            None => self.clock.deadline.load(Ordering::Relaxed) != 0,
         };
         if stable {
             self.clock.publish(after.saturating_add(self.threshold_ns));
@@ -191,7 +193,7 @@ impl Sampler {
             self.max_offsets.pop_back();
         }
         self.max_offsets.push_back((after, high));
-        self.last = Some((after, ptp));
+        self.last_ptp = Some(ptp);
     }
 
     fn run(&mut self, stop: Receiver<()>, sample_interval: Duration) {
@@ -227,6 +229,7 @@ impl Sampler {
 
 fn read_ptp(device: &mut Option<File>) -> io::Result<i128> {
     fail::fail_point!("mock_ptp_offset_ns", |arg| {
+        fail::fail_point!("delay_mock_ptp_read");
         if arg.as_deref() == Some("stalled") {
             return Ok(0);
         }
@@ -382,7 +385,10 @@ mod tests {
         clock.publish(DEVICE_UNAVAILABLE); // Device missing at startup.
         let sent = monotonic_raw_now();
         let since = clock.grant_after(sent).unwrap();
-        let raw = nanos(sent);
+        // The first successful read is too slow to establish a baseline.
+        let raw = nanos(sent) + sampler.threshold_ns;
+        sampler.observe(nanos(sent), 0, raw);
+        assert_eq!(clock.deadline.load(Ordering::Relaxed), raw);
         sampler.observe(raw, i128::from(raw), raw);
         assert_eq!(clock.grant_after(sent), Some(since));
 
@@ -393,12 +399,16 @@ mod tests {
         sampler.observe(later, i128::from(later), later);
         assert_eq!(clock.grant_after(sent), Some(since));
 
-        // This time the first recovered sample exposes a jump. Losing the
-        // device again must not authorize a quorum round sent before the jump.
+        // Two offset changes add up to the threshold across recovery.
         clock.publish(DEVICE_UNAVAILABLE);
         let later = later + sampler.history_ns * 2;
+        sampler.observe(later, i128::from(later + sampler.threshold_ns / 2), later);
+        assert_eq!(clock.grant_after(sent), Some(since));
+        // Keep the pre-gap offset for quorum rounds sent during the gap.
+        let later = later + 1;
         sampler.observe(later, i128::from(later + sampler.threshold_ns), later);
         assert!(clock.window().is_none());
+        // An I/O error must not revive a quorum round sent before the jump.
         clock.publish(DEVICE_UNAVAILABLE);
         assert_eq!(clock.grant_after(sent), None);
         assert_ne!(clock.grant_after(monotonic_raw_now()).unwrap(), since);
@@ -429,31 +439,37 @@ mod tests {
             ptp_lease_fence_threshold: tikv_util::config::ReadableDuration(threshold),
             ..Default::default()
         };
-        let threshold_ns = threshold.as_nanos() as u64;
         let mut sampler = Sampler::new(&cfg);
-        let raw = nanos(monotonic_raw_now());
-        sampler.observe(raw, 10, raw);
-        sampler.observe(raw + 1, 11, raw + 1);
-        assert!(sampler.clock.window().is_some());
-        sampler.observe(raw + 2, 10, raw + 2);
-        assert!(sampler.clock.window().is_none());
-        sampler.observe(raw + 3, 10, raw + 3);
-        assert!(sampler.clock.window().is_none());
-        sampler.observe(raw + 4, 11, raw + 4);
-        assert!(sampler.clock.window().is_some());
-        let late = raw + 4 + threshold_ns;
-        sampler.observe(late, i128::from(threshold_ns) + 11, late);
-        assert!(sampler.clock.window().is_none());
-        sampler.observe(late, 12, late + threshold_ns);
-        assert!(sampler.last.is_none());
+        sample(&mut sampler, 0);
+        sample(&mut sampler, 0);
+        let sent = monotonic_raw_now();
+        let mut lease = Lease::new(LeaseDuration::seconds(1), LeaseDuration::default());
+        assert!(lease.renew_in_window(sent, Some(&sampler.clock)));
+        let remote = lease.maybe_new_remote_lease(1).unwrap();
 
-        // The read side must also close when the monitor stops running.
-        sample(&mut sampler, 0);
-        sample(&mut sampler, 0);
-        assert!(sampler.clock.window().is_some());
-        let deadline = sampler.clock.deadline.load(Ordering::Relaxed);
-        assert_eq!(deadline, sampler.last.unwrap().0 + threshold_ns);
         thread::sleep(threshold);
+        assert_eq!(lease.inspect(None), LeaseState::Suspect);
+        assert_eq!(remote.inspect(None), LeaseState::Expired);
+        // A read spanning the gap cannot establish a precise offset.
+        let raw = nanos(monotonic_raw_now());
+        sampler.observe(nanos(sent), 0, raw);
         assert!(sampler.clock.window().is_none());
+        sampler.observe(raw + 1, i128::from(raw + 1), raw + 1);
+        assert_eq!(lease.inspect(None), LeaseState::Valid);
+        assert_eq!(remote.inspect(None), LeaseState::Valid);
+        assert_eq!(
+            remote.inspect(Some(sent + LeaseDuration::seconds(1))),
+            LeaseState::Expired
+        );
+
+        // A precise reading that goes backwards across a gap fences the grant.
+        let late = raw + 1 + sampler.threshold_ns;
+        sampler.observe(late, i128::from(raw), late);
+        assert!(sampler.clock.window().is_none());
+        sampler.observe(late + 1, i128::from(raw), late + 1);
+        assert!(sampler.clock.window().is_none()); // clock still stalled
+        sampler.observe(late + 2, i128::from(raw + 1), late + 2);
+        assert!(sampler.clock.window().is_some());
+        assert_eq!(remote.inspect(None), LeaseState::Expired);
     }
 }

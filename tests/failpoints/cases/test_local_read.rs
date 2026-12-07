@@ -124,6 +124,11 @@ fn test_ptp_lease_quorum_fallback_and_recovery() {
     };
     wait_route(&cluster, b"v", false);
     assert!(!check_read(&cluster, Some(batch.clone()), b"v"));
+    fail::cfg("delay_mock_ptp_read", "sleep(100)").unwrap();
+    wait_route(&cluster, b"v", true);
+    fail::remove("delay_mock_ptp_read");
+    wait_route(&cluster, b"v", false);
+
     fail::cfg(point, "return(error)").unwrap();
     thread::sleep(Duration::from_millis(100)); // Beyond the 50 ms sampler heartbeat.
     assert!(!check_read(&cluster, None, b"v"));

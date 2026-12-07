@@ -192,10 +192,14 @@ High-risk contracts:
   of PTP minus RAW offsets over a lease, including measurement uncertainty.
   Both settings take effect at startup. The longest lease ends one tick and
   one threshold before the election timeout (8.950 s by default).
-- A stalled clock, expired sample or excessive offset change fences local
-  reads. After two consistent samples, each Region needs a quorum round sent
-  in the new window. Cached snapshots and batched ReadIndex requests must also
-  belong to that window.
+- When the last sample expires, lease reads use ReadIndex until a fresh,
+  consistent sample arrives. Discard a reading that takes at least the
+  threshold and keep the previous offsets for comparison. Leases within
+  their original term and expiry can then serve reads again.
+- A stalled or backward PTP clock or an offset outside the error budget
+  invalidates old grants. Once sampling stabilizes, each Region needs a new
+  quorum round. Cached snapshots and batched ReadIndex requests must also
+  belong to the new window.
 - A device I/O error logs once and suspends the sample deadline while the
   sampler retries once per second. Existing valid leases and new Raft renewals
   work during an outage. A previously fenced lease still needs a fresh round.
