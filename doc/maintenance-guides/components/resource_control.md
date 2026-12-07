@@ -250,7 +250,11 @@ Read admission and accounting:
   next worker sees the reservation even if it selects a different priority.
   Lower-priority work remains visible to eviction when its group also has
   queued higher-priority work.
-- Each priority tracks a monotonic reference VT from committed service.
+- Each priority advances its reference VT to the minimum committed VT among
+  groups with queued work or an outstanding dispatch at that priority.
+  A worker taking the last queued task keeps the group in that minimum until
+  its dispatch finishes. The reference never decreases and keeps its last
+  value while the priority has no work.
   Before its first dispatch in this pool, an idle group starts at least at
   the current reference. On later arrivals an idle group can retain up to
   `readpool.unified.max-idle-service-lag` of equivalent service, converted to
