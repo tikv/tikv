@@ -52,7 +52,6 @@ struct GroupState {
     policy: Arc<GroupPolicy>,
     history: Arc<TaskLevelManager>,
     live_tasks: usize,
-    active_dispatches: usize,
     committed_vt: u128,
     reserved_vt: u128,
     // Admission and remote charges can create a group before its first dispatch.
@@ -60,11 +59,14 @@ struct GroupState {
     // Allocate each MLFQ on first use. The mask lists exactly the nonempty ones.
     queues: [Option<Box<TaskQueues>>; PRIORITY_SLOTS],
     ready_priorities: u32,
+    // A priority stays active until its last worker releases the dispatch.
+    dispatches_by_priority: [usize; PRIORITY_SLOTS],
+    running_priorities: u32,
 }
 
 impl GroupState {
-    fn is_idle(&self) -> bool {
-        self.ready_priorities == 0 && self.active_dispatches == 0
+    fn active_priorities(&self) -> u32 {
+        self.ready_priorities | self.running_priorities
     }
 
     fn account_arrival(
@@ -73,7 +75,7 @@ impl GroupState {
         remote_cost: Duration,
         idle_lag_at_weight_one: u128,
     ) {
-        let needs_placement = self.committed_vt < reference_vt && self.is_idle();
+        let needs_placement = self.committed_vt < reference_vt && self.active_priorities() == 0;
         if !needs_placement && remote_cost.is_zero() {
             return;
         }
@@ -95,12 +97,13 @@ impl GroupState {
     }
 
     fn can_retire(&self) -> bool {
-        self.policy.is_retired() && self.live_tasks == 0 && self.is_idle()
+        self.policy.is_retired() && self.live_tasks == 0 && self.active_priorities() == 0
     }
 
     fn rank(&self) -> GroupRank {
         GroupRank {
-            priorities: self.ready_priorities,
+            ready: self.ready_priorities,
+            active: self.active_priorities(),
             committed: self.committed_vt,
             effective: self.committed_vt.saturating_add(self.reserved_vt),
         }
@@ -121,9 +124,34 @@ impl GroupState {
 /// Keys actually published in the indexes, before or after a group transition.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct GroupRank {
-    priorities: u32,
+    ready: u32,
+    active: u32,
     committed: u128,
     effective: u128,
+}
+
+impl GroupRank {
+    fn ready_key(&self, priority: u32, id: u64) -> Option<ReadyKey> {
+        (self.ready & (1 << priority) != 0).then_some((Reverse(priority), self.effective, id))
+    }
+
+    fn committed_key(&self, priority: u32, id: u64) -> Option<(u128, u64)> {
+        (self.active & (1 << priority) != 0).then_some((self.committed, id))
+    }
+}
+
+/// Returns whether the group entered, left, or moved in this index.
+fn replace_key<K: Ord>(index: &mut BTreeSet<K>, old: Option<K>, new: Option<K>) -> bool {
+    if old == new {
+        return false;
+    }
+    if let Some(key) = old {
+        index.remove(&key);
+    }
+    if let Some(key) = new {
+        index.insert(key);
+    }
+    true
 }
 
 /// Original YATP task cell plus its admission and cancellation record.
@@ -137,6 +165,7 @@ struct State {
     // One entry per nonempty business priority, including priorities hidden
     // behind higher-priority work from the same RG (needed for eviction).
     ready: BTreeSet<ReadyKey>,
+    // Index each queued or running group by committed VT at that priority.
     committed_index: [BTreeSet<(u128, u64)>; PRIORITY_SLOTS],
     // The placement reference for a group waking at this priority. A permanently
     // starved lower priority must not hold back new groups at a higher one.
@@ -169,34 +198,21 @@ impl State {
         let old = group.rank();
         let result = update(group);
         let new = group.rank();
-        if old != new {
-            let mut priorities = old.priorities | new.priorities;
-            while priorities != 0 {
-                let p = priorities.trailing_zeros();
-                priorities &= priorities - 1;
-                let was_ready = old.priorities & (1 << p) != 0;
-                let is_ready = new.priorities & (1 << p) != 0;
-                if was_ready != is_ready || old.effective != new.effective {
-                    if was_ready {
-                        self.ready.remove(&(Reverse(p), old.effective, id));
-                    }
-                    if is_ready {
-                        self.ready.insert((Reverse(p), new.effective, id));
-                    }
-                }
-                if was_ready != is_ready || old.committed != new.committed {
-                    let index = &mut self.committed_index[p as usize];
-                    if was_ready {
-                        index.remove(&(old.committed, id));
-                    }
-                    if is_ready {
-                        index.insert((new.committed, id));
-                    }
-                    if let Some(&(min_vt, _)) = index.first() {
-                        let floor = &mut self.reference_vt[p as usize];
-                        *floor = (*floor).max(min_vt);
-                    }
-                }
+        // Drain discards both indexes. Outstanding dispatches still settle.
+        if old == new || self.closed {
+            return result;
+        }
+        let mut priorities = old.active | new.active;
+        while priorities != 0 {
+            let p = priorities.trailing_zeros();
+            priorities &= priorities - 1;
+            replace_key(&mut self.ready, old.ready_key(p, id), new.ready_key(p, id));
+            let index = &mut self.committed_index[p as usize];
+            if replace_key(index, old.committed_key(p, id), new.committed_key(p, id))
+                && let Some(&(min_vt, _)) = index.first()
+            {
+                let reference = &mut self.reference_vt[p as usize];
+                *reference = (*reference).max(min_vt);
             }
         }
         result
@@ -249,12 +265,13 @@ impl State {
                     Some(super::super::DEFAULT_CLEANUP_INTERVAL),
                 )),
                 live_tasks: 0,
-                active_dispatches: 0,
                 committed_vt: 0,
                 reserved_vt: 0,
                 has_dispatched: false,
                 queues: Default::default(),
                 ready_priorities: 0,
+                dispatches_by_priority: [0; PRIORITY_SLOTS],
+                running_priorities: 0,
             })
     }
 }
@@ -545,7 +562,8 @@ impl Scheduler {
             let weight = g.policy.weight();
             let reserved_vt = weighted_vt(precharge, weight);
             g.reserved_vt = g.reserved_vt.saturating_add(reserved_vt);
-            g.active_dispatches += 1;
+            g.dispatches_by_priority[priority as usize] += 1;
+            g.running_priorities |= 1 << priority;
             g.has_dispatched = true;
             (level, entry, Some((g.policy.clone(), weight, reserved_vt)))
         });
@@ -600,14 +618,15 @@ impl Scheduler {
             .active_dispatches
             .checked_sub(1)
             .expect("unbalanced fair dispatch");
-        let g = s.groups.get_mut(&queue_key.1).unwrap();
-        g.active_dispatches -= 1;
-        let vt = g.committed_vt;
-        let p = queue_key.0 as usize;
-        if s.committed_index[p].is_empty() {
-            s.reference_vt[p] = s.reference_vt[p].max(vt);
-        }
-        s.cleanup_retired(queue_key.1);
+        let (priority, group) = queue_key;
+        s.update_group(group, |g| {
+            let running = &mut g.dispatches_by_priority[priority as usize];
+            *running -= 1;
+            if *running == 0 {
+                g.running_priorities &= !(1 << priority);
+            }
+        });
+        s.cleanup_retired(group);
         !record.counted && !s.locations.contains_key(&record.id)
     }
 
@@ -920,6 +939,67 @@ mod tests {
             assert_eq!(dispatch(&q, Duration::ZERO, false).0, first);
             q.drain();
         }
+    }
+
+    #[test]
+    fn placement_reference_includes_the_group_just_dispatched() {
+        let ms = Duration::from_millis(1);
+        let q = queue_with_idle_lag(&[10_000; 4], ms);
+        q.push(task(&q, 2, 8, None).0);
+        assert_eq!(dispatch(&q, ms, false).0, 2);
+        for group in [0, 1] {
+            q.push(task(&q, group, 8, None).0);
+        }
+        // Group 1 earns 10 ms at HIGH while both groups are queued at MEDIUM.
+        q.push(task(&q, 1, 16, None).0);
+        assert_eq!(dispatch(&q, 10 * ms, false).0, 1);
+
+        let PopResult::Ready(running) = q.pop() else {
+            panic!("expected group 0's only task");
+        };
+        let guard = DispatchGuard::install();
+        // Group 2 returns from idle and group 3 arrives for the first time.
+        for group in [2, 3] {
+            q.push(task(&q, group, 8, None).0);
+        }
+        let placements = {
+            let state = q.shared.scheduler.state.lock().unwrap();
+            [2, 3].map(|id| state.groups[&id].committed_vt)
+        };
+        assert_eq!(settle_current_dispatch(Duration::ZERO), (8, 0));
+        drop(running.task_cell);
+        drop(guard);
+
+        assert_eq!(placements, [weighted_vt(ms, 10_000); 2]);
+        q.drain();
+    }
+
+    #[test]
+    fn placement_reference_counts_a_group_until_its_last_dispatch_finishes() {
+        let q = queue(&[10_000; 2]);
+        let ms = Duration::from_millis(1);
+        for _ in 0..2 {
+            q.push(task(&q, 0, 8, None).0);
+        }
+        let PopResult::Ready(running) = q.pop() else {
+            panic!("expected the first dispatch");
+        };
+        let guard = DispatchGuard::install();
+        assert_eq!(dispatch(&q, 2 * ms, false).0, 0);
+        q.push(task(&q, 1, 8, None).0);
+        assert_eq!(dispatch(&q, 10 * ms, false).0, 1);
+
+        // No tasks are queued. Group 1 has finished at 12 ms, but one worker
+        // still owns a dispatch from group 0, whose committed service is 2 ms.
+        let reference = || q.shared.scheduler.state.lock().unwrap().reference_vt[8];
+        assert_eq!(reference(), weighted_vt(2 * ms, 10_000));
+
+        q.push(task(&q, 1, 8, None).0);
+        assert_eq!(settle_current_dispatch(Duration::ZERO), (8, 0));
+        drop(running.task_cell);
+        drop(guard);
+        assert_eq!(reference(), weighted_vt(12 * ms, 10_000));
+        q.drain();
     }
 
     #[test]
