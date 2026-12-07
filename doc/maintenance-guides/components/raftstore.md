@@ -186,18 +186,22 @@ High-risk contracts:
 - Snapshot lifecycle must not leak:
   generation, transport, application, and cleanup are all coupled.
 - Local reads must only bypass raft when lease and read-progress guarantees are
-  valid. With `raftstore.enable-ptp-lease-fence`, each Classic store samples
-  `/dev/ptp_hyperv` every millisecond. Cap the local lease at the election
-  timeout minus one tick and a 50 ms clock-error margin (8.950 s by default).
-  If the margin uses the whole interval, the store serves quorum reads.
-  The sampler tracks the full range of PTP minus RAW offsets over the longest
-  eligible lease, including the preceding sample and both measurements' timing
-  uncertainty. A range reaching 50 ms, a stalled or unreadable clock, or a
-  50 ms sample gap revokes local reads across the store. Two consistent
-  samples reopen admission. Only a quorum round sent after reopening can then
-  authorize a region. Cached snapshots and pending ReadIndex batches must
-  belong to that window. Detection starts when the guest observes the clock
-  discrepancy; the read thread can resume before the sampler after a VM freeze.
+  valid. With `raftstore.enable-ptp-lease-fence`, Classic raftstore samples
+  `/dev/ptp_hyperv` every `ptp-sample-interval` (default 1 ms).
+  `ptp-lease-fence-threshold` (default 50 ms) bounds sample age and the range
+  of PTP minus RAW offsets over a lease, including measurement uncertainty.
+  Both settings take effect at startup. The longest lease ends one tick and
+  one threshold before the election timeout (8.950 s by default).
+- A stalled clock, expired sample or excessive offset change fences local
+  reads. After two consistent samples, each Region needs a quorum round sent
+  in the new window. Cached snapshots and batched ReadIndex requests must also
+  belong to that window.
+- A device I/O error logs once and suspends the sample deadline while the
+  sampler retries once per second. Existing valid leases and new Raft renewals
+  work during an outage. A previously fenced lease still needs a fresh round.
+  Recovery compares the first usable sample with the last one before the
+  outage. A freeze can escape detection while PTP is down or before the guest
+  schedules the sampler.
 - Resolved-ts `RegionReadProgress` has split ownership: region metadata paths
   may refresh epoch/peers, but leader ID and term must be published by Raft
   Ready leader/term transitions.

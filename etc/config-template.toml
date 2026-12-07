@@ -476,8 +476,9 @@
 [raftstore]
 ## Compare /dev/ptp_hyperv with the guest monotonic clock on Azure Linux.
 ## The local read lease is capped at the election timeout minus one Raft tick
-## and a 50 ms clock-error margin.
-## Classic raftstore uses quorum reads while the clock is unavailable or unstable.
+## and a clock-error margin (50 ms by default).
+## A detected clock anomaly revokes existing leases. Device read errors are
+## logged and Raft lease reads continue while the device is unavailable.
 # enable-ptp-lease-fence = false
 
 ## Whether to enable Raft prevote.

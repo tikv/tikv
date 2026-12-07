@@ -19,10 +19,7 @@ use tikv_util::{
 };
 use time::Duration as TimeDuration;
 
-use super::{
-    ptp::PTP_LEASE_MARGIN,
-    worker::{RaftStoreBatchComponent, RefreshConfigTask},
-};
+use super::worker::{RaftStoreBatchComponent, RefreshConfigTask};
 use crate::{Result, coprocessor::config::RAFTSTORE_V2_SPLIT_SIZE};
 
 const DISK_HANG_TIMEOUT_MIN: ReadableDuration = ReadableDuration::secs(30);
@@ -336,6 +333,16 @@ pub struct Config {
     /// Fence Classic leader leases using the node's Hyper-V PTP device.
     #[online_config(skip)]
     pub enable_ptp_lease_fence: bool,
+
+    /// Maximum sample age and clock-error budget reserved from the election
+    /// floor.
+    #[doc(hidden)]
+    #[online_config(hidden)]
+    pub ptp_lease_fence_threshold: ReadableDuration,
+    /// Delay between successful PTP samples.
+    #[doc(hidden)]
+    #[online_config(hidden)]
+    pub ptp_sample_interval: ReadableDuration,
 
     // The lease provided by a successfully proposed and applied entry.
     pub raft_store_max_leader_lease: ReadableDuration,
@@ -702,6 +709,8 @@ impl Default for Config {
             consistency_check_interval: ReadableDuration::secs(0),
             report_region_flow_interval: ReadableDuration::minutes(1),
             enable_ptp_lease_fence: false,
+            ptp_lease_fence_threshold: ReadableDuration::millis(50),
+            ptp_sample_interval: ReadableDuration::millis(1),
             raft_store_max_leader_lease: ReadableDuration::secs(9),
             right_derive_when_split: true,
             #[cfg(any(test, feature = "testexport"))]
@@ -831,7 +840,7 @@ impl Config {
             .raft_base_tick_interval
             .as_millis()
             .saturating_mul(full_ticks);
-        Duration::from_millis(election_floor_ms).saturating_sub(PTP_LEASE_MARGIN)
+        Duration::from_millis(election_floor_ms).saturating_sub(self.ptp_lease_fence_threshold.0)
     }
 
     pub fn raft_base_tick_interval(&self) -> TimeDuration {
@@ -921,6 +930,14 @@ impl Config {
         if self.enable_ptp_lease_fence && raft_kv_v2 {
             return Err(box_err!(
                 "enable-ptp-lease-fence requires Classic raftstore"
+            ));
+        }
+        if self.enable_ptp_lease_fence
+            && (self.ptp_sample_interval.is_zero()
+                || self.ptp_sample_interval >= self.ptp_lease_fence_threshold)
+        {
+            return Err(box_err!(
+                "ptp-sample-interval must be positive and less than ptp-lease-fence-threshold"
             ));
         }
 
@@ -1672,41 +1689,36 @@ mod tests {
     #[test]
     fn test_ptp_lease_fence_config() {
         let mut cfg = Config::new();
+        let lease_ms = |cfg: &Config| cfg.raft_store_max_leader_lease().whole_milliseconds();
         assert!(!cfg.enable_ptp_lease_fence);
-        assert_eq!(cfg.raft_store_max_leader_lease(), TimeDuration::seconds(9));
+        assert_eq!(lease_ms(&cfg), 9000);
         cfg.enable_ptp_lease_fence = true;
-        assert_eq!(
-            cfg.raft_store_max_leader_lease(),
-            TimeDuration::milliseconds(8950)
-        );
+        assert_eq!(lease_ms(&cfg), 8950);
         cfg.optimize_for(false);
-        let split_size = ReadableSize::mb(96);
-        cfg.validate(split_size, false, ReadableSize(0), false)
-            .unwrap();
-        let err = cfg
-            .validate(split_size, false, ReadableSize(0), true)
-            .unwrap_err();
-        assert!(err.to_string().contains("requires Classic raftstore"));
+        let validate =
+            |cfg: &mut Config, v2| cfg.validate(ReadableSize::mb(96), false, ReadableSize(0), v2);
+        validate(&mut cfg, false).unwrap();
+        assert!(validate(&mut cfg, true).is_err());
 
+        cfg.ptp_lease_fence_threshold = ReadableDuration::millis(80);
+        for ms in [0, 80] {
+            cfg.ptp_sample_interval = ReadableDuration::millis(ms);
+            assert!(validate(&mut cfg, false).is_err());
+        }
+        cfg.ptp_sample_interval = ReadableDuration::millis(5);
         cfg.raft_store_max_leader_lease = ReadableDuration::secs(5);
-        assert_eq!(cfg.raft_store_max_leader_lease(), TimeDuration::seconds(5));
-        cfg.raft_base_tick_interval = ReadableDuration::millis(10);
-        cfg.raft_store_max_leader_lease = ReadableDuration::millis(90);
-        cfg.validate(split_size, false, ReadableSize(0), false)
+        assert_eq!(lease_ms(&cfg), 5000);
+        for (tick_ms, configured_ms, expected_ms) in [(10, 90, 10), (5, 45, 0)] {
+            cfg.raft_base_tick_interval = ReadableDuration::millis(tick_ms);
+            cfg.raft_store_max_leader_lease = ReadableDuration::millis(configured_ms);
+            validate(&mut cfg, false).unwrap();
+            assert_eq!(lease_ms(&cfg), expected_ms);
+        }
+        let mut hooks = Vec::new();
+        let clock = crate::store::ptp::PtpClock::start(&cfg, &mut hooks)
+            .unwrap()
             .unwrap();
-        assert_eq!(
-            cfg.raft_store_max_leader_lease(),
-            TimeDuration::milliseconds(40)
-        );
-        cfg.raft_base_tick_interval = ReadableDuration::millis(5);
-        cfg.raft_store_max_leader_lease = ReadableDuration::millis(45);
-        cfg.validate(split_size, false, ReadableSize(0), false)
-            .unwrap();
-        assert_eq!(
-            cfg.raft_store_max_leader_lease(),
-            TimeDuration::milliseconds(0)
-        );
-        let (clock, _monitor) = crate::store::ptp::PtpClock::start(cfg.ptp_lease_cap()).unwrap();
+        assert!(hooks.is_empty());
         assert!(
             clock
                 .grant_after(tikv_util::time::monotonic_raw_now())

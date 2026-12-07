@@ -92,6 +92,8 @@ fn test_ptp_lease_quorum_fallback_and_recovery() {
     let mut cluster = new_node_cluster(0, 3);
     cluster.cfg.raft_store.enable_ptp_lease_fence = true;
     configure_for_lease_read(&mut cluster.cfg, Some(100), Some(50));
+    cluster.cfg.raft_store.raft_store_max_leader_lease =
+        tikv_util::config::ReadableDuration::secs(1);
     cluster.run();
     cluster.must_put(b"k", b"v");
     let region = cluster.get_region(b"k");
@@ -107,42 +109,35 @@ fn test_ptp_lease_quorum_fallback_and_recovery() {
         false,
     );
     request.mut_header().set_peer(peer);
-    let read = |cluster: &test_raftstore::Cluster<_>, id| {
-        must_get_value(
-            &cluster
-                .read(id, request.clone(), Duration::from_secs(5))
-                .unwrap(),
-        )
-    };
-    let quorum_read = |cluster: &test_raftstore::Cluster<_>, expected: &[u8]| {
+    let check_read = |cluster: &test_raftstore::Cluster<_>, id, expected: &[u8]| {
         detector.ctx.wl().clear();
-        assert_eq!(read(cluster, None), expected);
+        let response = cluster
+            .read(id, request.clone(), Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(must_get_value(&response), expected);
         !detector.ctx.rl().is_empty()
     };
-    // Wait for an observed route, since sampling and grant publication are
-    // asynchronous with respect to the thread issuing the read.
     let wait_route = |cluster: &test_raftstore::Cluster<_>, expected: &[u8], quorum| {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            if quorum_read(cluster, expected) == quorum {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "expected quorum={quorum}"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
+        test_util::eventually(Duration::from_millis(10), Duration::from_secs(5), || {
+            check_read(cluster, None, expected) == quorum
+        });
     };
     wait_route(&cluster, b"v", false);
-    assert_eq!(read(&cluster, Some(batch.clone())), b"v");
+    assert!(!check_read(&cluster, Some(batch.clone()), b"v"));
     fail::cfg(point, "return(error)").unwrap();
+    thread::sleep(Duration::from_millis(100)); // Beyond the 50 ms sampler heartbeat.
+    assert!(!check_read(&cluster, None, b"v"));
+    thread::sleep(Duration::from_secs(1)); // Renew beyond the original Raft lease.
+    cluster.must_put(b"k", b"v");
+    assert!(!check_read(&cluster, None, b"v"));
+
+    fail::cfg(point, "return(stalled)").unwrap();
     wait_route(&cluster, b"v", true);
     cluster.must_put(b"k", b"new");
-    assert!(quorum_read(&cluster, b"new"));
-    fail::cfg(point, "return(1000000000)").unwrap();
+    assert!(check_read(&cluster, None, b"new"));
+    fail::cfg(point, "return(error)").unwrap();
     wait_route(&cluster, b"new", false);
     // Reuse the batch that cached the old value before the fence.
-    assert_eq!(read(&cluster, Some(batch)), b"new");
+    check_read(&cluster, Some(batch), b"new");
     fail::remove(point);
 }

@@ -2089,13 +2089,7 @@ impl<EK: KvEngine, ER: RaftEngine> RaftBatchSystem<EK, ER> {
             last_kv_sync_success_at_millis.clone(),
         )?;
 
-        let ptp_clock = if cfg.value().enable_ptp_lease_fence {
-            let (clock, monitor) = PtpClock::start(cfg.value().ptp_lease_cap())?;
-            workers.on_stop_hooks.push(Box::new(move || drop(monitor)));
-            Some(clock)
-        } else {
-            None
-        };
+        let ptp_clock = PtpClock::start(&cfg.value(), &mut workers.on_stop_hooks)?;
         let mut builder = RaftPollerBuilder {
             ptp_clock,
             cfg,

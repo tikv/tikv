@@ -86,7 +86,7 @@ uuid = { version = "0.8.1", features = ["serde", "v4"] }
 yatp = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2"
+rustix = { version = "0.38", features = ["time"] }
 
 [dev-dependencies]
 encryption_export = { workspace = true }
