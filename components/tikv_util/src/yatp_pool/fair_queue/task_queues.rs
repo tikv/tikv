@@ -41,6 +41,11 @@ impl TaskQueues {
     /// searches subsequent levels cyclically when the selected level is
     /// empty. These probabilities do not specify CPU shares or a wait bound.
     pub(super) fn pop(&mut self) -> Option<(usize, FairTaskCell)> {
+        // Fast path for the common baseline case where only level 0 has tasks:
+        // avoid touching thread_rng() while holding the global scheduler lock.
+        if self.levels[1].is_empty() && self.levels[2].is_empty() {
+            return self.levels[0].pop_first().map(|(_, entry)| (0, entry));
+        }
         let first = Self::level_for_roll(rand::thread_rng().gen_range(0..LEVEL_SELECTION_TOTAL));
         self.pop_from(first)
     }
@@ -95,10 +100,7 @@ impl TaskQueues {
 mod tests {
     use std::sync::{Arc, Weak};
 
-    use yatp::{
-        queue::{Extras, multilevel::TaskLevelManager},
-        task::future::TaskCell,
-    };
+    use yatp::{queue::Extras, task::future::TaskCell};
 
     use super::{
         super::{GroupPolicy, task::TaskRecord},
@@ -107,10 +109,9 @@ mod tests {
 
     fn entry(id: u64) -> FairTaskCell {
         let policy = Arc::new(GroupPolicy::new(0, "default".into(), 8, 10_000));
-        let history = Arc::new(TaskLevelManager::new(LEVEL_TIME_THRESHOLDS, None));
         FairTaskCell {
             task_cell: TaskCell::new(async {}, Extras::new_multilevel(id, None)),
-            record: TaskRecord::new(id, policy, history, 0, Weak::new(), false),
+            record: TaskRecord::new(id, policy, 0, Weak::new(), false),
         }
     }
 

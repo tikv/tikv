@@ -11,15 +11,16 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    task::Waker,
     time::{Duration, Instant},
 };
 
-use yatp::{queue::multilevel::TaskLevelManager, task::future::TaskCell};
+use yatp::task::future::TaskCell;
 
 use super::{
     FairQueueConfig, FairQueueStats, GroupPolicy, MAX_PRIORITY, Shared, effective_priority,
     task::{FairTaskPermit, TaskRecord},
-    task_queues::{LEVEL_TIME_THRESHOLDS, TaskQueues},
+    task_queues::TaskQueues,
 };
 
 // Fixed-point weighted nanoseconds, separate from the CPU gate's token units.
@@ -50,7 +51,6 @@ pub(super) fn weighted_vt(cost: Duration, weight: u64) -> u128 {
 /// All requests of this RG generation contribute to the same service clock.
 struct GroupState {
     policy: Arc<GroupPolicy>,
-    history: Arc<TaskLevelManager>,
     live_tasks: usize,
     active_dispatches: usize,
     committed_vt: u128,
@@ -244,10 +244,6 @@ impl State {
             .entry(policy.id())
             .or_insert_with(|| GroupState {
                 policy: policy.clone(),
-                history: Arc::new(TaskLevelManager::new(
-                    LEVEL_TIME_THRESHOLDS,
-                    Some(super::super::DEFAULT_CLEANUP_INTERVAL),
-                )),
                 live_tasks: 0,
                 active_dispatches: 0,
                 committed_vt: 0,
@@ -264,7 +260,6 @@ impl State {
         &mut self,
         shared: &Arc<Shared>,
         group: Arc<GroupPolicy>,
-        history: Arc<TaskLevelManager>,
         override_priority: u32,
         counted: bool,
     ) -> Arc<TaskRecord> {
@@ -276,7 +271,6 @@ impl State {
         let record = TaskRecord::new(
             id,
             group,
-            history,
             override_priority,
             Arc::downgrade(shared),
             counted,
@@ -342,9 +336,12 @@ impl Scheduler {
     // Call after one successful insertion/removal, under the scheduler lock.
     // Derive transitions from locations instead of reading the atomic on every
     // queue operation. Retirement transfers keep the hint unchanged.
+    // Use SeqCst on the 0 -> 1 transition so the lock-free empty fast path in
+    // `pop()` (including inside YATP's `parking_lot_core::park` validate) is
+    // strictly ordered against `active_workers` in `mark_sleep`/`ensure_workers`.
     fn publish_added(&self, state: &State) {
         if state.locations.len() == 1 {
-            self.queued_nonempty.store(true, Ordering::Release);
+            self.queued_nonempty.store(true, Ordering::SeqCst);
         }
     }
 
@@ -356,6 +353,10 @@ impl Scheduler {
 
     pub(super) fn has_queued_task(&self) -> bool {
         self.queued_nonempty.load(Ordering::Acquire)
+    }
+
+    pub(super) fn has_queued_task_seq_cst(&self) -> bool {
+        self.queued_nonempty.load(Ordering::SeqCst)
     }
 
     pub(super) fn set_max_tasks(&self, limit: usize) {
@@ -374,6 +375,7 @@ impl Scheduler {
             evicted_tasks: s.evicted,
         }
     }
+    #[cfg(test)]
     pub(super) fn record(&self, id: u64) -> Option<Arc<TaskRecord>> {
         self.state.lock().unwrap().records.get(&id).cloned()
     }
@@ -429,8 +431,7 @@ impl Scheduler {
                 s.live_tasks += 1;
                 let group = s.get_or_create_group_state(&policy);
                 group.live_tasks += 1;
-                let history = group.history.clone();
-                let record = s.new_record(shared, policy.clone(), history, override_priority, true);
+                let record = s.new_record(shared, policy.clone(), override_priority, true);
                 return Some(FairTaskPermit::new(&record));
             }
             if attempt != 0 {
@@ -479,15 +480,64 @@ impl Scheduler {
         None
     }
 
-    pub(super) fn create_internal_record(
+    pub(super) fn create_and_enqueue_internal(
         &self,
         shared: &Arc<Shared>,
         policy: Arc<GroupPolicy>,
         override_priority: u32,
-    ) -> Arc<TaskRecord> {
+        level: usize,
+        task_cell: TaskCell,
+    ) -> Result<(), FairTaskCell> {
         let mut s = self.state.lock().unwrap();
-        let history = s.get_or_create_group_state(&policy).history.clone();
-        s.new_record(shared, policy, history, override_priority, false)
+        let record = s.new_record(shared, policy.clone(), override_priority, false);
+        let entry = FairTaskCell { task_cell, record };
+        if s.closed {
+            return Err(entry);
+        }
+        let queue_key = (effective_priority(&policy, override_priority), policy.id());
+        s.get_or_create_group_state(&policy);
+        if let Some(trace) = entry.task_cell.wait_trace() {
+            trace.enqueued();
+        }
+        s.enqueue(queue_key, level, entry, false);
+        self.publish_added(&s);
+        Ok(())
+    }
+
+    pub(super) fn enqueue_by_id(
+        &self,
+        id: u64,
+        level: usize,
+        task_cell: TaskCell,
+        default_policy: &Arc<GroupPolicy>,
+    ) -> Result<Option<Waker>, (TaskCell, Option<Arc<TaskRecord>>, Option<Waker>)> {
+        let mut s = self.state.lock().unwrap();
+        let Some(record) = s.records.get(&id).cloned() else {
+            return Err((task_cell, None, None));
+        };
+        let old_waker = record.waker.take();
+        if s.closed
+            || record.cancelled.load(Ordering::Acquire)
+            || record.released.load(Ordering::Acquire)
+        {
+            return Err((task_cell, Some(record), old_waker));
+        }
+        let policy = if record.group.is_retired() {
+            default_policy.clone()
+        } else {
+            record.group.clone()
+        };
+        let queue_key = (
+            effective_priority(&policy, record.override_priority),
+            policy.id(),
+        );
+        s.get_or_create_group_state(&policy);
+        if let Some(trace) = task_cell.wait_trace() {
+            trace.enqueued();
+        }
+        s.enqueue(queue_key, level, FairTaskCell { task_cell, record }, false);
+        self.publish_added(&s);
+        Ok(old_waker)
     }
 
     pub(super) fn enqueue(
@@ -597,11 +647,26 @@ impl Scheduler {
         });
     }
 
-    // Called after final poll settlement, once per Dispatch Drop. Cancellation
-    // and inline repolls must not release the slot while the runner still owns it.
-    // The returned flag requests internal-record release outside this lock.
-    pub(super) fn finish_dispatch(&self, queue_key: QueueKey, record: &TaskRecord) -> bool {
+    // Called once per Dispatch Drop. Combines final poll settlement, dispatch
+    // slot release, and completed/internal record release under a single lock.
+    // Returns whether the caller should drop any saved waker outside the lock.
+    pub(super) fn finish_dispatch(
+        &self,
+        queue_key: QueueKey,
+        settlement: Option<(u128, u128)>,
+        record: &TaskRecord,
+        release_record: bool,
+    ) -> bool {
         let mut s = self.state.lock().unwrap();
+        if let Some((reserved_vt, actual_vt)) = settlement {
+            s.update_group(queue_key.1, |g| {
+                g.reserved_vt = g
+                    .reserved_vt
+                    .checked_sub(reserved_vt)
+                    .expect("unbalanced fair reservation");
+                g.committed_vt = g.committed_vt.saturating_add(actual_vt);
+            });
+        }
         s.active_dispatches = s
             .active_dispatches
             .checked_sub(1)
@@ -613,8 +678,20 @@ impl Scheduler {
         if s.committed_index[p].is_empty() {
             s.reference_vt[p] = s.reference_vt[p].max(vt);
         }
+        let should_release =
+            release_record || (!record.counted && !s.locations.contains_key(&record.id));
+        let mut clear_waker = false;
+        if should_release && !record.released.swap(true, Ordering::AcqRel) {
+            s.records.remove(&record.id);
+            if record.counted {
+                s.live_tasks -= 1;
+                s.groups.get_mut(&record.group.id()).unwrap().live_tasks -= 1;
+            }
+            s.cleanup_retired(record.group.id());
+            clear_waker = true;
+        }
         s.cleanup_retired(queue_key.1);
-        !record.counted && !s.locations.contains_key(&record.id)
+        clear_waker
     }
 
     pub(super) fn release(&self, record: &TaskRecord) {
@@ -2008,5 +2085,90 @@ mod tests {
         assert!(!q.has_ready_task());
         assert_eq!(q.snapshot().live_tasks, 0);
         assert_eq!(q.snapshot().reserved_vt, 0);
+    }
+
+    #[test]
+    fn empty_and_unthrottled_fast_paths_avoid_mutexes() {
+        let q = queue(&[10_000]);
+        assert!(!q.shared.scheduler.has_queued_task());
+
+        // When empty, neither pop() nor has_ready_task() may lock either mutex.
+        {
+            let _cpu = q.shared.cpu_budget.lock_for_test();
+            let _sched = q.shared.scheduler.state.lock().unwrap();
+            assert!(matches!(q.pop(), PopResult::Empty));
+            assert!(!q.has_ready_task());
+        }
+
+        // When non-empty and unthrottled, has_ready_task() and pop() must not
+        // lock the CPU budget mutex.
+        q.push(task(&q, 0, 0, None).0);
+        let pop = {
+            let _cpu = q.shared.cpu_budget.lock_for_test();
+            assert!(q.has_ready_task());
+            match q.pop() {
+                PopResult::Ready(pop) => pop,
+                _ => panic!("expected ready task without locking cpu_budget"),
+            }
+        };
+        let guard = DispatchGuard::install();
+        drop(pop.task_cell);
+        drop(guard);
+        assert_eq!(q.snapshot().live_tasks, 0);
+        assert_eq!(q.snapshot().active_dispatches, 0);
+        assert_eq!(q.snapshot().reserved_vt, 0);
+    }
+
+    #[test]
+    fn remote_cleanup_method_runs_fair_queue_history_cleanup() {
+        use std::sync::atomic::AtomicUsize;
+
+        use crate::yatp_pool::{CleanupMethod, DefaultTicker, YatpPoolBuilder};
+
+        let remote_pool = YatpPoolBuilder::new(DefaultTicker::default())
+            .thread_count(1, 1, 1)
+            .build_single_level_pool();
+        let cleanup_method = CleanupMethod::Remote(remote_pool.remote().clone());
+        assert_eq!(cleanup_method.fair_queue_cleanup_interval(), None);
+
+        let provider = Provider(vec![Arc::new(GroupPolicy::new(
+            0,
+            "default".into(),
+            8,
+            10_000,
+        ))]);
+        let q = FairQueue::new_with_cleanup_interval(
+            Arc::new(provider),
+            FairQueueConfig {
+                max_tasks: 16,
+                max_tasks_per_group: 16,
+                cpu_cores: 4.0,
+                cpu_ratio: 1.0,
+                cpu_refill_interval: DEFAULT_CPU_REFILL_INTERVAL,
+                slice_precharge: Duration::from_micros(500),
+                max_idle_service_lag: DEFAULT_MAX_IDLE_SERVICE_LAG,
+                max_time_slice: Duration::from_millis(1),
+            },
+            cleanup_method.fair_queue_cleanup_interval(),
+        );
+        let hook_hits = Arc::new(AtomicUsize::new(0));
+        let hits = hook_hits.clone();
+        let pool = YatpPoolBuilder::new(DefaultTicker::default())
+            .thread_count(1, 1, 1)
+            .cleanup_method(cleanup_method)
+            .background_cleanup_hook(move || {
+                hits.fetch_add(1, Ordering::Relaxed);
+            })
+            .build_fair_pool(q.clone());
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while hook_hits.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(hook_hits.load(Ordering::Relaxed) >= 1);
+        // Remote cleanup never spawns a task on the fair pool itself.
+        assert_eq!(q.snapshot().live_tasks, 0);
+        pool.shutdown();
+        remote_pool.shutdown();
     }
 }

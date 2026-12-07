@@ -52,12 +52,20 @@ pub(super) struct Dispatch {
     pub(super) reserved_vt: u128,
     // Wall time charges group VT; thread CPU time charges the shared budget.
     wall_start: Instant,
-    cpu_start: ThreadTime,
+    // Lazily initialized on `begin_poll` for wrapped tasks so we avoid a
+    // redundant `CLOCK_THREAD_CPUTIME_ID` syscall in `prepare_dispatch`.
+    // Internal (uncounted) tasks still sample eagerly at pop time.
+    cpu_start: Option<ThreadTime>,
     // CPU already charged since cpu_start, excluding it from subsequent
     // checkpoints and the final tail charge.
     cpu_charged: Duration,
     // A poll or the pre-poll fallback still needs settlement.
     pub(super) needs_settlement: bool,
+    // Final `(reserved_vt, actual_vt)` deferred from a completed poll so
+    // `Dispatch::drop` can commit settlement, slot release, and record release
+    // under a single scheduler lock.
+    deferred_settlement: Option<(u128, u128)>,
+    release_on_finish: bool,
 }
 
 pub(super) fn prepare_dispatch(shared: &Arc<Shared>, scheduled: ScheduledTask) -> Pop<TaskCell> {
@@ -67,6 +75,7 @@ pub(super) fn prepare_dispatch(shared: &Arc<Shared>, scheduled: ScheduledTask) -
         .mut_extras()
         .schedule_time()
         .unwrap_or_else(Instant::now);
+    let cpu_start = (!entry.record.counted).then(ThreadTime::now);
     PREPARED.with(|p| {
         assert!(
             p.borrow().is_none(),
@@ -83,9 +92,11 @@ pub(super) fn prepare_dispatch(shared: &Arc<Shared>, scheduled: ScheduledTask) -
             // early cancellation. begin_poll resets these fallback clocks at
             // the wrapped poll's accounting boundary.
             wall_start: Instant::now(),
-            cpu_start: ThreadTime::now(),
+            cpu_start,
             cpu_charged: Duration::ZERO,
             needs_settlement: true,
+            deferred_settlement: None,
+            release_on_finish: false,
         });
     });
     Pop {
@@ -97,34 +108,51 @@ pub(super) fn prepare_dispatch(shared: &Arc<Shared>, scheduled: ScheduledTask) -
 
 impl Dispatch {
     fn take_cpu_delta(&mut self) -> Duration {
-        let elapsed = self.cpu_start.elapsed();
+        let Some(cpu_start) = self.cpu_start else {
+            return Duration::ZERO;
+        };
+        let elapsed = cpu_start.elapsed();
         let delta = elapsed.saturating_sub(self.cpu_charged);
         self.cpu_charged = elapsed;
         delta
     }
     fn charge_cpu(&mut self) {
+        if self.cpu_start.is_none() {
+            return;
+        }
         let delta = self.take_cpu_delta();
         self.shared.cpu_budget.consume(delta);
     }
-    pub(super) fn settle(&mut self) {
+    fn sample_settlement(&mut self) -> Option<(u128, u128)> {
         if !self.needs_settlement {
-            return;
+            return None;
         }
         self.charge_cpu();
         let wall = self.wall_start.elapsed();
         self.shared
             .metrics
             .record_worker_poll(wall, self.cpu_charged);
-        self.shared.scheduler.settle(
-            self.queue_key,
-            self.reserved_vt,
-            weighted_vt(wall, self.weight),
-        );
+        let settlement = (self.reserved_vt, weighted_vt(wall, self.weight));
         self.reserved_vt = 0;
         self.needs_settlement = false;
+        Some(settlement)
     }
-    pub(super) fn begin_poll(&mut self) {
-        if !self.needs_settlement {
+    pub(super) fn settle(&mut self) {
+        if let Some((reserved_vt, actual_vt)) = self.sample_settlement() {
+            self.shared
+                .scheduler
+                .settle(self.queue_key, reserved_vt, actual_vt);
+        }
+    }
+    fn finish_poll_for_completion(&mut self) {
+        if let Some(settlement) = self.sample_settlement() {
+            self.deferred_settlement = Some(settlement);
+        }
+        self.release_on_finish = true;
+    }
+    pub(super) fn begin_poll(&mut self) -> (Instant, bool) {
+        let is_inline_repoll = !self.needs_settlement;
+        if is_inline_repoll {
             // FutureRunner can repoll inline. Capture a new slice weight while
             // retaining the dispatch group queue, including after a metadata update.
             self.weight = self.policy.weight();
@@ -133,22 +161,28 @@ impl Dispatch {
                 .scheduler
                 .reserve(self.queue_key, self.reserved_vt);
         }
-        self.wall_start = Instant::now();
-        self.cpu_start = ThreadTime::now();
+        let now = Instant::now();
+        self.wall_start = now;
+        self.cpu_start = Some(ThreadTime::now());
         self.cpu_charged = Duration::ZERO;
         self.needs_settlement = true;
+        (now, is_inline_repoll)
     }
 }
 
 impl Drop for Dispatch {
     fn drop(&mut self) {
-        self.settle();
-        let release = self
-            .shared
-            .scheduler
-            .finish_dispatch(self.queue_key, &self.record);
-        if release {
-            self.record.release();
+        let settlement = self
+            .sample_settlement()
+            .or_else(|| self.deferred_settlement.take());
+        let clear_waker = self.shared.scheduler.finish_dispatch(
+            self.queue_key,
+            settlement,
+            &self.record,
+            self.release_on_finish,
+        );
+        if clear_waker {
+            drop(self.record.waker.take());
         }
     }
 }
@@ -194,6 +228,8 @@ impl Drop for DispatchGuard {
 /// for any inline repoll or re-enqueue still performed by the runner.
 pub(super) struct PollChargeGuard {
     dispatch: Option<Rc<RefCell<Dispatch>>>,
+    inline_repoll: bool,
+    deferred_completion: bool,
     _slice: Option<PollRescheduleContextGuard>,
 }
 
@@ -202,14 +238,31 @@ impl PollChargeGuard {
         let dispatch = ACTIVE
             .with(|a| a.borrow().clone())
             .filter(|d| d.borrow().record.id == id);
+        let mut inline_repoll = false;
         let slice = dispatch.as_ref().map(|d| {
             let mut dispatch = d.borrow_mut();
-            dispatch.begin_poll();
-            PollRescheduleContextGuard::new(Instant::now(), dispatch.shared.config.max_time_slice)
+            let (poll_started_at, is_inline_repoll) = dispatch.begin_poll();
+            inline_repoll = is_inline_repoll;
+            PollRescheduleContextGuard::new(poll_started_at, dispatch.shared.config.max_time_slice)
         });
         Self {
             dispatch,
+            inline_repoll,
+            deferred_completion: false,
             _slice: slice,
+        }
+    }
+
+    pub(super) fn is_inline_repoll(&self) -> bool {
+        self.inline_repoll
+    }
+
+    pub(super) fn defer_completion(&mut self) -> bool {
+        if self.dispatch.is_some() {
+            self.deferred_completion = true;
+            true
+        } else {
+            false
         }
     }
 }
@@ -217,6 +270,10 @@ impl PollChargeGuard {
 impl Drop for PollChargeGuard {
     fn drop(&mut self) {
         if let Some(dispatch) = &self.dispatch {
+            if self.deferred_completion && !std::thread::panicking() {
+                dispatch.borrow_mut().finish_poll_for_completion();
+                return;
+            }
             dispatch.borrow_mut().settle();
             if std::thread::panicking() {
                 dispatch.borrow().record.cancel();

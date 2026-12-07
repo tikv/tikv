@@ -13,7 +13,6 @@ use std::{
 };
 
 use futures::task::AtomicWaker;
-use yatp::queue::multilevel::TaskLevelManager;
 
 use super::{
     GroupPolicy, Shared,
@@ -26,7 +25,6 @@ use crate::resource_control::TaskMetadata;
 pub(super) struct TaskRecord {
     pub(super) id: u64,
     pub(super) group: Arc<GroupPolicy>,
-    pub(super) history: Arc<TaskLevelManager>,
     pub(super) override_priority: u32,
     shared: Weak<Shared>,
     pub(super) cancelled: AtomicBool,
@@ -44,7 +42,6 @@ impl TaskRecord {
     pub(super) fn new(
         id: u64,
         group: Arc<GroupPolicy>,
-        history: Arc<TaskLevelManager>,
         override_priority: u32,
         shared: Weak<Shared>,
         counted: bool,
@@ -52,7 +49,6 @@ impl TaskRecord {
         Arc::new(Self {
             id,
             group,
-            history,
             override_priority,
             shared,
             counted,
@@ -125,6 +121,9 @@ impl Drop for TaskRecord {
 pub struct FairTaskPermit {
     record: Weak<TaskRecord>,
     id: u64,
+    // Disarmed when completion hands release off to `Dispatch::drop`, which
+    // combines settlement, dispatch release, and record release under one lock.
+    armed: bool,
 }
 
 impl FairTaskPermit {
@@ -132,7 +131,12 @@ impl FairTaskPermit {
         Self {
             record: Arc::downgrade(record),
             id: record.id,
+            armed: true,
         }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.armed = false;
     }
 
     pub fn metadata(&self, original: Vec<u8>) -> Vec<u8> {
@@ -160,6 +164,9 @@ impl FairTaskPermit {
 
 impl Drop for FairTaskPermit {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         if let Some(record) = self.record.upgrade() {
             record.release();
         }
@@ -204,11 +211,11 @@ impl<F: Future<Output = ()> + Send + 'static> Future for FairTaskFuture<F> {
             record.cancel();
             return Poll::Ready(());
         }
-        let _account = PollChargeGuard::new(record.id);
+        let mut account = PollChargeGuard::new(record.id);
         // Inline repolls bypass queue.pop(). Force a real scheduler yield when
-        // debt appears, including for short self-waking futures.
-        let exhausted = execution::cpu_exhausted();
-        if exhausted {
+        // debt appears, including for short self-waking futures. The initial
+        // poll was just admitted by queue.pop() and skips the redundant check.
+        if account.is_inline_repoll() && execution::cpu_exhausted() {
             let mut yield_now = std::pin::pin!(yatp::task::future::yield_to_scheduler());
             let result = yield_now.as_mut().poll(cx);
             debug_assert!(result.is_pending());
@@ -228,7 +235,11 @@ impl<F: Future<Output = ()> + Send + 'static> Future for FairTaskFuture<F> {
         // task ownership lock or the scheduler lock.
         drop(finished);
         if result.is_ready() {
-            record.release();
+            if account.defer_completion() {
+                this.permit.disarm();
+            } else {
+                record.release();
+            }
         }
         result
     }
