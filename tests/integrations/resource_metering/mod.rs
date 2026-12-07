@@ -14,3 +14,6 @@ pub mod test_pubsub;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod test_cpu;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod test_io_paths;
