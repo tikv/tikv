@@ -13,6 +13,7 @@ use std::{
 };
 
 use futures::task::AtomicWaker;
+use yatp::queue::multilevel::TaskLevelManager;
 
 use super::{
     GroupPolicy, Shared,
@@ -25,6 +26,7 @@ use crate::resource_control::TaskMetadata;
 pub(super) struct TaskRecord {
     pub(super) id: u64,
     pub(super) group: Arc<GroupPolicy>,
+    pub(super) history: Arc<TaskLevelManager>,
     pub(super) override_priority: u32,
     shared: Weak<Shared>,
     pub(super) cancelled: AtomicBool,
@@ -42,6 +44,7 @@ impl TaskRecord {
     pub(super) fn new(
         id: u64,
         group: Arc<GroupPolicy>,
+        history: Arc<TaskLevelManager>,
         override_priority: u32,
         shared: Weak<Shared>,
         counted: bool,
@@ -49,6 +52,7 @@ impl TaskRecord {
         Arc::new(Self {
             id,
             group,
+            history,
             override_priority,
             shared,
             counted,
@@ -213,9 +217,9 @@ impl<F: Future<Output = ()> + Send + 'static> Future for FairTaskFuture<F> {
         }
         let mut account = PollChargeGuard::new(record.id);
         // Inline repolls bypass queue.pop(). Force a real scheduler yield when
-        // debt appears, including for short self-waking futures. The initial
-        // poll was just admitted by queue.pop() and skips the redundant check.
-        if account.is_inline_repoll() && execution::cpu_exhausted() {
+        // debt appears, including for short self-waking futures.
+        let exhausted = execution::cpu_exhausted();
+        if exhausted {
             let mut yield_now = std::pin::pin!(yatp::task::future::yield_to_scheduler());
             let result = yield_now.as_mut().poll(cx);
             debug_assert!(result.is_pending());

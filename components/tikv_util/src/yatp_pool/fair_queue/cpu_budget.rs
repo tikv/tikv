@@ -1,10 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -17,29 +14,18 @@ pub const CPU_BURST_WINDOW: Duration = Duration::from_millis(100);
 /// Refill, capping and consumption form one transaction on the shared balance.
 pub(super) struct CpuBudget {
     bucket: Mutex<CpuTokenBucket>,
-    // Fast-path mirror of `balance_ns <= 0.0`. While positive, time passing
-    // can only increase the balance, so read-only checks skip the mutex.
-    exhausted: AtomicBool,
 }
 
 impl CpuBudget {
     pub(super) fn new(rate: f64, refill_interval: Duration) -> Self {
-        let bucket = CpuTokenBucket::new(rate, refill_interval);
-        let exhausted = bucket.balance_ns <= 0.0;
         Self {
-            bucket: Mutex::new(bucket),
-            exhausted: AtomicBool::new(exhausted),
+            bucket: Mutex::new(CpuTokenBucket::new(rate, refill_interval)),
         }
     }
 
     pub(super) fn retry_at(&self) -> Option<Instant> {
-        if !self.exhausted.load(Ordering::Acquire) {
-            return None;
-        }
         let mut bucket = self.bucket.lock().unwrap();
-        let retry_at = bucket.retry_at(Instant::now());
-        self.exhausted.store(retry_at.is_some(), Ordering::Release);
-        retry_at
+        bucket.retry_at(Instant::now())
     }
 
     pub(super) fn consume(&self, elapsed: Duration) {
@@ -55,8 +41,6 @@ impl CpuBudget {
     fn consume_with_clock(&self, elapsed: Duration, now: impl FnOnce() -> Instant) {
         let mut bucket = self.bucket.lock().unwrap();
         bucket.consume(elapsed, now());
-        self.exhausted
-            .store(bucket.balance_ns <= 0.0, Ordering::Release);
     }
 
     fn consume_and_retry_at_with_clock(
@@ -69,9 +53,7 @@ impl CpuBudget {
         // Keep the second refill and its fresh timestamp: crossing a refill
         // boundary after consuming can cap the balance differently from
         // refilling only once before consuming.
-        let retry_at = bucket.retry_at(now());
-        self.exhausted.store(retry_at.is_some(), Ordering::Release);
-        retry_at
+        bucket.retry_at(now())
     }
 
     #[cfg(test)]
@@ -81,18 +63,11 @@ impl CpuBudget {
 
     #[cfg(test)]
     pub(super) fn set_balance_ns(&self, balance_ns: f64) {
-        let mut bucket = self.bucket.lock().unwrap();
-        bucket.balance_ns = balance_ns;
-        self.exhausted.store(balance_ns <= 0.0, Ordering::Release);
-    }
-
-    #[cfg(test)]
-    pub(super) fn lock_for_test(&self) -> std::sync::MutexGuard<'_, CpuTokenBucket> {
-        self.bucket.lock().unwrap()
+        self.bucket.lock().unwrap().balance_ns = balance_ns;
     }
 }
 
-pub(super) struct CpuTokenBucket {
+struct CpuTokenBucket {
     // CPU nanoseconds available across all workers; negative values are debt
     // from work that has already executed.
     balance_ns: f64,
@@ -273,33 +248,5 @@ mod tests {
             Some(start + DEFAULT_CPU_REFILL_INTERVAL)
         );
         assert_eq!(bucket.last_refill, start);
-    }
-
-    #[test]
-    fn unthrottled_retry_at_skips_mutex_and_exhausted_rechecks_under_lock() {
-        let budget = CpuBudget::new(2.0, DEFAULT_CPU_REFILL_INTERVAL);
-        assert!(!budget.exhausted.load(Ordering::Acquire));
-
-        // While balance is positive, retry_at() must return None without
-        // acquiring the bucket mutex.
-        {
-            let _held = budget.bucket.lock().unwrap();
-            assert_eq!(budget.retry_at(), None);
-        }
-
-        // Exhausting the budget publishes `exhausted = true` so retry_at()
-        // takes the lock and reports the next refill deadline.
-        budget.set_balance_ns(0.0);
-        assert!(budget.exhausted.load(Ordering::Acquire));
-        assert!(budget.retry_at().is_some());
-
-        // Refilling back to positive clears the flag and restores the
-        // lock-free fast path.
-        budget.set_balance_ns(1e9);
-        assert!(!budget.exhausted.load(Ordering::Acquire));
-        {
-            let _held = budget.bucket.lock().unwrap();
-            assert_eq!(budget.retry_at(), None);
-        }
     }
 }

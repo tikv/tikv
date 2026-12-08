@@ -800,7 +800,6 @@ pub fn build_yatp_read_pool_with_name<E: Engine, R: FlowStatsReporter>(
     enable_task_wait_metrics: bool,
 ) -> ReadPool {
     let raftkv = Arc::new(Mutex::new(engine));
-    let fair_queue_cleanup_interval = cleanup_method.fair_queue_cleanup_interval();
     let builder = YatpPoolBuilder::new(ReporterTicker { reporter })
         .name_prefix(&unified_read_pool_name)
         .cleanup_method(cleanup_method)
@@ -833,7 +832,7 @@ pub fn build_yatp_read_pool_with_name<E: Engine, R: FlowStatsReporter>(
         if config.cpu_threshold != 0.0 {
             warn!("readpool.unified.cpu-threshold is ignored with resource control; use read-cpu-ratio");
         }
-        let queue = FairQueue::new_with_cleanup_interval(
+        let queue = FairQueue::new(
             manager.clone(),
             FairQueueConfig {
                 max_tasks,
@@ -845,7 +844,6 @@ pub fn build_yatp_read_pool_with_name<E: Engine, R: FlowStatsReporter>(
                 max_idle_service_lag: config.max_idle_service_lag.0,
                 max_time_slice: config.max_time_slice.0,
             },
-            fair_queue_cleanup_interval,
         );
         // YATP physically starts extra workers to support online growth. Its
         // custom queue path can pop before parking those surplus workers.

@@ -173,9 +173,12 @@ CPU checkpoint timing in `execution.rs`, and refill/credit limits in
 Comments should state units, ownership and concurrency constraints.
 
 VT amounts use the `_vt` suffix.
-`PollChargeGuard` settles one poll on drop, while `needs_settlement` also
-covers the pre-poll fallback. The adapter's `drain` calls `close_and_drain`,
-which permanently closes the scheduler to further enqueues.
+Sample poll wall time before taking the CPU-budget lock for final charging.
+`PollChargeGuard` accounts for each poll, and `needs_settlement` also covers
+the pre-poll fallback. For a completed task, dispatch drop settles VT and
+releases the slot and task record under one scheduler lock. Drop the saved
+waker after releasing that lock. The adapter's `drain` calls
+`close_and_drain`, which permanently closes the scheduler to further enqueues.
 
 Identity and update rules:
 

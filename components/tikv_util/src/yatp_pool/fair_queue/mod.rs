@@ -36,9 +36,8 @@ pub(super) use execution::DispatchGuard;
 pub use execution::{is_fair_cpu_dispatch_active, yield_if_fair_cpu_exhausted};
 use scheduler::{FairTaskCell, Scheduler, Selection};
 pub use task::{FairCancellation, FairTaskFuture, FairTaskPermit};
-use task_queues::LEVEL_TIME_THRESHOLDS;
 use yatp::{
-    queue::{PopResult, TaskCell as _, TaskQueue, multilevel::TaskLevelManager},
+    queue::{PopResult, TaskCell as _, TaskQueue},
     task::future::TaskCell,
 };
 
@@ -152,7 +151,6 @@ struct Shared {
     config: FairQueueConfig,
     scheduler: Scheduler,
     cpu_budget: CpuBudget,
-    history: Arc<TaskLevelManager>,
     metrics: super::metrics::FairQueueMetrics,
 }
 
@@ -162,14 +160,6 @@ pub struct FairQueue {
 
 impl FairQueue {
     pub fn new(provider: Arc<dyn GroupProvider>, config: FairQueueConfig) -> Arc<Self> {
-        Self::new_with_cleanup_interval(provider, config, Some(super::DEFAULT_CLEANUP_INTERVAL))
-    }
-
-    pub fn new_with_cleanup_interval(
-        provider: Arc<dyn GroupProvider>,
-        config: FairQueueConfig,
-        cleanup_interval: Option<Duration>,
-    ) -> Arc<Self> {
         assert!(config.cpu_cores.is_finite() && config.cpu_cores > 0.0);
         assert!(config.cpu_ratio.is_finite() && config.cpu_ratio > 0.0 && config.cpu_ratio <= 1.0);
         assert!(config.max_tasks > 0 && config.max_tasks_per_group > 0);
@@ -186,20 +176,9 @@ impl FairQueue {
                     config.cpu_cores * config.cpu_ratio,
                     config.cpu_refill_interval,
                 ),
-                history: Arc::new(TaskLevelManager::new(
-                    LEVEL_TIME_THRESHOLDS,
-                    cleanup_interval,
-                )),
                 metrics: super::metrics::FairQueueMetrics::default(),
             }),
         })
-    }
-
-    /// Returns a cleanup callback for cleaning up the shared task-elapsed map
-    /// off the request hot path (e.g. via `CleanupMethod::Remote`).
-    pub fn cleanup_fn(&self) -> impl Fn() -> Option<std::time::Instant> + Send + 'static {
-        let history = self.shared.history.clone();
-        move || history.try_cleanup()
     }
 
     pub fn cpu_budget_cores(&self) -> f64 {
@@ -262,85 +241,52 @@ fn effective_priority(policy: &GroupPolicy, override_priority: u32) -> u32 {
 
 impl TaskQueue<TaskCell> for FairQueue {
     fn push(&self, mut task: TaskCell) {
-        let (id, override_priority, group_name) = {
-            let metadata = TaskMetadata::from(task.mut_extras().metadata());
-            (
-                metadata.scheduler_id(),
-                metadata.override_priority(),
-                if metadata.scheduler_id().is_none() {
-                    Some(
-                        std::str::from_utf8(metadata.group_name())
-                            .unwrap_or("default")
-                            .to_owned(),
-                    )
-                } else {
-                    None
-                },
-            )
-        };
-        // Adjust MLFQ level outside the scheduler lock using the pool-shared
-        // TaskLevelManager (cleaned asynchronously when CleanupMethod::Remote
-        // is configured).
-        self.shared.history.adjust_task_level(&mut task);
-        let level = task.mut_extras().current_level() as usize;
-
+        let metadata = TaskMetadata::from(task.mut_extras().metadata());
+        let id = metadata.scheduler_id();
         // A synchronous requeue already owns the same live TaskRecord. Pool
         // identity is essential: different pools can allocate the same task ID.
-        if let Some(record) = id.and_then(|id| execution::continuation_record(&self.shared, id)) {
-            // TLS borrows and scheduler guards have ended before any reentrant
-            // destruction work.
-            drop(record.waker.take());
-            let policy = if record.group.is_retired() {
-                self.shared.default_policy.clone()
-            } else {
-                record.group.clone()
-            };
-            if let Err(entry) = self.shared.scheduler.enqueue(
-                &policy,
-                level,
-                FairTaskCell {
-                    task_cell: task,
-                    record,
-                },
-                true,
-            ) {
-                entry.record.cancel();
-                drop(entry);
+        let continuation = id.and_then(|id| execution::continuation_record(&self.shared, id));
+        let is_continuation = continuation.is_some();
+        let record = continuation.or_else(|| id.and_then(|id| self.shared.scheduler.record(id)));
+        let record = match record {
+            Some(record) => record,
+            None if id.is_some() => {
+                // A late wake after completion/cancellation is not a new task.
+                drop(task);
+                return;
             }
-            return;
-        }
-
-        if let Some(id) = id {
-            match self
-                .shared
-                .scheduler
-                .enqueue_by_id(id, level, task, &self.shared.default_policy)
-            {
-                Ok(old_waker) => drop(old_waker),
-                Err((task, record, old_waker)) => {
-                    drop(old_waker);
-                    if let Some(record) = record {
-                        record.cancel();
-                    }
-                    // A late wake after completion/cancellation is not a new task.
-                    drop(task);
-                }
+            None => {
+                // Internal tasks have no admission wrapper, but still receive
+                // a TaskRecord and the dispatch's fallback CPU/VT accounting.
+                let policy = self
+                    .shared
+                    .provider
+                    .group(std::str::from_utf8(metadata.group_name()).unwrap_or("default"));
+                self.shared.scheduler.create_internal_record(
+                    &self.shared,
+                    policy,
+                    metadata.override_priority(),
+                )
             }
-            return;
-        }
-
-        // Internal tasks have no admission wrapper, but still receive
-        // a TaskRecord and the dispatch's fallback CPU/VT accounting.
-        let policy = self
-            .shared
-            .provider
-            .group(group_name.as_deref().unwrap_or("default"));
-        if let Err(entry) = self.shared.scheduler.create_and_enqueue_internal(
-            &self.shared,
-            policy,
-            override_priority,
+        };
+        // TLS borrows and scheduler guards have ended before any reentrant
+        // destruction or task-history work.
+        drop(record.waker.take());
+        let policy = if record.group.is_retired() {
+            self.shared.default_policy.clone()
+        } else {
+            record.group.clone()
+        };
+        record.history.adjust_task_level(&mut task);
+        let level = task.mut_extras().current_level() as usize;
+        if let Err(entry) = self.shared.scheduler.enqueue(
+            &policy,
             level,
-            task,
+            FairTaskCell {
+                task_cell: task,
+                record,
+            },
+            is_continuation,
         ) {
             entry.record.cancel();
             drop(entry);
@@ -352,11 +298,6 @@ impl TaskQueue<TaskCell> for FairQueue {
         // call the provider, history helpers, cancellation or task destructors,
         // even after the scheduler mutex has been released.
         loop {
-            // Lock-free empty fast path: avoids acquiring both CpuBudget and
-            // Scheduler mutexes during YATP's SpinWait loop and park validate.
-            if !self.shared.scheduler.has_queued_task_seq_cst() {
-                return PopResult::Empty;
-            }
             let retry_at = self.shared.cpu_budget.retry_at();
             let scheduled = match self.shared.scheduler.pop(
                 retry_at,
@@ -390,9 +331,8 @@ impl TaskQueue<TaskCell> for FairQueue {
     }
 
     fn has_ready_task(&self) -> bool {
-        // Check the lock-free queue hint before consulting the CPU budget.
-        // A running task can occupy the last slot and must still be able to
-        // yield to queued work; only pop gates slots.
-        self.shared.scheduler.has_queued_task() && self.shared.cpu_budget.retry_at().is_none()
+        // Keep CPU-first lazy refill. A running task can occupy the last slot
+        // and must still be able to yield to queued work; only pop gates slots.
+        self.shared.cpu_budget.retry_at().is_none() && self.shared.scheduler.has_queued_task()
     }
 }

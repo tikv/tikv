@@ -100,7 +100,10 @@ impl TaskQueues {
 mod tests {
     use std::sync::{Arc, Weak};
 
-    use yatp::{queue::Extras, task::future::TaskCell};
+    use yatp::{
+        queue::{Extras, multilevel::TaskLevelManager},
+        task::future::TaskCell,
+    };
 
     use super::{
         super::{GroupPolicy, task::TaskRecord},
@@ -109,9 +112,10 @@ mod tests {
 
     fn entry(id: u64) -> FairTaskCell {
         let policy = Arc::new(GroupPolicy::new(0, "default".into(), 8, 10_000));
+        let history = Arc::new(TaskLevelManager::new(LEVEL_TIME_THRESHOLDS, None));
         FairTaskCell {
             task_cell: TaskCell::new(async {}, Extras::new_multilevel(id, None)),
-            record: TaskRecord::new(id, policy, 0, Weak::new(), false),
+            record: TaskRecord::new(id, policy, history, 0, Weak::new(), false),
         }
     }
 
