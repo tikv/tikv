@@ -1204,10 +1204,22 @@ mod tests {
     fn test_split_failure_hint_does_not_interrupt_pacing_wait() {
         let control = Arc::new(CompactionControl::default());
         let waiter = control.clone();
-        let thread = std::thread::spawn(move || waiter.wait_for_stop(Duration::from_millis(50)));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let timeout = Duration::from_millis(50);
+        std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            finished_tx.send(waiter.wait_for_stop(timeout)).unwrap();
+        });
+        started_rx.recv().unwrap();
         std::thread::sleep(Duration::from_millis(10));
         control.notify(1);
-        assert!(!thread.join().unwrap());
+        assert!(finished_rx.recv_timeout(Duration::from_millis(10)).is_err());
+        assert!(
+            !finished_rx
+                .recv_timeout(Duration::from_millis(100))
+                .unwrap()
+        );
         assert!(control.consume_split_failure_hint(0));
     }
 
