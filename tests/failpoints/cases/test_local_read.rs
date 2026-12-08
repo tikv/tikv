@@ -125,12 +125,13 @@ fn test_ptp_lease_quorum_fallback_and_recovery() {
     wait_route(&cluster, b"v", false);
     assert!(!check_read(&cluster, Some(batch.clone()), b"v"));
     fail::cfg("delay_mock_ptp_read", "sleep(100)").unwrap();
-    wait_route(&cluster, b"v", true);
+    thread::sleep(Duration::from_millis(150)); // Each PTP read exceeds the 50 ms threshold.
+    assert!(!check_read(&cluster, None, b"v"));
     fail::remove("delay_mock_ptp_read");
     wait_route(&cluster, b"v", false);
 
     fail::cfg(point, "return(error)").unwrap();
-    thread::sleep(Duration::from_millis(100)); // Beyond the 50 ms sampler heartbeat.
+    thread::sleep(Duration::from_millis(100));
     assert!(!check_read(&cluster, None, b"v"));
     thread::sleep(Duration::from_secs(1)); // Renew beyond the original Raft lease.
     cluster.must_put(b"k", b"v");

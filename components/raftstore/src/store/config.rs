@@ -334,8 +334,8 @@ pub struct Config {
     #[online_config(skip)]
     pub enable_ptp_lease_fence: bool,
 
-    /// Maximum sample age and clock-error budget reserved from the election
-    /// floor.
+    /// Clock-error budget reserved from the election floor. Also used to report
+    /// sampling delays.
     #[doc(hidden)]
     #[online_config(hidden)]
     pub ptp_lease_fence_threshold: ReadableDuration,
