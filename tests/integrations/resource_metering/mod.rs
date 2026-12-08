@@ -1,5 +1,17 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::sync::{Mutex, MutexGuard};
+
+static RESOURCE_METERING_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Serializes in-process `resource_metering` integration tests because they
+/// share process-global `IO_COLLECTION_CONFIG` switches and failpoints.
+pub(crate) fn lock_resource_metering_test() -> MutexGuard<'static, ()> {
+    RESOURCE_METERING_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 pub mod test_read_keys;
 pub mod test_suite;
 

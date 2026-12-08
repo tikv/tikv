@@ -13,7 +13,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU64},
         mpsc,
     },
@@ -69,14 +69,13 @@ const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a warmup round waits for a record before sending another probe.
 const WARMUP_POLL_INTERVAL: Duration = Duration::from_millis(60);
 
-static TEST_LOCK: Mutex<()> = Mutex::new(());
-
-/// Runs `f` on a fresh thread while holding `TEST_LOCK`.
+/// Runs `f` on a fresh thread while holding the shared
+/// `resource_metering` test lock.
 ///
 /// A fresh thread ensures `LocalStorage.registered` starts false even when
 /// multiple tests execute in the same process.
 fn run_isolated<F: FnOnce() + Send + 'static>(f: F) {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = super::lock_resource_metering_test();
     let result = std::thread::spawn(move || {
         tikv_util::thread_group::set_properties(Some(GroupProperties::default()));
         f()
