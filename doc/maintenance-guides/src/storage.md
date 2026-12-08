@@ -122,7 +122,52 @@ High-risk contracts:
   helpers.
 - The live waiter-manager workers, deadlock detector, and lock-manager RPC
   service live under `src/server/lock_manager/*`.
-- `txn/flow_controller/*` controls write pressure behavior.
+- `txn/flow_controller/*` controls write pressure behavior:
+  - `memtable_init` requires both live `num_immutable_mem_table > 0 && >= memtables_threshold`
+    and a sliding-window average above `memtables_threshold`, preventing stale
+    post-burst averages from arming throttling when live memtables are zero.
+  - Both singleton (`FlowChecker::poll_once`) and tablet
+    (`FlowInfoDispatcher::poll_once`) event loops evaluate the tick deadline
+    even when the `FlowInfo` queue is non-empty, so busy queues cannot starve
+    periodic recovery.
+  - Periodic tick recovery (`maybe_recover_memtable_throttle`) polls live
+    immutable memtable counts for limiters actively owned by `memtable_init`,
+    and under L0-owned throttling only polls live memtable counts when positive
+    `memtable_debt` is pending (performing zero engine queries otherwise) so
+    deferred or transferred debt is refunded once no eligible CF has live
+    pressure. Before releasing to unlimited, memtable and L0 recovery paths
+    check live pressure on other CFs that have passed the relevant startup
+    eligibility check (memtable recovery and debt transfers exclude CFs still
+    in `on_start_memtable`; L0 selection excludes CFs still in
+    `on_start_l0_files`) and hand off when real pressure remains. L0 recovery
+    re-checks live L0 counts (including on zero-byte `L0Intra` events for the
+    active L0 owner) and prefers L0-to-L0 handoff before memtable handoff.
+  - Under L0-owned throttling, the controller tracks the L0 baseline
+    (`l0_speed_limit`) separately from the effective limiter so L0 slowdowns
+    are preserved even while memtable pressure clamps the effective rate to
+    `MIN_THROTTLE_SPEED`. Transitions from `memtable_init` to L0 (both recovery
+    handoffs and `change_throttle_cf` takeovers) initialize `l0_speed_limit`
+    from the standard L0 startup rule (`l0_init_speed`: nonzero `last_speed`,
+    otherwise foreground write-flow p90) rather than inheriting a
+    memtable-clamped rate: recovery handoffs release to unlimited if
+    `l0_init_speed` is outside `[f64::EPSILON, MAX_THROTTLE_SPEED]`, whereas
+    `change_throttle_cf` takeovers with still-live memtable pressure clamp to
+    `[MIN_THROTTLE_SPEED, MAX_THROTTLE_SPEED]` (falling back to the current
+    effective rate if zero) and retain any stricter memtable restriction
+    separately as `memtable_debt`.
+  - `memtable_debt` records the post-clamp delta, bounds memtable speedups by
+    outstanding debt (and avoids consuming debt while another startup-eligible
+    CF still has live memtable pressure), defers or transfers refunds while
+    another startup-eligible CF still has live memtable pressure, refunds on
+    unpressured memtable events, the normal `on_l0_change` slowdown path, or
+    periodic ticks once live memtable pressure clears across all eligible CFs,
+    and saves `last_speed` from the tracked `l0_speed_limit` baseline whenever
+    L0 pressure clears across all CFs (both before handing off to memtable and
+    before releasing to unlimited). Finite memtable rate adjustments are clamped to
+    `[MIN_THROTTLE_SPEED, MAX_THROTTLE_SPEED]` (and bounded by `l0_speed_limit`
+    under L0 ownership) so a speedup at the cap cannot clear throttle ownership.
+  - Online disable (`reset_statistics`) clears throttle ownership, memtable
+    flags/debt/history, and L0 state (`l0_speed_limit` and `last_speed`).
 
 ### Max-ts dynamic configuration
 
@@ -153,12 +198,21 @@ High-risk contracts:
 - Max-ts relational validation must use the same whole-millisecond precision as
   runtime TSO enforcement.
 - Memory quota and pending-write thresholds must remain operationally effective.
+- Flow-control throttling must remain anchored to live memtable/L0 pressure
+  (never armed by stale sliding-window averages or poisoned by memtable-clamped
+  L0 baselines), and under L0-owned throttling must maintain
+  `effective_speed == l0_speed_limit - sum(memtable_debt)`.
 
 ## Observability And Operational Signals
 
 - scheduler latency, latch wait, and pending-write signals
 - MVCC conflict, read, and GC-related metrics
 - flow-control and memory-quota behavior
+  - `tikv_scheduler_memtable` is refreshed during active `memtable_init` tick
+    recovery checks and `tikv_scheduler_l0` is refreshed during L0 recovery
+    checks (including zero-byte `L0Intra`); in tablet mode these gauges are
+    keyed only by CF (reflecting the latest region update), so use aggregated
+    `tikv_scheduler_throttle_cf` to count throttled regions.
 - lock-wait and deadlock diagnostics
 - PD read-flow reports include reads performed by foreground write commands;
   inspect `txn/sched_pool.rs` when PD read bytes do not match the read-pool
@@ -247,6 +301,7 @@ Start triage with:
 - incorrect region error extraction from lower layers
 - dynamic config updated in memory but not applied to runtime objects
 - lock wait wake-up logic causing starvation or missed wake-ups
+- stale memtable/L0 history or starved periodic ticks leaving flow control stuck
 
 ## Reading Map And Companion Docs
 
