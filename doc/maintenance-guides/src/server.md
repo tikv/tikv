@@ -143,13 +143,15 @@ High-risk service contracts:
   should be tuned separately for custom Region sizes. Candidates admitted through
   `redundant-bytes-threshold` force bottommost-level
   compaction so old values already at the last level can actually be reclaimed.
-  Candidate execution remains single-threaded. When candidate rechecks and
-  compactions use at least half of the check interval, the runner waits at least
-  as long as that batch ran before starting another round. Split-failure hints
-  may shorten this wait but are handled within 30 seconds; stop requests still
-  wake immediately. This limits periodic batch execution to half of each busy
-  batch-and-wait cycle, but does not cap I/O during one compaction. It can defer
-  cleanup on delete-heavy workloads.
+  Candidate execution remains single-threaded. After each compaction the
+  runner waits for at least that compaction's duration before starting another.
+  When no split-failure hint is pending, this limits average compaction duty
+  to half across work-and-wait cycles. One long compaction can still saturate
+  I/O and cannot be interrupted. Pending
+  split-failure hints are checked after a compaction and can end the following
+  wait after at most 30 seconds. Stop requests wake pacing waits immediately
+  but do not interrupt a running compaction. Pacing can defer cleanup on
+  delete-heavy workloads.
   A `NO_VALID_SPLIT_KEY` result sends a non-blocking hint that wakes this runner
   for an early full scan. All concurrent hints are coalesced into one pending
   wake-up, urgent rounds have a 30-second minimum gap, and one full-store round

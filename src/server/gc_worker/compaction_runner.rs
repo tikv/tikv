@@ -221,10 +221,14 @@ impl CompactionControl {
             if self.wait_for_stop(remaining.min(MIN_GAP_BETWEEN_SPLIT_FAILURE_ROUNDS)) {
                 return true;
             }
-            if self.state.lock().unwrap().split_failure_pending {
+            if self.has_split_failure_hint() {
                 return false;
             }
         }
+    }
+
+    fn has_split_failure_hint(&self) -> bool {
+        self.state.lock().unwrap().split_failure_pending
     }
 
     fn consume_split_failure_hint(&self, gc_safe_point: u64) -> bool {
@@ -524,20 +528,6 @@ fn calculate_compaction_score(
     base_score + mvcc_score
 }
 
-fn compaction_round_sleep_duration(
-    elapsed: Duration,
-    check_interval: Duration,
-    mvcc_read_aware_enabled: bool,
-) -> Duration {
-    let remaining_sleep = check_interval.saturating_sub(elapsed);
-    let sleep_duration = remaining_sleep.max(elapsed);
-    if mvcc_read_aware_enabled {
-        sleep_duration.max(Duration::from_secs(20))
-    } else {
-        sleep_duration
-    }
-}
-
 impl<S: GcSafePointProvider, R: RegionInfoProvider + 'static, E: KvEngine>
     CompactionRunner<S, R, E>
 {
@@ -716,11 +706,12 @@ impl<S: GcSafePointProvider, R: RegionInfoProvider + 'static, E: KvEngine>
                 tracker.reset_if_needed();
             }
 
-            let sleep_duration = compaction_round_sleep_duration(
-                elapsed,
-                check_interval,
-                config.auto_compaction.mvcc_read_aware_enabled,
-            );
+            let remaining_sleep = check_interval.saturating_sub(elapsed);
+            let sleep_duration = if config.auto_compaction.mvcc_read_aware_enabled {
+                remaining_sleep.max(Duration::from_secs(20))
+            } else {
+                remaining_sleep
+            };
             if sleep_duration > Duration::ZERO && self.control.wait_for_pacing(sleep_duration) {
                 break;
             }
@@ -734,10 +725,9 @@ impl<S: GcSafePointProvider, R: RegionInfoProvider + 'static, E: KvEngine>
         gc_safe_point: u64,
         config: &GcConfig,
     ) -> Result<Vec<CompactionCandidate>> {
-        // Calculate heap capacity based on check duration (assuming 1 sec per
-        // compaction)
         let check_duration_secs = config.auto_compaction.check_interval.as_secs() as usize;
-        let heap_capacity = check_duration_secs.max(10); // At least 10 candidates
+        // Reserve equal time for compaction and its pacing wait.
+        let heap_capacity = (check_duration_secs / 2).max(10);
 
         debug!(
             "collecting compaction candidates with heap capacity: {}",
@@ -747,8 +737,6 @@ impl<S: GcSafePointProvider, R: RegionInfoProvider + 'static, E: KvEngine>
         // Use a min-heap to keep top candidates (using Reverse for min-heap behavior)
         // We use a heap to retain only the top candidates, which helps limit memory
         // usage in case we need to track compaction scores for all regions.
-        // This module assumes that each compaction takes at least 1 second, ensuring
-        // full utilization of the time window between check intervals.
         let mut candidates_heap: BinaryHeap<Reverse<CompactionCandidate>> =
             BinaryHeap::with_capacity(heap_capacity);
         let mut current_key = b"".to_vec();
@@ -840,6 +828,9 @@ impl<S: GcSafePointProvider, R: RegionInfoProvider + 'static, E: KvEngine>
             if self.check_stopped() {
                 return None; // Stopped
             }
+            if self.control.has_split_failure_hint() {
+                return Some(start_time.elapsed());
+            }
 
             // Failpoint for testing: capture first candidate selected for compaction
             // Log the region_id so test can verify which region was prioritized
@@ -896,24 +887,30 @@ impl<S: GcSafePointProvider, R: RegionInfoProvider + 'static, E: KvEngine>
                 .re_evaluation
                 .observe(re_evaluation_start.elapsed().as_secs_f64());
 
-            // Compact this candidate
             let compact_start = Instant::now();
-            if let Err(e) = self.compact_candidate(&current_candidate, config) {
-                error!("failed to compact candidate: {:?}", e);
-                continue;
-            }
+            let compact_result = self.compact_candidate(&current_candidate, config);
             let compact_duration = compact_start.elapsed();
-            AUTO_COMPACTION_DURATION_HISTOGRAM_VEC
-                .compact
-                .observe(compact_duration.as_secs_f64());
+            if let Err(e) = compact_result {
+                error!("failed to compact candidate: {:?}", e);
+            } else {
+                AUTO_COMPACTION_DURATION_HISTOGRAM_VEC
+                    .compact
+                    .observe(compact_duration.as_secs_f64());
+                processed_count += 1;
+                info!("compacted candidate";
+                      "region_id" => current_candidate.region.get_id(),
+                      "score" => current_candidate.score,
+                      "estimated_reclaimable_bytes" => current_candidate.estimated_reclaimable_bytes,
+                      "processed_count" => processed_count,
+                      "duration_ms" => compact_duration.as_millis());
+            }
 
-            processed_count += 1;
-            info!("compacted candidate";
-                  "region_id" => current_candidate.region.get_id(),
-                  "score" => current_candidate.score,
-                  "estimated_reclaimable_bytes" => current_candidate.estimated_reclaimable_bytes,
-                  "processed_count" => processed_count,
-                  "duration_ms" => compact_duration.as_millis());
+            if compact_duration > Duration::ZERO && self.control.wait_for_pacing(compact_duration) {
+                return None;
+            }
+            if self.control.has_split_failure_hint() {
+                return Some(start_time.elapsed());
+            }
         }
 
         Some(start_time.elapsed())
@@ -1154,31 +1151,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_compaction_round_sleep_paces_busy_rounds() {
-        let check_interval = Duration::from_secs(300);
-        assert_eq!(
-            compaction_round_sleep_duration(Duration::from_secs(50), check_interval, false),
-            Duration::from_secs(250),
-        );
-        assert_eq!(
-            compaction_round_sleep_duration(Duration::from_secs(200), check_interval, false),
-            Duration::from_secs(200),
-        );
-        assert_eq!(
-            compaction_round_sleep_duration(check_interval, check_interval, false),
-            check_interval,
-        );
-        assert_eq!(
-            compaction_round_sleep_duration(Duration::from_secs(350), check_interval, false),
-            Duration::from_secs(350),
-        );
-        assert_eq!(
-            compaction_round_sleep_duration(Duration::from_secs(1), Duration::from_secs(10), true),
-            Duration::from_secs(20),
-        );
-    }
-
-    #[test]
     fn test_split_failure_hints_are_coalesced() {
         let control = CompactionControl::default();
         control.update_gc_safe_point(10);
@@ -1210,7 +1182,7 @@ mod tests {
 
         assert!(control.consume_split_failure_hint(0));
         let waiter = control.clone();
-        let thread = std::thread::spawn(move || waiter.wait_for_stop(Duration::from_secs(10)));
+        let thread = std::thread::spawn(move || waiter.wait_for_pacing(Duration::from_secs(10)));
         std::thread::sleep(Duration::from_millis(10));
         control.stop();
         assert!(thread.join().unwrap());
