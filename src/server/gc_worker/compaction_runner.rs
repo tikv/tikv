@@ -705,7 +705,7 @@ impl<S: GcSafePointProvider, R: RegionInfoProvider + 'static, E: KvEngine>
                 check_interval,
                 config.auto_compaction.mvcc_read_aware_enabled,
             );
-            if sleep_duration > Duration::ZERO && self.sleep_or_stop(sleep_duration) {
+            if sleep_duration > Duration::ZERO && self.control.wait_for_stop(sleep_duration) {
                 break;
             }
         }
@@ -1198,6 +1198,17 @@ mod tests {
         std::thread::sleep(Duration::from_millis(10));
         control.stop();
         assert!(thread.join().unwrap());
+    }
+
+    #[test]
+    fn test_split_failure_hint_does_not_interrupt_pacing_wait() {
+        let control = Arc::new(CompactionControl::default());
+        let waiter = control.clone();
+        let thread = std::thread::spawn(move || waiter.wait_for_stop(Duration::from_millis(50)));
+        std::thread::sleep(Duration::from_millis(10));
+        control.notify(1);
+        assert!(!thread.join().unwrap());
+        assert!(control.consume_split_failure_hint(0));
     }
 
     #[test]
