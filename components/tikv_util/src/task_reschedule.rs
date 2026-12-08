@@ -90,6 +90,12 @@ pub fn is_reschedule_context_active() -> bool {
     RESCHEDULE_CONTEXT.with(|slot| slot.borrow().is_some())
 }
 
+/// Configured slice for scanner-owned clocks in the current poll.
+#[inline]
+pub(crate) fn current_max_time_slice() -> Option<Duration> {
+    RESCHEDULE_CONTEXT.with(|slot| slot.borrow().as_ref().map(|ctx| ctx.max_time_slice))
+}
+
 /// Reschedules the current future when its poll exceeds the wall-time
 /// slice.
 ///
