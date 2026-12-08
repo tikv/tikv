@@ -726,8 +726,7 @@ impl<S: GcSafePointProvider, R: RegionInfoProvider + 'static, E: KvEngine>
         config: &GcConfig,
     ) -> Result<Vec<CompactionCandidate>> {
         let check_duration_secs = config.auto_compaction.check_interval.as_secs() as usize;
-        // Reserve equal time for compaction and its pacing wait.
-        let heap_capacity = (check_duration_secs / 2).max(10);
+        let heap_capacity = check_duration_secs.max(10);
 
         debug!(
             "collecting compaction candidates with heap capacity: {}",
