@@ -1357,6 +1357,409 @@ fn test_isolation_multi_inc() {
     }
 }
 
+#[test]
+fn test_batch_get_command_logical_read_bytes() {
+    // Run on a dedicated thread to confine `thread_group::set_properties` and
+    // scope the test helpers and `MeteringGuard` cleanup to this thread.
+    let handle = thread::spawn(|| {
+        use std::{
+            collections::HashMap as StdHashMap,
+            sync::{
+                atomic::{AtomicBool, AtomicU64},
+                mpsc::channel,
+            },
+            time::{Duration as StdDuration, Instant as StdInstant},
+        };
+
+        use concurrency_manager::ConcurrencyManager;
+        use crossbeam::channel::{Sender as CrossbeamSender, unbounded};
+        use futures::executor::block_on;
+        use kvproto::{
+            kvrpcpb::{AssertionLevel, GetRequest},
+            resource_usage_agent::ResourceUsageRecord,
+        };
+        use protobuf::Message;
+        use resource_control::ResourceGroupManager;
+        use resource_metering::{
+            Config as MeteringConfig, DataSink, IoCollectionConfigSnapshot,
+            RecorderConfigChangeNotifier, ReporterConfigChangeNotifier, init_recorder,
+            init_reporter, io_collection_config,
+        };
+        use tikv::{
+            config::StorageReadPoolConfig,
+            read_pool::ReadPool,
+            storage::{
+                DynamicConfigs, FlowStatsReporter, PrewriteResult, Result as StorageResult,
+                StorageApiV1, TestEngineBuilder, TxnStatus, build_read_pool_for_test,
+                config::Config as StorageConfig,
+                lock_manager::MockLockManager,
+                test_util::{GetConsumer, latest_feature_gate},
+                txn::{
+                    commands,
+                    flow_controller::{EngineFlowController, FlowController},
+                    txn_status_cache::TxnStatusCache,
+                },
+            },
+        };
+        use tikv_kv::kv_processed_size;
+        use tikv_util::{
+            config::ReadableDuration, quota_limiter::QuotaLimiter, thread_group::GroupProperties,
+            time::Instant,
+        };
+        use tipb::ResourceGroupTag;
+        use tracker::INVALID_TRACKER_TOKEN;
+
+        const WAIT_TIMEOUT: StdDuration = StdDuration::from_secs(10);
+
+        tikv_util::thread_group::set_properties(Some(GroupProperties::default()));
+
+        #[derive(Clone)]
+        struct DummyFlowReporter;
+
+        impl FlowStatsReporter for DummyFlowReporter {
+            fn report_read_stats(&self, _read_stats: raftstore::store::ReadStats) {}
+            fn report_write_stats(&self, _write_stats: raftstore::store::WriteStats) {}
+        }
+
+        struct ChannelSink(CrossbeamSender<Vec<ResourceUsageRecord>>);
+
+        impl DataSink for ChannelSink {
+            fn try_send(
+                &mut self,
+                records: Arc<Vec<ResourceUsageRecord>>,
+            ) -> resource_metering::error::Result<()> {
+                let _ = self.0.send((*records).clone());
+                Ok(())
+            }
+        }
+
+        struct MeteringGuard {
+            cfg: MeteringConfig,
+            initial_switches: IoCollectionConfigSnapshot,
+            recorder_notifier: RecorderConfigChangeNotifier,
+            reporter_notifier: ReporterConfigChangeNotifier,
+            _sink_guard: Box<dyn std::any::Any>,
+            stop_workers: Option<Box<dyn FnOnce()>>,
+        }
+
+        impl Drop for MeteringGuard {
+            fn drop(&mut self) {
+                let restore = MeteringConfig {
+                    enable_network_io_collection: self
+                        .initial_switches
+                        .network_io_collection_enabled(),
+                    enable_detailed_io_collection: self
+                        .initial_switches
+                        .detailed_io_collection_enabled(),
+                    ..self.cfg.clone()
+                };
+                self.recorder_notifier.notify(restore.clone());
+                self.reporter_notifier.notify(restore);
+                let deadline = StdInstant::now() + WAIT_TIMEOUT;
+                while io_collection_config() != self.initial_switches
+                    && StdInstant::now() < deadline
+                {
+                    thread::yield_now();
+                }
+                if !thread::panicking() {
+                    assert_eq!(
+                        io_collection_config(),
+                        self.initial_switches,
+                        "failed to restore global IO collection config"
+                    );
+                }
+                if let Some(stop) = self.stop_workers.take() {
+                    stop();
+                }
+            }
+        }
+
+        #[derive(Clone, Copy, Debug, Default)]
+        struct ReportedMetrics {
+            read_keys: u64,
+            logical_read_bytes: u64,
+        }
+
+        fn make_sql_tag(id: &[u8]) -> Vec<u8> {
+            let mut tag = ResourceGroupTag::default();
+            tag.set_sql_digest(id.to_vec());
+            tag.write_to_bytes().unwrap()
+        }
+
+        fn ctx_with_tag(tag: &[u8]) -> Context {
+            let mut ctx = Context::default();
+            ctx.set_resource_group_tag(tag.to_vec());
+            ctx
+        }
+
+        fn merge_records(
+            records: &[ResourceUsageRecord],
+            acc: &mut StdHashMap<Vec<u8>, ReportedMetrics>,
+        ) {
+            for r in records {
+                let rec = r.get_record();
+                let entry = acc
+                    .entry(rec.get_resource_group_tag().to_vec())
+                    .or_default();
+                for item in rec.get_items() {
+                    entry.read_keys += u64::from(item.get_read_keys());
+                    entry.logical_read_bytes += item.get_logical_read_bytes();
+                }
+            }
+        }
+
+        fn drain_batches(
+            rx: &crossbeam::channel::Receiver<Vec<ResourceUsageRecord>>,
+            acc: &mut StdHashMap<Vec<u8>, ReportedMetrics>,
+        ) {
+            while let Ok(records) = rx.try_recv() {
+                merge_records(&records, acc);
+            }
+        }
+
+        fn wait_for_tag(
+            rx: &crossbeam::channel::Receiver<Vec<ResourceUsageRecord>>,
+            acc: &mut StdHashMap<Vec<u8>, ReportedMetrics>,
+            tag: &[u8],
+            ready: impl Fn(ReportedMetrics) -> bool,
+        ) -> ReportedMetrics {
+            drain_batches(rx, acc);
+            let deadline = StdInstant::now() + WAIT_TIMEOUT;
+            while acc.get(tag).is_none_or(|m| !ready(*m)) {
+                match rx.recv_deadline(deadline) {
+                    Ok(records) => {
+                        merge_records(&records, acc);
+                        drain_batches(rx, acc);
+                    }
+                    Err(_) => panic!(
+                        "timed out waiting for tag {:?}; current: {:?}; network_io_collection_enabled={}",
+                        String::from_utf8_lossy(tag),
+                        acc.get(tag),
+                        io_collection_config().network_io_collection_enabled()
+                    ),
+                }
+            }
+            acc[tag]
+        }
+
+        let initial_switches = io_collection_config();
+        let cfg = MeteringConfig {
+            enable_network_io_collection: true,
+            enable_detailed_io_collection: false,
+            precision: ReadableDuration::millis(20),
+            report_receiver_interval: ReadableDuration::millis(40),
+            ..Default::default()
+        };
+        let (recorder_notifier, collectors, factory, recorder) = init_recorder(
+            cfg.precision.as_millis(),
+            cfg.enable_network_io_collection,
+            cfg.enable_detailed_io_collection,
+        );
+        let (reporter_notifier, sinks, reporter) = init_reporter(cfg.clone(), collectors);
+        let (tx, rx) = unbounded();
+        let sink_guard = sinks.register(Box::new(ChannelSink(tx)));
+        let _metering_guard = MeteringGuard {
+            cfg,
+            initial_switches,
+            recorder_notifier,
+            reporter_notifier,
+            _sink_guard: Box::new(sink_guard),
+            stop_workers: Some(Box::new(move || {
+                reporter.stop_worker();
+                recorder.stop_worker();
+            })),
+        };
+
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let read_pool_cfg = StorageReadPoolConfig {
+            high_concurrency: 1,
+            normal_concurrency: 1,
+            low_concurrency: 1,
+            ..StorageReadPoolConfig::default_for_test()
+        };
+        let read_pool = build_read_pool_for_test(&read_pool_cfg, engine.clone());
+        let mut storage_cfg = StorageConfig {
+            scheduler_worker_pool_size: 1,
+            ..Default::default()
+        };
+        storage_cfg.set_api_version(ApiVersion::V1);
+        let manager = Arc::new(ResourceGroupManager::default());
+        let resource_ctl = manager.derive_controller("test".into(), false);
+        let storage = StorageApiV1::from_engine(
+            engine,
+            &storage_cfg,
+            ReadPool::from(read_pool).handle(),
+            MockLockManager::new(),
+            ConcurrencyManager::new_for_test(1.into()),
+            DynamicConfigs {
+                pipelined_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                wake_up_delay_duration_ms: Arc::new(AtomicU64::new(100_000)),
+                in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
+                in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
+            },
+            Arc::new(FlowController::Singleton(EngineFlowController::empty())),
+            DummyFlowReporter,
+            factory,
+            Arc::new(QuotaLimiter::default()),
+            latest_feature_gate(),
+            None,
+            Some(resource_ctl),
+            Some(manager),
+            Arc::new(TxnStatusCache::new_for_test()),
+        )
+        .unwrap();
+
+        let vals = [vec![b'a'; 300], vec![b'b'; 600], vec![b'c'; 900]];
+        let keys = [
+            b"bg-k1".as_slice(),
+            b"bg-k2".as_slice(),
+            b"bg-k3".as_slice(),
+        ];
+        let (prewrite_tx, prewrite_rx) = channel();
+        let mutations = keys
+            .iter()
+            .zip(&vals)
+            .map(|(k, v)| Mutation::make_put(Key::from_raw(k), v.clone()))
+            .collect();
+        storage
+            .sched_txn_command(
+                commands::Prewrite::new(
+                    mutations,
+                    keys[0].to_vec(),
+                    10.into(),
+                    0,
+                    false,
+                    0,
+                    TimeStamp::default(),
+                    TimeStamp::default(),
+                    None,
+                    false,
+                    AssertionLevel::Off,
+                    Context::default(),
+                ),
+                Box::new(move |res: StorageResult<PrewriteResult>| {
+                    let _ = prewrite_tx.send(res);
+                }),
+            )
+            .unwrap();
+        let prewrite_res = prewrite_rx.recv_timeout(WAIT_TIMEOUT).unwrap().unwrap();
+        assert!(prewrite_res.locks.is_empty(), "{:?}", prewrite_res.locks);
+        let (commit_tx, commit_rx) = channel();
+        storage
+            .sched_txn_command(
+                commands::Commit::new(
+                    keys.iter().map(|k| Key::from_raw(k)).collect(),
+                    10.into(),
+                    11.into(),
+                    None,
+                    Context::default(),
+                ),
+                Box::new(move |res: StorageResult<TxnStatus>| {
+                    let _ = commit_tx.send(res);
+                }),
+            )
+            .unwrap();
+        commit_rx.recv_timeout(WAIT_TIMEOUT).unwrap().unwrap();
+
+        let mut acc = StdHashMap::new();
+        let warmup_deadline = StdInstant::now() + WAIT_TIMEOUT;
+        let mut warmup_tags = Vec::new();
+        let mut round = 0u32;
+        loop {
+            let tag = make_sql_tag(format!("bg-cmd-warmup-{round}").as_bytes());
+            let _ = block_on(storage.get(ctx_with_tag(&tag), Key::from_raw(keys[0]), 20.into()))
+                .unwrap();
+            warmup_tags.push(tag);
+            round += 1;
+            drain_batches(&rx, &mut acc);
+            if warmup_tags
+                .iter()
+                .any(|t| acc.get(t).is_some_and(|m| m.read_keys > 0))
+            {
+                break;
+            }
+            if let Ok(records) = rx.recv_deadline(
+                warmup_deadline.min(StdInstant::now() + StdDuration::from_millis(60)),
+            ) {
+                merge_records(&records, &mut acc);
+                drain_batches(&rx, &mut acc);
+                if warmup_tags
+                    .iter()
+                    .any(|t| acc.get(t).is_some_and(|m| m.read_keys > 0))
+                {
+                    break;
+                }
+            }
+            assert!(
+                StdInstant::now() < warmup_deadline,
+                "storage read pool worker did not register within {WAIT_TIMEOUT:?}"
+            );
+        }
+
+        let target_tag = make_sql_tag(b"batch-get-cmd-logical-read");
+        let reqs: Vec<GetRequest> = keys
+            .iter()
+            .map(|k| {
+                let mut req = GetRequest::default();
+                req.set_context(ctx_with_tag(&target_tag));
+                req.set_key(k.to_vec());
+                req.set_version(20);
+                req
+            })
+            .collect();
+        let consumer = GetConsumer::new();
+        assert!(
+            io_collection_config().network_io_collection_enabled(),
+            "global IO collection switch disabled before batch_get_command"
+        );
+        block_on(storage.batch_get_command(
+            reqs,
+            vec![1, 2, 3],
+            vec![INVALID_TRACKER_TOKEN; 3],
+            consumer.clone(),
+            Instant::now(),
+        ))
+        .unwrap();
+        assert!(
+            io_collection_config().network_io_collection_enabled(),
+            "global IO collection switch was reset during batch_get_command"
+        );
+
+        let results = consumer.take_values();
+        assert_eq!(results.len(), 3);
+        let mut expected_logical_read = 0u64;
+        for ((res, key), expected_val) in results.into_iter().zip(&keys).zip(&vals) {
+            let val = res.unwrap().unwrap();
+            assert_eq!(val, *expected_val);
+            expected_logical_read += kv_processed_size(Key::from_raw(key).len(), val.len()) as u64;
+        }
+        // kv_processed_size sums the memcomparable-encoded key (a 5-byte key
+        // encodes to 9 bytes: one zero-padded 8-byte chunk + marker) and the
+        // value: 3 * 9 + 300 + 600 + 900 = 1827.
+        assert_eq!(expected_logical_read, 1827);
+
+        // Wait directly for `target_tag`'s counters rather than issuing a
+        // follow-up barrier read on the same worker: `SummaryRecorder::collect`
+        // releases `attached_tag` before `take_and_reset`, so a follow-up read
+        // could be drained into `target_tag`. In `batch_get_command`,
+        // `record_read_keys(1)` precedes `record_logical_read_bytes(...)` per
+        // item, so waiting for `read_keys >= 3 && logical_read_bytes >=
+        // expected_logical_read` still rejects the old cumulative over-count
+        // (3054 bytes).
+        let reported = wait_for_tag(&rx, &mut acc, &target_tag, |m| {
+            m.read_keys >= 3 && m.logical_read_bytes >= expected_logical_read
+        });
+        assert_eq!(reported.read_keys, 3);
+        assert_eq!(reported.logical_read_bytes, expected_logical_read);
+
+        drop(storage);
+    });
+    if let Err(payload) = handle.join() {
+        std::panic::resume_unwind(payload);
+    }
+}
+
 use test::Bencher;
 
 #[bench]
