@@ -9,6 +9,13 @@
 //! tag with the response's own execution details. Running inside `integrations`
 //! avoids an extra workspace test binary while keeping per-case isolation under
 //! nextest.
+//!
+//! `network_in_bytes` scope note: in-process `Storage`/`TxnScheduler` calls
+//! bypass `src/server/service/kv.rs`, which is where
+//! `tracker.metrics.grpc_req_size` is populated from the raw protobuf request.
+//! So `network_in_bytes` is only asserted on the Coprocessor paths and on
+//! `batch_get_command` (encoded key length accounting), not on the other direct
+//! `Storage`/`TxnScheduler` calls.
 
 use std::{
     collections::HashMap,
@@ -874,7 +881,11 @@ fn verify_coprocessor_paths(
         .get_exec_details_v2()
         .get_scan_detail_v2()
         .get_rocksdb_block_read_count();
-    assert!(top_blocks > 0);
+    let child_blocks = resp.get_batch_responses()[0]
+        .get_exec_details_v2()
+        .get_scan_detail_v2()
+        .get_rocksdb_block_read_count();
+    assert!(top_blocks > 0 && child_blocks > 0);
     let expected_out_bytes = resp.get_data().len() as u64;
 
     // `account_returned_response` runs on the caller thread, so fire both
@@ -882,7 +893,7 @@ fn verify_coprocessor_paths(
     run_cop_barrier(endpoint, product, harness, acc, "cop-barrier-4");
     run_caller_barrier(harness, acc, "cop-caller-barrier-4");
     let m = reported(acc, &merge_tag);
-    assert!(m.rocksdb_block_read_count >= top_blocks);
+    assert_eq!(m.rocksdb_block_read_count, top_blocks + child_blocks);
     assert!(m.logical_read_bytes > 0);
     assert_eq!(m.network_out_bytes, expected_out_bytes);
     assert!(m.network_in_bytes > 0);
@@ -926,7 +937,6 @@ fn verify_coprocessor_paths(
 fn verify_storage_read_pool_paths(
     storage: &StorageApiV1<RocksEngine, MockLockManager>,
     large_val: &[u8],
-    lock_val: &[u8],
     harness: &MeteringHarness,
     acc: &mut HashMap<Vec<u8>, TagMetrics>,
 ) {
@@ -969,7 +979,14 @@ fn verify_storage_read_pool_paths(
     let m = reported(acc, &batch_get_tag);
     assert!(m.rocksdb_block_read_count > 0);
     assert!(m.logical_read_bytes > 0);
-    assert!(m.network_out_bytes >= (large_val.len() * 2) as u64);
+    let expected_out_bytes: u64 = res
+        .iter()
+        .map(|r| {
+            r.as_ref()
+                .map_or(0, |(k, v)| (k.len() + v.value.len()) as u64)
+        })
+        .sum();
+    assert_eq!(m.network_out_bytes, expected_out_bytes);
     assert_eq!(m.read_keys, 2);
 
     // 3. Storage::batch_get_command
@@ -1012,7 +1029,11 @@ fn verify_storage_read_pool_paths(
     run_storage_read_barrier(storage, b"sr-k1", 30, harness, acc, "sr-bar-4");
     let m = reported(acc, &buf_tag);
     assert!(m.rocksdb_block_read_count > 0);
-    assert!(m.network_out_bytes >= (lock_val.len() * 2) as u64);
+    let expected_out_bytes: u64 = pairs
+        .iter()
+        .map(|r| r.as_ref().map_or(0, |(k, v)| (k.len() + v.len()) as u64))
+        .sum();
+    assert_eq!(m.network_out_bytes, expected_out_bytes);
 
     // 5. Storage::scan
     let scan_tag = make_sql_tag(b"sr-scan");
@@ -1032,7 +1053,11 @@ fn verify_storage_read_pool_paths(
     let m = reported(acc, &scan_tag);
     assert!(m.rocksdb_block_read_count > 0);
     assert!(m.logical_read_bytes > 0);
-    assert!(m.network_out_bytes >= (large_val.len() * 3) as u64);
+    let expected_out_bytes: u64 = pairs
+        .iter()
+        .map(|r| r.as_ref().map_or(0, |(k, v)| (k.len() + v.len()) as u64))
+        .sum();
+    assert_eq!(m.network_out_bytes, expected_out_bytes);
     assert_eq!(m.read_keys, 3);
 
     // 6. Storage::scan_lock (scoped to sr-l..sr-m so scheduler fixtures stay
@@ -1050,7 +1075,8 @@ fn verify_storage_read_pool_paths(
     run_storage_read_barrier(storage, b"sr-k1", 30, harness, acc, "sr-bar-6");
     let m = reported(acc, &scan_lock_tag);
     assert!(m.rocksdb_block_read_count > 0);
-    assert!(m.network_out_bytes > 0);
+    let expected_out_bytes: u64 = locks.iter().map(|l| u64::from(l.compute_size())).sum();
+    assert_eq!(m.network_out_bytes, expected_out_bytes);
 }
 
 fn verify_txn_scheduler_paths(
@@ -1334,7 +1360,7 @@ fn test_topsql_io_paths() {
         warmup_all_pools(&endpoint, &product, &storage, &harness, &mut acc);
 
         verify_coprocessor_paths(&endpoint, &product, &harness, &mut acc);
-        verify_storage_read_pool_paths(&storage, &large_val, &lock_val, &harness, &mut acc);
+        verify_storage_read_pool_paths(&storage, &large_val, &harness, &mut acc);
         let new_raw_val = verify_txn_scheduler_paths(&storage, &large_val, &harness, &mut acc);
         verify_io_switch_truth_table(
             &engine,
