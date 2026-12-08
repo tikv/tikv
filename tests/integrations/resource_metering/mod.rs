@@ -4,8 +4,11 @@ use std::sync::{Mutex, MutexGuard};
 
 static RESOURCE_METERING_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-/// Serializes in-process `resource_metering` integration tests because they
+/// Serializes in-process `resource_metering::` integration tests because they
 /// share process-global `IO_COLLECTION_CONFIG` switches and failpoints.
+/// Whole-binary `integrations` runs still rely on `nextest` process isolation
+/// against `ServerCluster` tests in other modules that initialize
+/// `resource_metering`.
 pub(crate) fn lock_resource_metering_test() -> MutexGuard<'static, ()> {
     RESOURCE_METERING_TEST_LOCK
         .lock()
