@@ -2190,16 +2190,20 @@ where
         // A leader that has not committed in its term can't serve a read index
         // request. Raft keeps a forwarded one until that commit, unless it
         // already holds the same request or has no room left.
+        // A message of another term is not handled as a read index request:
+        // raft ignores it or steps down first.
         let read_index_not_ready = msg_type == MessageType::MsgReadIndex
             && from_id != INVALID_ID
             && from_id != self.peer_id()
+            && (m.get_term() == 0 || m.get_term() == self.term())
             && self.is_leader()
             && !self.raft_group.raft.commit_to_current_term();
-        let pre_postponed = self.raft_group.raft.pending_read_index_messages.len();
+        let pre_postponed =
+            read_index_not_ready.then(|| self.raft_group.raft.pending_read_index_messages.len());
         self.raft_group.step(m)?;
-        if read_index_not_ready
-            && self.raft_group.raft.pending_read_index_messages.len() == pre_postponed
-        {
+        if pre_postponed.is_some_and(|pre| {
+            self.is_leader() && self.raft_group.raft.pending_read_index_messages.len() == pre
+        }) {
             ctx.raft_metrics.message_dropped.read_index_not_ready.inc();
         }
         self.report_commit_log_duration(pre_commit_index, &mut ctx.raft_metrics);

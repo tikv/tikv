@@ -666,13 +666,15 @@ fn test_replica_read_on_new_leader_not_committed_in_term() {
     // Peer 2 will win the election but never see an append response, so the
     // no-op entry of its term stays uncommitted.
     let held = Arc::new(Mutex::new(Vec::new()));
+    let hold = Arc::new(AtomicBool::new(true));
     cluster.sim.wl().add_recv_filter(
         2,
         Box::new(
             RegionPacketFilter::new(r, 2)
                 .direction(Direction::Recv)
                 .reserve_dropped(Arc::clone(&held))
-                .msg_type(MessageType::MsgAppendResponse),
+                .msg_type(MessageType::MsgAppendResponse)
+                .when(Arc::clone(&hold)),
         ),
     );
     cluster.must_transfer_leader(r, new_peer(2, 2));
@@ -707,8 +709,9 @@ fn test_replica_read_on_new_leader_not_committed_in_term() {
     // The leader can't answer it yet.
     block_on_timeout(resp.as_mut(), Duration::from_millis(200)).unwrap_err();
 
-    // Let the new leader commit in its term.
-    cluster.sim.wl().clear_recv_filters(2);
+    // Let the new leader commit in its term. The filter that counts the read
+    // index requests stays.
+    hold.store(false, Ordering::SeqCst);
     let router = cluster.sim.wl().get_router(2).unwrap();
     for raft_msg in mem::take::<Vec<_>>(held.lock().unwrap().as_mut()) {
         #[allow(clippy::useless_conversion)]
@@ -840,11 +843,50 @@ fn test_replica_read_late_read_index_resp_after_queue_cleared() {
                 .msg_type(MessageType::MsgAppendResponse),
         ),
     );
+    // Count the appends peer 3 gets from peer 2, and the read index requests
+    // peer 2 gets.
+    let appends = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&appends);
+    cluster.sim.wl().add_recv_filter(
+        3,
+        Box::new(
+            RegionPacketFilter::new(r, 3)
+                .direction(Direction::Recv)
+                .msg_type(MessageType::MsgAppend)
+                .when(Arc::new(AtomicBool::new(false)))
+                .set_msg_callback(Arc::new(move |m: &RaftMessage| {
+                    if m.get_from_peer().get_id() == 2 {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                })),
+        ),
+    );
+    let received = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&received);
+    cluster.sim.wl().add_recv_filter(
+        2,
+        Box::new(
+            RegionPacketFilter::new(r, 2)
+                .direction(Direction::Recv)
+                .msg_type(MessageType::MsgReadIndex)
+                .when(Arc::new(AtomicBool::new(false)))
+                .set_msg_callback(Arc::new(move |_| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                })),
+        ),
+    );
     cluster.must_transfer_leader(r, new_peer(2, 2));
-    // Let peer 3 learn that peer 2 is the leader.
-    sleep_ms(200);
+    // Wait until peer 3 has learned that peer 2 is the leader.
+    for _ in 0..250 {
+        if appends.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert!(appends.load(Ordering::SeqCst) > 0);
 
-    // A follower read on peer 3 is forwarded to peer 2, which keeps it.
+    // A follower read on peer 3 is forwarded to peer 2, which keeps it. Wait
+    // until peer 2 has received it.
     let region = cluster.get_region(b"k1");
     let first = async_read_on_peer(
         &mut cluster,
@@ -854,7 +896,13 @@ fn test_replica_read_late_read_index_resp_after_queue_cleared() {
         true,
         true,
     );
-    sleep_ms(200);
+    for _ in 0..250 {
+        if received.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert_eq!(received.load(Ordering::SeqCst), 1);
 
     // Peer 3 hears nothing from the leader, so it starts campaigning. The
     // role change clears its read queue and fails the read. With pre-vote
@@ -926,8 +974,7 @@ static READ_INDEX_NOT_READY_COUNTER_LOCK: Mutex<()> = Mutex::new(());
 
 /// A leader that has not committed in its term keeps one copy of a forwarded
 /// read index request. Every retry of the same request is counted as a dropped
-/// message, the kept copy is not, and the read is still answered once the
-/// leader commits.
+/// message, and the read is still answered once the leader commits.
 #[test_case(test_raftstore::new_node_cluster)]
 #[test_case(test_raftstore_v2::new_node_cluster)]
 fn test_replica_read_retry_on_new_leader_not_committed_in_term() {
@@ -1020,7 +1067,13 @@ fn test_replica_read_retry_on_new_leader_not_committed_in_term() {
         }
         sleep_ms(100);
     }
-    assert_eq!(dropped() - before, expected);
+    // Another test can add to the global counter, so this is a lower bound.
+    assert!(
+        dropped() - before >= expected,
+        "{} < {}",
+        dropped() - before,
+        expected
+    );
 
     // Let the leader commit in its term.
     cluster.sim.wl().clear_recv_filters(2);
