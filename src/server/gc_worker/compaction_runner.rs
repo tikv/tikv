@@ -211,6 +211,22 @@ impl CompactionControl {
         }
     }
 
+    fn wait_for_pacing(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return self.is_stopped();
+            }
+            if self.wait_for_stop(remaining.min(MIN_GAP_BETWEEN_SPLIT_FAILURE_ROUNDS)) {
+                return true;
+            }
+            if self.state.lock().unwrap().split_failure_pending {
+                return false;
+            }
+        }
+    }
+
     fn consume_split_failure_hint(&self, gc_safe_point: u64) -> bool {
         let mut state = self.state.lock().unwrap();
         if std::mem::take(&mut state.split_failure_pending) {
@@ -705,7 +721,7 @@ impl<S: GcSafePointProvider, R: RegionInfoProvider + 'static, E: KvEngine>
                 check_interval,
                 config.auto_compaction.mvcc_read_aware_enabled,
             );
-            if sleep_duration > Duration::ZERO && self.control.wait_for_stop(sleep_duration) {
+            if sleep_duration > Duration::ZERO && self.control.wait_for_pacing(sleep_duration) {
                 break;
             }
         }
@@ -1206,20 +1222,19 @@ mod tests {
         let waiter = control.clone();
         let (started_tx, started_rx) = mpsc::channel();
         let (finished_tx, finished_rx) = mpsc::channel();
-        let timeout = Duration::from_millis(50);
+        let timeout = Duration::from_millis(100);
         std::thread::spawn(move || {
             started_tx.send(()).unwrap();
-            finished_tx.send(waiter.wait_for_stop(timeout)).unwrap();
+            let started = Instant::now();
+            let stopped = waiter.wait_for_pacing(timeout);
+            finished_tx.send((started.elapsed(), stopped)).unwrap();
         });
         started_rx.recv().unwrap();
         std::thread::sleep(Duration::from_millis(10));
         control.notify(1);
-        assert!(finished_rx.recv_timeout(Duration::from_millis(10)).is_err());
-        assert!(
-            !finished_rx
-                .recv_timeout(Duration::from_millis(100))
-                .unwrap()
-        );
+        let (elapsed, stopped) = finished_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(!stopped);
+        assert!(elapsed >= timeout);
         assert!(control.consume_split_failure_hint(0));
     }
 

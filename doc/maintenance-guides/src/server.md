@@ -146,9 +146,10 @@ High-risk service contracts:
   Candidate execution remains single-threaded. When candidate rechecks and
   compactions use at least half of the check interval, the runner waits at least
   as long as that batch ran before starting another round. Split-failure hints
-  received during this wait cannot shorten the delay. This limits batch
-  execution to half of each busy batch-and-wait cycle but can defer cleanup on
-  delete-heavy workloads.
+  may shorten this wait but are handled within 30 seconds; stop requests still
+  wake immediately. This limits periodic batch execution to half of each busy
+  batch-and-wait cycle, but does not cap I/O during one compaction. It can defer
+  cleanup on delete-heavy workloads.
   A `NO_VALID_SPLIT_KEY` result sends a non-blocking hint that wakes this runner
   for an early full scan. All concurrent hints are coalesced into one pending
   wake-up, urgent rounds have a 30-second minimum gap, and one full-store round
