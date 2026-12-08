@@ -86,6 +86,23 @@ pub async fn cooperative_checkpoint() {
     task_reschedule::reschedule_if_time_slice_exhausted(&mut now).await;
 }
 
+/// Checks the fair CPU budget and the range scanner's own wall-time slice.
+/// Restart the scanner clock on resumption from either kind of yield.
+#[inline]
+pub async fn cooperative_scan_checkpoint(slice_start: &mut std::time::Instant) {
+    let mut now = time::LazyInstant::default();
+    if !yatp_pool::yield_if_fair_cpu_exhausted(&mut now).await {
+        let Some(slice) = task_reschedule::current_max_time_slice() else {
+            return;
+        };
+        if now.now().saturating_duration_since(*slice_start) < slice {
+            return;
+        }
+        yatp::task::future::reschedule().await;
+    }
+    *slice_start = std::time::Instant::now();
+}
+
 /// Returns whether this poll has cooperative scheduling safe points.
 #[inline]
 pub fn cooperative_safe_points_active() -> bool {

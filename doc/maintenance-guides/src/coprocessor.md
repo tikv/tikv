@@ -228,8 +228,10 @@ collection and finalization are in `src/coprocessor/batch.rs`.
 ## Cooperative Read Scheduling
 
 - `RangesScanner` checks every 32 completed get/scan operations, including
-  empty ranges, when a poll-scoped cooperative context is installed. Other
-  callers retain the legacy scanner rescheduling policy.
+  empty ranges, when a poll-scoped cooperative context is installed. Its
+  wall-time slice starts at scanner creation and restarts when a scanner
+  yield resumes. CPU-budget checks continue to use the current poll.
+  Other callers retain the legacy scanner rescheduling policy.
 - The read-pool wrapper scopes its time-slice and CPU-budget guard to one
   synchronous poll. After a scan returns, executor work can continue past the
   time slice until the next checkpoint or the end of the poll.
