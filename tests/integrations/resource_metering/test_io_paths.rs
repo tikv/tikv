@@ -982,10 +982,11 @@ fn verify_storage_read_pool_paths(
     let expected_out_bytes: u64 = res
         .iter()
         .map(|r| {
-            r.as_ref()
-                .map_or(0, |(k, v)| (k.len() + v.value.len()) as u64)
+            let (k, v) = r.as_ref().expect("batch_get pair must be Ok");
+            (k.len() + v.value.len()) as u64
         })
         .sum();
+    assert!(expected_out_bytes > 0);
     assert_eq!(m.network_out_bytes, expected_out_bytes);
     assert_eq!(m.read_keys, 2);
 
@@ -1031,8 +1032,12 @@ fn verify_storage_read_pool_paths(
     assert!(m.rocksdb_block_read_count > 0);
     let expected_out_bytes: u64 = pairs
         .iter()
-        .map(|r| r.as_ref().map_or(0, |(k, v)| (k.len() + v.len()) as u64))
+        .map(|r| {
+            let (k, v) = r.as_ref().expect("buffer_batch_get pair must be Ok");
+            (k.len() + v.len()) as u64
+        })
         .sum();
+    assert!(expected_out_bytes > 0);
     assert_eq!(m.network_out_bytes, expected_out_bytes);
 
     // 5. Storage::scan
@@ -1055,8 +1060,12 @@ fn verify_storage_read_pool_paths(
     assert!(m.logical_read_bytes > 0);
     let expected_out_bytes: u64 = pairs
         .iter()
-        .map(|r| r.as_ref().map_or(0, |(k, v)| (k.len() + v.len()) as u64))
+        .map(|r| {
+            let (k, v) = r.as_ref().expect("scan pair must be Ok");
+            (k.len() + v.len()) as u64
+        })
         .sum();
+    assert!(expected_out_bytes > 0);
     assert_eq!(m.network_out_bytes, expected_out_bytes);
     assert_eq!(m.read_keys, 3);
 
