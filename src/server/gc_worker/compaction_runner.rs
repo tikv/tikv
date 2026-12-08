@@ -508,6 +508,20 @@ fn calculate_compaction_score(
     base_score + mvcc_score
 }
 
+fn compaction_round_sleep_duration(
+    elapsed: Duration,
+    check_interval: Duration,
+    mvcc_read_aware_enabled: bool,
+) -> Duration {
+    let remaining_sleep = check_interval.saturating_sub(elapsed);
+    let sleep_duration = remaining_sleep.max(elapsed);
+    if mvcc_read_aware_enabled {
+        sleep_duration.max(Duration::from_secs(20))
+    } else {
+        sleep_duration
+    }
+}
+
 impl<S: GcSafePointProvider, R: RegionInfoProvider + 'static, E: KvEngine>
     CompactionRunner<S, R, E>
 {
@@ -686,21 +700,11 @@ impl<S: GcSafePointProvider, R: RegionInfoProvider + 'static, E: KvEngine>
                 tracker.reset_if_needed();
             }
 
-            // Sleep for remaining time in check interval, or start next round
-            // immediately. When MVCC-read-aware scoring is enabled, enforce a
-            // minimum gap so the tracker can accumulate meaningful stats after
-            // the reset.
-            const MIN_GAP_BETWEEN_ROUNDS: Duration = Duration::from_secs(20);
-            let remaining_sleep = if elapsed < check_interval {
-                check_interval - elapsed
-            } else {
-                Duration::ZERO
-            };
-            let sleep_duration = if config.auto_compaction.mvcc_read_aware_enabled {
-                remaining_sleep.max(MIN_GAP_BETWEEN_ROUNDS)
-            } else {
-                remaining_sleep
-            };
+            let sleep_duration = compaction_round_sleep_duration(
+                elapsed,
+                check_interval,
+                config.auto_compaction.mvcc_read_aware_enabled,
+            );
             if sleep_duration > Duration::ZERO && self.sleep_or_stop(sleep_duration) {
                 break;
             }
@@ -1132,6 +1136,31 @@ impl<S: GcSafePointProvider, R: RegionInfoProvider + 'static, E: KvEngine>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_compaction_round_sleep_paces_busy_rounds() {
+        let check_interval = Duration::from_secs(300);
+        assert_eq!(
+            compaction_round_sleep_duration(Duration::from_secs(50), check_interval, false),
+            Duration::from_secs(250),
+        );
+        assert_eq!(
+            compaction_round_sleep_duration(Duration::from_secs(200), check_interval, false),
+            Duration::from_secs(200),
+        );
+        assert_eq!(
+            compaction_round_sleep_duration(check_interval, check_interval, false),
+            check_interval,
+        );
+        assert_eq!(
+            compaction_round_sleep_duration(Duration::from_secs(350), check_interval, false),
+            Duration::from_secs(350),
+        );
+        assert_eq!(
+            compaction_round_sleep_duration(Duration::from_secs(1), Duration::from_secs(10), true),
+            Duration::from_secs(20),
+        );
+    }
 
     #[test]
     fn test_split_failure_hints_are_coalesced() {

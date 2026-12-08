@@ -143,8 +143,11 @@ High-risk service contracts:
   should be tuned separately for custom Region sizes. Candidates admitted through
   `redundant-bytes-threshold` force bottommost-level
   compaction so old values already at the last level can actually be reclaimed.
-  Candidate execution remains single-threaded and bounded by the check interval;
-  this policy improves selection but does not increase compaction throughput.
+  Candidate execution remains single-threaded. When a compaction batch uses
+  at least half of the check interval, the runner waits at least as long as
+  that batch ran before starting another round. This limits batch execution to
+  half of each busy batch-and-wait cycle but can defer cleanup on delete-heavy
+  workloads.
   A `NO_VALID_SPLIT_KEY` result sends a non-blocking hint that wakes this runner
   for an early full scan. All concurrent hints are coalesced into one pending
   wake-up, urgent rounds have a 30-second minimum gap, and one full-store round
