@@ -6172,7 +6172,7 @@ mod tests {
             ("raftstore.prevote".to_owned(), "false".to_owned()),
             (
                 "resource-control.read-scheduler".to_owned(),
-                "legacy".to_owned(),
+                "group-fair".to_owned(),
             ),
             (
                 "readpool.unified.cpu-refill-interval".to_owned(),

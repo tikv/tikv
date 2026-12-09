@@ -107,7 +107,7 @@ collection and finalization are in `src/coprocessor/batch.rs`.
   `src/coprocessor/endpoint.rs::Endpoint::new`, and
   `src/server/service/kv.rs` as the RPC entry path.
 - `Endpoint::new` selects semaphores from the actual read-pool mode.
-  `resource-control.read-scheduler = "legacy"` and the non-RC
+  `resource-control.read-scheduler = "legacy"` (the default) and the non-RC
   unified pool use a shared semaphore controlled by
   `server.end-point-max-concurrency`. Resource-group fair pools omit it:
   whole-request permits held across yields would prevent other groups from

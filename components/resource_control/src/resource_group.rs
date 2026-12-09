@@ -2241,18 +2241,11 @@ pub(crate) mod tests {
         group
     }
 
-    fn legacy_read_config() -> Config {
-        Config {
-            read_scheduler: ReadScheduler::Legacy,
-            ..Config::default()
-        }
-    }
-
     #[test]
     fn test_noisy_group_names_mirrors_the_set() {
         let mgr = ResourceGroupManager::new(Config {
             enable_fair_scheduling: true,
-            ..legacy_read_config()
+            ..Default::default()
         });
         assert!(mgr.noisy_group_names().is_empty());
 
@@ -2275,7 +2268,7 @@ pub(crate) mod tests {
     fn test_noisy_flag_agrees_with_set_under_concurrent_set_and_clear() {
         let mgr = Arc::new(ResourceGroupManager::new(Config {
             enable_fair_scheduling: true,
-            ..legacy_read_config()
+            ..Default::default()
         }));
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -3269,8 +3262,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_noisy_groups_are_reported_only_behind_a_gate() {
-        let base = legacy_read_config();
-        let mgr = ResourceGroupManager::new(base.clone());
+        let mgr = ResourceGroupManager::new(Config::default());
         mgr.add_resource_group(new_resource_group_ru(
             "held".to_owned(),
             1000,
@@ -3294,7 +3286,7 @@ pub(crate) mod tests {
             |c| c.enable_write_admission_control = true,
         ];
         for enable in gates {
-            let mut cfg = base.clone();
+            let mut cfg = Config::default();
             enable(&mut cfg);
             mgr.get_config()
                 .update(|c| -> Result<(), ()> {
@@ -3311,7 +3303,7 @@ pub(crate) mod tests {
         // Switched back off online: the names go empty, which clears clients.
         mgr.get_config()
             .update(|c| -> Result<(), ()> {
-                *c = base.clone();
+                *c = Config::default();
                 Ok(())
             })
             .unwrap();
@@ -3652,7 +3644,7 @@ pub(crate) mod tests {
     #[test]
     fn test_deprioritize_over_quota_groups_ru_based() {
         // Two-phase scheduling on real RU: only over-quota groups are phased.
-        let mut cfg = legacy_read_config();
+        let mut cfg = Config::default();
         cfg.enable_fair_scheduling = true;
         let mgr = ResourceGroupManager::new(cfg);
 
@@ -3790,7 +3782,7 @@ pub(crate) mod tests {
         // explicitly calls reset_group_priorities — e.g. once the unified
         // read pool has scaled back up to core_thread_count.
         // deprioritize/target-cpu are gated on fair scheduling.
-        let mut cfg = legacy_read_config();
+        let mut cfg = Config::default();
         cfg.enable_fair_scheduling = true;
         let mgr = ResourceGroupManager::new(cfg);
 
@@ -3861,7 +3853,7 @@ pub(crate) mod tests {
         // usage (current no longer exceeds hist * burst_factor) — only
         // reset_group_priorities is allowed to release it.
         // deprioritize/target-cpu are gated on fair scheduling.
-        let mut cfg = legacy_read_config();
+        let mut cfg = Config::default();
         cfg.enable_fair_scheduling = true;
         let mgr = ResourceGroupManager::new(cfg);
 
@@ -3945,7 +3937,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_read_pool_scale_up_allowed_when_idle() {
-        let mgr = ResourceGroupManager::new(legacy_read_config());
+        let mgr = ResourceGroupManager::default();
         // Drive cpu_score comfortably below the leeway threshold so
         // adjust_group_scheduling marks the system as idle.
         mgr.online_adjust_resource_quota(0.0);
@@ -3960,7 +3952,7 @@ pub(crate) mod tests {
     #[test]
     fn test_compute_read_pool_target_cpu_holds_in_leeway_zone() {
         // deprioritize/target-cpu are gated on fair scheduling.
-        let mut cfg = legacy_read_config();
+        let mut cfg = Config::default();
         cfg.enable_fair_scheduling = true;
         let mgr = ResourceGroupManager::new(cfg);
         // cpu_score in the leeway zone: not engaged (bg not at floor), and
@@ -3982,7 +3974,7 @@ pub(crate) mod tests {
         // The read pool consults the manager unconditionally and relies on it
         // to be a no-op while fair scheduling is off, so that gate lives here
         // rather than at the call site.
-        let mgr = ResourceGroupManager::new(legacy_read_config());
+        let mgr = ResourceGroupManager::default();
         assert!(!mgr.get_config().value().enable_fair_scheduling);
 
         // Pressure is still tracked (adjust_group_scheduling is not gated)...
@@ -4045,7 +4037,7 @@ pub(crate) mod tests {
     #[test]
     fn test_compute_read_pool_target_cpu_scales_down_with_pressure() {
         // deprioritize/target-cpu are gated on fair scheduling.
-        let mut cfg = legacy_read_config();
+        let mut cfg = Config::default();
         cfg.enable_fair_scheduling = true;
         let mgr = ResourceGroupManager::new(cfg);
         // A cold tracker (floor 0 cores), then pressure engaged.
@@ -4081,7 +4073,7 @@ pub(crate) mod tests {
     /// The pool gets at least one core; without it the ceiling spirals down.
     #[test]
     fn test_read_pool_target_never_goes_below_one_core() {
-        let mut cfg = legacy_read_config();
+        let mut cfg = Config::default();
         cfg.enable_fair_scheduling = true;
         let mgr = ResourceGroupManager::new(cfg);
         mgr.set_bg_cpu_at_floor(true);
@@ -4771,7 +4763,7 @@ pub(crate) mod tests {
     #[test]
     fn test_zero_baseline_tenant_is_both_throttled_and_deprioritized() {
         // No baseline is a target of zero, not an exemption: both actuators.
-        let mut cfg = legacy_read_config();
+        let mut cfg = Config::default();
         cfg.enable_fair_scheduling = true;
         let mgr = ResourceGroupManager::new(cfg);
         mgr.add_resource_group(new_resource_group_ru("fresh".into(), 1000, MEDIUM_PRIORITY));
@@ -5344,7 +5336,7 @@ pub(crate) mod tests {
         let cfg = Config {
             historical_usage_window_mins: 2,
             enable_fair_scheduling: true,
-            ..legacy_read_config()
+            ..Default::default()
         };
         let mgr = ResourceGroupManager::new(cfg);
         let (floor, engaged) = seed_read_pool_floor(&mgr, mgr.start_secs);
@@ -5380,7 +5372,7 @@ pub(crate) mod tests {
         let cfg = Config {
             historical_usage_window_mins: 2,
             enable_fair_scheduling: true,
-            ..legacy_read_config()
+            ..Default::default()
         };
         let mgr = ResourceGroupManager::new(cfg);
         let (floor, engaged) = seed_read_pool_floor(&mgr, mgr.start_secs);
@@ -5417,7 +5409,7 @@ pub(crate) mod tests {
         let cfg = Config {
             historical_usage_window_mins: 2,
             enable_fair_scheduling: true,
-            ..legacy_read_config()
+            ..Default::default()
         };
         let mgr = ResourceGroupManager::new(cfg);
         let t0 = mgr.start_secs;
@@ -5513,7 +5505,7 @@ pub(crate) mod tests {
         assert!(Config::default().enable_read_pool_remote_penalty);
         let mgr = ResourceGroupManager::new(Config {
             enable_read_pool_remote_penalty: false,
-            ..legacy_read_config()
+            ..Config::default()
         });
         let mut config_mgr = ResourceContrlCfgMgr::new(mgr.get_config().clone());
         let read_pool = mgr.derive_controller(UNIFIED_READ_POOL_THREAD.into(), true);

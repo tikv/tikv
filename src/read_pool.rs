@@ -2088,7 +2088,6 @@ mod tests {
     #[test]
     fn test_legacy_pool_pressure_and_phase_release() {
         let manager = Arc::new(ResourceGroupManager::new(ResourceControlConfig {
-            read_scheduler: ReadScheduler::Legacy,
             enable_fair_scheduling: true,
             ..Default::default()
         }));
@@ -2098,7 +2097,7 @@ mod tests {
                 scheduler: UnifiedReadScheduler::Priority { controller, .. },
                 ..
             } => controller.clone(),
-            _ => panic!("legacy mode must use the priority controller"),
+            _ => panic!("the default RC pool must use the legacy priority controller"),
         };
 
         manager.set_bg_cpu_at_floor(true);
@@ -2121,10 +2120,9 @@ mod tests {
     }
 
     #[test]
-    fn test_default_rc_pool_uses_group_fair_and_keeps_configured_workers() {
-        let manager = Arc::new(ResourceGroupManager::default());
+    fn test_fair_pool_keeps_configured_workers() {
+        let manager = fair_group_manager();
         let (mut runner, worker) = test_runner(true, Some(manager));
-        assert!(runner.handle.uses_group_fair_queue());
         runner.cpu_threshold = 0.01;
         runner.cpu_time_tracker.set_test_cpu_utilization(100.0);
         // Neither a low legacy CPU threshold nor apparent idle time caused by

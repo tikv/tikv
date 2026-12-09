@@ -203,10 +203,10 @@
 # enabled = true
 
 ## Scheduler for a resource-controlled unified read pool. Requires a TiKV restart.
-## "group-fair" (default) schedules resource groups by weighted virtual time and
-## uses the CPU budget under readpool.unified. To keep the priority queue and
-## the two legacy read protections below when upgrading, explicitly select "legacy".
-# read-scheduler = "group-fair"
+## "legacy" uses the priority queue and honors the two protection settings below.
+## "group-fair" schedules resource groups by weighted virtual time, then picks
+## tasks within the selected group. It uses the CPU budget under readpool.unified.
+# read-scheduler = "legacy"
 
 ## In legacy mode, deprioritize noisy groups when the read pool scales down.
 # enable-fair-scheduling = false
