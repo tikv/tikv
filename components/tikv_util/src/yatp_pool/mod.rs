@@ -66,12 +66,23 @@ pub enum CleanupMethod {
 }
 
 impl CleanupMethod {
-    /// Returns the perferred cleanup interval used for creating a queue
+    /// Returns the preferred cleanup interval used for creating a queue
     /// builder.
     fn preferred_interval(&self) -> Option<std::time::Duration> {
         match self {
             Self::InPlace => Some(DEFAULT_CLEANUP_INTERVAL),
             _ => None,
+        }
+    }
+
+    /// Returns the cleanup interval for a `FairQueue`'s shared task history.
+    /// `Remote` offloads cleanup to the external worker pool; `InPlace` and
+    /// `Local` retain inline cleanup so no internal timer task occupies a
+    /// `FairQueue` admission slot or CPU budget.
+    pub fn fair_queue_cleanup_interval(&self) -> Option<std::time::Duration> {
+        match self {
+            Self::Remote(_) => None,
+            Self::InPlace | Self::Local => Some(DEFAULT_CLEANUP_INTERVAL),
         }
     }
 
@@ -525,10 +536,16 @@ impl<T: PoolTicker> YatpPoolBuilder<T> {
             .unwrap_or_else(|| "yatp_pool".to_string());
         let queue_builder = yatp::queue::CustomBuilder::new(
             yatp::queue::CustomConfig::default().name(Some(name)),
-            queue,
+            queue.clone(),
         );
-        // Group histories clean themselves on insertion. No internal cleanup
-        // future needs an admission permit or competes for CPU budget.
+        // When CleanupMethod::Remote is provided, offload TaskLevelManager
+        // cleanup to the remote worker pool so FairQueue::push never clears
+        // DashMaps inline on the request path. Never spawn a cleanup task on
+        // the fair pool itself (it would compete for admission and CPU budget).
+        if matches!(self.cleanup_method, CleanupMethod::Remote(_)) {
+            let pending_task = self.try_spawn_cleanup(queue.cleanup_fn());
+            debug_assert!(pending_task.is_none());
+        }
         let (builder, runner) = self.create_builder();
         let runner_builder = queue_builder.runner_builder(CloneRunnerBuilder(runner));
         builder.build_with_queue_and_runner(queue_builder.into(), runner_builder)

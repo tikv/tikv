@@ -58,11 +58,6 @@ pub(super) struct Dispatch {
     cpu_charged: Duration,
     // A poll or the pre-poll fallback still needs settlement.
     pub(super) needs_settlement: bool,
-    // Final `(reserved_vt, actual_vt)` deferred from a completed poll so
-    // `Dispatch::drop` can commit settlement, slot release, and record release
-    // under a single scheduler lock.
-    deferred_settlement: Option<(u128, u128)>,
-    release_on_finish: bool,
 }
 
 pub(super) fn prepare_dispatch(shared: &Arc<Shared>, scheduled: ScheduledTask) -> Pop<TaskCell> {
@@ -91,8 +86,6 @@ pub(super) fn prepare_dispatch(shared: &Arc<Shared>, scheduled: ScheduledTask) -
             cpu_start: ThreadTime::now(),
             cpu_charged: Duration::ZERO,
             needs_settlement: true,
-            deferred_settlement: None,
-            release_on_finish: false,
         });
     });
     Pop {
@@ -113,9 +106,9 @@ impl Dispatch {
         let delta = self.take_cpu_delta();
         self.shared.cpu_budget.consume(delta);
     }
-    fn sample_settlement(&mut self) -> Option<(u128, u128)> {
+    pub(super) fn settle(&mut self) {
         if !self.needs_settlement {
-            return None;
+            return;
         }
         // End VT accounting before taking the shared CPU-budget mutex.
         let wall = self.wall_start.elapsed();
@@ -123,23 +116,13 @@ impl Dispatch {
         self.shared
             .metrics
             .record_worker_poll(wall, self.cpu_charged);
-        let settlement = (self.reserved_vt, weighted_vt(wall, self.weight));
+        self.shared.scheduler.settle(
+            self.queue_key,
+            self.reserved_vt,
+            weighted_vt(wall, self.weight),
+        );
         self.reserved_vt = 0;
         self.needs_settlement = false;
-        Some(settlement)
-    }
-    pub(super) fn settle(&mut self) {
-        if let Some((reserved_vt, actual_vt)) = self.sample_settlement() {
-            self.shared
-                .scheduler
-                .settle(self.queue_key, reserved_vt, actual_vt);
-        }
-    }
-    fn finish_poll_for_completion(&mut self) {
-        if let Some(settlement) = self.sample_settlement() {
-            self.deferred_settlement = Some(settlement);
-        }
-        self.release_on_finish = true;
     }
     pub(super) fn begin_poll(&mut self) {
         if !self.needs_settlement {
@@ -160,17 +143,13 @@ impl Dispatch {
 
 impl Drop for Dispatch {
     fn drop(&mut self) {
-        let settlement = self
-            .sample_settlement()
-            .or_else(|| self.deferred_settlement.take());
-        let clear_waker = self.shared.scheduler.finish_dispatch(
-            self.queue_key,
-            settlement,
-            &self.record,
-            self.release_on_finish,
-        );
-        if clear_waker {
-            drop(self.record.waker.take());
+        self.settle();
+        let release = self
+            .shared
+            .scheduler
+            .finish_dispatch(self.queue_key, &self.record);
+        if release {
+            self.record.release();
         }
     }
 }
@@ -216,7 +195,6 @@ impl Drop for DispatchGuard {
 /// for any inline repoll or re-enqueue still performed by the runner.
 pub(super) struct PollChargeGuard {
     dispatch: Option<Rc<RefCell<Dispatch>>>,
-    deferred_completion: bool,
     _slice: Option<PollRescheduleContextGuard>,
 }
 
@@ -232,17 +210,7 @@ impl PollChargeGuard {
         });
         Self {
             dispatch,
-            deferred_completion: false,
             _slice: slice,
-        }
-    }
-
-    pub(super) fn defer_completion(&mut self) -> bool {
-        if self.dispatch.is_some() {
-            self.deferred_completion = true;
-            true
-        } else {
-            false
         }
     }
 }
@@ -250,10 +218,6 @@ impl PollChargeGuard {
 impl Drop for PollChargeGuard {
     fn drop(&mut self) {
         if let Some(dispatch) = &self.dispatch {
-            if self.deferred_completion && !std::thread::panicking() {
-                dispatch.borrow_mut().finish_poll_for_completion();
-                return;
-            }
             dispatch.borrow_mut().settle();
             if std::thread::panicking() {
                 dispatch.borrow().record.cancel();

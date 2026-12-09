@@ -36,8 +36,9 @@ pub(super) use execution::DispatchGuard;
 pub use execution::{is_fair_cpu_dispatch_active, yield_if_fair_cpu_exhausted};
 use scheduler::{FairTaskCell, Scheduler, Selection};
 pub use task::{FairCancellation, FairTaskFuture, FairTaskPermit};
+use task_queues::LEVEL_TIME_THRESHOLDS;
 use yatp::{
-    queue::{PopResult, TaskCell as _, TaskQueue},
+    queue::{PopResult, TaskCell as _, TaskQueue, multilevel::TaskLevelManager},
     task::future::TaskCell,
 };
 
@@ -151,6 +152,7 @@ struct Shared {
     config: FairQueueConfig,
     scheduler: Scheduler,
     cpu_budget: CpuBudget,
+    history: Arc<TaskLevelManager>,
     metrics: super::metrics::FairQueueMetrics,
 }
 
@@ -160,6 +162,14 @@ pub struct FairQueue {
 
 impl FairQueue {
     pub fn new(provider: Arc<dyn GroupProvider>, config: FairQueueConfig) -> Arc<Self> {
+        Self::new_with_cleanup_interval(provider, config, Some(super::DEFAULT_CLEANUP_INTERVAL))
+    }
+
+    pub fn new_with_cleanup_interval(
+        provider: Arc<dyn GroupProvider>,
+        config: FairQueueConfig,
+        cleanup_interval: Option<Duration>,
+    ) -> Arc<Self> {
         assert!(config.cpu_cores.is_finite() && config.cpu_cores > 0.0);
         assert!(config.cpu_ratio.is_finite() && config.cpu_ratio > 0.0 && config.cpu_ratio <= 1.0);
         assert!(config.max_tasks > 0 && config.max_tasks_per_group > 0);
@@ -176,9 +186,20 @@ impl FairQueue {
                     config.cpu_cores * config.cpu_ratio,
                     config.cpu_refill_interval,
                 ),
+                history: Arc::new(TaskLevelManager::new(
+                    LEVEL_TIME_THRESHOLDS,
+                    cleanup_interval,
+                )),
                 metrics: super::metrics::FairQueueMetrics::default(),
             }),
         })
+    }
+
+    /// Returns a cleanup callback for cleaning up the shared task-elapsed map
+    /// off the request hot path (e.g. via `CleanupMethod::Remote`).
+    pub fn cleanup_fn(&self) -> impl Fn() -> Option<std::time::Instant> + Send + 'static {
+        let history = self.shared.history.clone();
+        move || history.try_cleanup()
     }
 
     pub fn cpu_budget_cores(&self) -> f64 {
@@ -277,7 +298,7 @@ impl TaskQueue<TaskCell> for FairQueue {
         } else {
             record.group.clone()
         };
-        record.history.adjust_task_level(&mut task);
+        self.shared.history.adjust_task_level(&mut task);
         let level = task.mut_extras().current_level() as usize;
         if let Err(entry) = self.shared.scheduler.enqueue(
             &policy,
@@ -298,6 +319,11 @@ impl TaskQueue<TaskCell> for FairQueue {
         // call the provider, history helpers, cancellation or task destructors,
         // even after the scheduler mutex has been released.
         loop {
+            // Lock-free empty fast path: avoids acquiring both CpuBudget and
+            // Scheduler mutexes during YATP's SpinWait loop and park validate.
+            if !self.shared.scheduler.has_queued_task_seq_cst() {
+                return PopResult::Empty;
+            }
             let retry_at = self.shared.cpu_budget.retry_at();
             let scheduled = match self.shared.scheduler.pop(
                 retry_at,
@@ -331,8 +357,9 @@ impl TaskQueue<TaskCell> for FairQueue {
     }
 
     fn has_ready_task(&self) -> bool {
-        // Keep CPU-first lazy refill. A running task can occupy the last slot
-        // and must still be able to yield to queued work; only pop gates slots.
-        self.shared.cpu_budget.retry_at().is_none() && self.shared.scheduler.has_queued_task()
+        // Check the lock-free queue hint before consulting the CPU budget.
+        // A running task can occupy the last slot and must still be able to
+        // yield to queued work; only pop gates slots.
+        self.shared.scheduler.has_queued_task() && self.shared.cpu_budget.retry_at().is_none()
     }
 }

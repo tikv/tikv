@@ -138,7 +138,7 @@ owns scheduling VT and the pool-wide CPU gate.
 
 `State::groups` stores one `GroupState` per RG generation. All priorities in
 the group share its committed VT, outstanding reservations, active dispatch
-count, live admission count, and task history. A request priority override
+count and live admission count. A request priority override
 selects its queue while preserving the group's accumulated service.
 Each business priority has its own lazily allocated `TaskQueues`, a three-level
 MLFQ with FIFO ordering within each level. `QueueKey = (priority, group_id)`
@@ -151,7 +151,7 @@ in this order:
 - `mod.rs`: public interfaces and the YATP push/pop adapter.
 - `scheduler.rs`: locked state transitions, VT, capacity and ready indexes.
 - `task_queues.rs`: `TaskQueues` orders tasks within one RG and business priority;
-  task history stays with the resource group's `TaskLevelManager`.
+  the unified read pool shares one `TaskLevelManager` for elapsed history.
 - `task.rs`: TaskRecord, permit, future slot and cancellation ownership.
 - `execution.rs`: TLS dispatch context, per-poll accounting and checkpoints.
 - `cpu_budget.rs`: the independently locked CPU bucket and retry decisions.
@@ -161,9 +161,8 @@ scheduling and lifecycle regressions live in the inline `#[cfg(test)] mod tests`
 at the end of `scheduler.rs`. This child module can inspect the ledger without
 exposing fields to production callers.
 The adapter passes a scheduling result to `execution::prepare_dispatch`; only execution
-owns the prepared/active TLS and initializes dispatch clocks. CPU tests use
-test-only balance helpers rather than exposing a bucket mutex guard. Keep
-the remaining `pub(super)` operations scoped to this fair-queue component;
+owns the prepared/active TLS and initializes dispatch clocks. CPU tests can
+hold the bucket mutex to verify the lock-free checks. Keep the remaining `pub(super)` operations scoped to this fair-queue component;
 avoid adding field getters that merely duplicate shared internal records.
 
 Keep policy constants in their owning modules: priority bounds in `mod.rs`,
@@ -174,11 +173,9 @@ Comments should state units, ownership and concurrency constraints.
 
 VT amounts use the `_vt` suffix.
 Sample poll wall time before taking the CPU-budget lock for final charging.
-`PollChargeGuard` accounts for each poll, and `needs_settlement` also covers
-the pre-poll fallback. For a completed task, dispatch drop settles VT and
-releases the slot and task record under one scheduler lock. Drop the saved
-waker after releasing that lock. The adapter's `drain` calls
-`close_and_drain`, which permanently closes the scheduler to further enqueues.
+`PollChargeGuard` settles one poll on drop, while `needs_settlement` also
+covers the pre-poll fallback. The adapter's `drain` calls `close_and_drain`,
+which permanently closes the scheduler to further enqueues.
 
 Identity and update rules:
 
@@ -265,25 +262,26 @@ Read admission and accounting:
   continuations skip placement. Refundable precharges do not advance the reference.
 - The internal scheduler task ID identifies one live task for lookup and
   cancellation. The reusable MLFQ history task ID tracks accumulated task time
-  across priorities of the same group.
+  across the pool, including across resource groups. With remote cleanup,
+  the cleanup worker sweeps this shared history outside the read pool.
 - CPU ratio, per-RG base capacity, precharge, idle service lag, and time slice are startup
   settings. Global capacity follows configured workers times tasks per worker;
   online changes update the queue shared by existing handles.
-- The atomic queued-nonempty hint is only for YATP preemption. Publish its
-  final value under the scheduler lock after queue changes, without exposing
-  the temporary empty state of a retirement transfer. `pop` and parking
-  validation still inspect locked state; a false hint cannot justify Empty.
-  `has_ready_task` keeps its CPU-first check and ignores the dispatch limit.
-  Derive empty/nonempty transitions from locked task locations, without an
-  atomic read on each queue operation. The publication helpers assume one
-  successful insertion/removal; reconsider their conditions for batch changes.
+- The atomic queued-nonempty hint lets `pop` skip the two mutexes when the
+  queue appears empty. Publish transitions under the scheduler lock without
+  exposing the temporary empty state of a retirement transfer. After a positive
+  hint, check the CPU budget before taking the scheduler lock to select work.
+  `has_ready_task` checks the queue hint before the budget and ignores the
+  dispatch limit. Revisit the hint's publication and YATP's sleep/wake
+  protocol together when changing either.
 - A synchronous requeue may reuse its TaskRecord from ACTIVE only when both the
   scheduler ID and pool identity match. Release TLS borrows before touching
   wakers/history; the final locked enqueue still checks closed, cancelled and
   released. External and asynchronous submissions retain the registry lookup.
 - CPU checkpoints combine consume and retry under one CPU lock, preserving
   both refill observations with fresh timestamps sampled inside that lock.
-  CPU and scheduler locks remain unnested. ThreadTime boundaries, per-poll
+  A standalone retry check skips the lock and refill while the atomic
+  exhaustion hint is clear. CPU and scheduler locks remain unnested. ThreadTime boundaries, per-poll
   tail charges and inline-poll gates are unchanged; the pop fallback still
   accounts for internal tasks and cancellation before PollChargeGuard begins.
 
