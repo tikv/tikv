@@ -310,7 +310,7 @@ impl TaskQueue<TaskCell> for FairQueue {
                     cpu_limited,
                 } => {
                     if cpu_limited {
-                        self.shared.metrics.gate_pending.inc();
+                        self.shared.metrics.record_gate_pending();
                     }
                     return PopResult::Pending { retry_at };
                 }

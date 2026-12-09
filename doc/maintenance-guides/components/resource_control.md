@@ -513,9 +513,9 @@ Signals:
   `tikv_util/src/yatp_pool/metrics.rs` report actual poll CPU/wall time, poll
   duration, CPU-gate Pending attempts, global/group capacity rejections, and
   eviction. They have no RG labels and do not report precharge as consumed CPU.
-  Workers buffer poll CPU, wall time, and duration observations locally,
+  Workers buffer poll CPU, wall time, duration, and CPU-gate Pending counts locally,
   flushing on the runner's one-second activity tick, before parking, and at thread exit.
-  Budget debits, VT settlement, and gate Pending counts remain immediate.
+  Budget debits and VT settlement remain immediate.
 - `READ_POOL_CPU_VEC` publishes measured CPU and the configured CPU-budget
   target for group-fair pools even when their worker count is fixed.
 
