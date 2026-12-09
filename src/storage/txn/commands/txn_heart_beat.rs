@@ -403,6 +403,30 @@ pub mod tests {
     }
 
     #[test]
+    fn test_prewritten_shared_primary_heartbeat_persists_ttl() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"shared-primary";
+        must_acquire_shared_pessimistic_lock(&mut engine, key, key, 10, 10, 100);
+        must_acquire_shared_pessimistic_lock(&mut engine, key, key, 20, 20, 100);
+        must_shared_prewrite_lock(&mut engine, key, key, 10, 10);
+
+        let lock_before = load_shared_sub_lock(&mut engine, key, 10);
+        assert_eq!(lock_before.lock_type, txn_types::LockType::Lock);
+        assert!(lock_before.ttl < 250);
+
+        must_success(&mut engine, key, 10, 250, 250);
+        let lock_after = load_shared_sub_lock(&mut engine, key, 10);
+        assert_eq!(lock_after.lock_type, txn_types::LockType::Lock);
+        assert_eq!(lock_after.ttl, 250);
+        // Smaller advise_ttl reads back the persisted TTL without shrinking it.
+        must_success(&mut engine, key, 10, 200, 250);
+
+        let sibling = load_shared_sub_lock(&mut engine, key, 20);
+        assert_eq!(sibling.lock_type, txn_types::LockType::Pessimistic);
+        assert_eq!(sibling.ttl, 100);
+    }
+
+    #[test]
     fn test_txn_heartbeat_rejects_shared_secondary() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let key = b"k1";

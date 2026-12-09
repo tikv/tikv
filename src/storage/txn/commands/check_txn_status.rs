@@ -232,6 +232,32 @@ pub mod tests {
         resolving_pessimistic_lock: bool,
         status_pred: impl FnOnce(TxnStatus) -> bool,
     ) -> Statistics {
+        must_success_with_verify_is_primary(
+            engine,
+            primary_key,
+            lock_ts,
+            caller_start_ts,
+            current_ts,
+            rollback_if_not_exist,
+            force_sync_commit,
+            resolving_pessimistic_lock,
+            true,
+            status_pred,
+        )
+    }
+
+    fn must_success_with_verify_is_primary<E: Engine>(
+        engine: &mut E,
+        primary_key: &[u8],
+        lock_ts: impl Into<TimeStamp>,
+        caller_start_ts: impl Into<TimeStamp>,
+        current_ts: impl Into<TimeStamp>,
+        rollback_if_not_exist: bool,
+        force_sync_commit: bool,
+        resolving_pessimistic_lock: bool,
+        verify_is_primary: bool,
+        status_pred: impl FnOnce(TxnStatus) -> bool,
+    ) -> Statistics {
         let mut statistics = Statistics::default();
         let ctx = Context::default();
         let snapshot = engine.snapshot(Default::default()).unwrap();
@@ -247,7 +273,7 @@ pub mod tests {
             rollback_if_not_exist,
             force_sync_commit,
             resolving_pessimistic_lock,
-            verify_is_primary: true,
+            verify_is_primary,
             deadline: Deadline::from_now(DEFAULT_EXECUTION_DURATION_LIMIT),
         };
         let result = command
@@ -1329,7 +1355,7 @@ pub mod tests {
     }
 
     #[test]
-    fn test_shared_primary_status_scans_newer_commits_once() {
+    fn test_shared_primary_status_skips_write_cf_until_expired() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let key = b"primary";
         let ts = TimeStamp::from(10);
@@ -1366,7 +1392,10 @@ pub mod tests {
             uncommitted(100, 21, true),
         );
         assert!(COUNTERS.update_ts.get() > before);
-        let before = COUNTERS.get_commit_info.get();
+        // Healthy unexpired shared primaries skip CF_WRITE, matching exclusive locks.
+        assert_eq!(lookup.write.total_op_count(), 0);
+
+        let before = COUNTERS.rollback.get();
         let expired = must_success(
             &mut engine,
             key,
@@ -1378,15 +1407,79 @@ pub mod tests {
             true,
             ttl_expire(),
         );
-        assert!(COUNTERS.get_commit_info.get() > before);
-        // The collapse check revisits the overlapping record at the current cursor.
-        assert!(lookup.write.next > 1);
-        assert_eq!(
-            expired.write.total_op_count(),
-            lookup.write.total_op_count()
-        );
+        assert!(COUNTERS.rollback.get() > before);
+        assert!(expired.write.next > 1);
         must_get_overlapped_rollback(&mut engine, key, 10, 9, WriteType::Put, Some(12));
         must_unlocked(&mut engine, key);
+    }
+
+    #[test]
+    fn test_shared_primary_conflict_lock_checks_write_cf_before_ttl() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"shared-primary";
+        let ts = TimeStamp::compose(10, 0);
+        let commit_ts = TimeStamp::compose(15, 0);
+        let sibling = TimeStamp::compose(20, 0);
+        must_acquire_shared_pessimistic_lock(&mut engine, key, key, ts, ts, 100);
+        must_acquire_shared_pessimistic_lock(&mut engine, key, key, sibling, sibling, 200);
+
+        let mut holders = must_load_shared_lock(&mut engine, key);
+        let mut lock = holders.get_lock(&ts).unwrap().unwrap().clone();
+        lock.is_locked_with_conflict = true;
+        holders.update_lock(lock).unwrap();
+        let key_enc = Key::from_raw(key);
+        let mut txn = MvccTxn::new(ts, ConcurrencyManager::new_for_test(ts));
+        txn.put_shared_locks(key_enc.clone(), &holders, false);
+        let record = txn_types::Write::new(WriteType::Lock, ts, None);
+        txn.put_write(key_enc, commit_ts, record.as_ref().to_bytes());
+        write(&engine, &Context::default(), txn.into_modifies());
+
+        let before = COUNTERS.pessimistic_rollback.get();
+        must_success(
+            &mut engine,
+            key,
+            ts,
+            TimeStamp::compose(30, 0),
+            TimeStamp::compose(30, 0),
+            false,
+            false,
+            false,
+            committed(commit_ts),
+        );
+        assert!(COUNTERS.pessimistic_rollback.get() > before);
+        let holders = must_load_shared_lock(&mut engine, key);
+        assert_eq!(holders.len(), 1);
+        assert!(holders.contains_start_ts(sibling));
+    }
+
+    #[test]
+    fn test_expired_shared_secondary_rollback_is_unprotected() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"shared-secondary";
+        let primary = b"other-primary";
+        let ts = TimeStamp::compose(10, 0);
+        let sibling = ts.next();
+        must_acquire_shared_pessimistic_lock(&mut engine, key, primary, ts, ts, 100);
+        must_acquire_shared_pessimistic_lock(&mut engine, key, key, sibling, sibling, 200);
+
+        let before = COUNTERS.rollback.get();
+        must_success_with_verify_is_primary(
+            &mut engine,
+            key,
+            ts,
+            0,
+            TimeStamp::compose(111, 0),
+            true,
+            false,
+            false,
+            false,
+            ttl_expire(),
+        );
+        assert!(COUNTERS.rollback.get() > before);
+        must_get_rollback_protected(&mut engine, key, ts, false);
+        let holders = must_load_shared_lock(&mut engine, key);
+        assert_eq!(holders.len(), 1);
+        assert!(holders.contains_start_ts(sibling));
     }
 
     #[test]
