@@ -21,7 +21,7 @@ use kvproto::{
         ChangeDataRequestKvApi, Error as EventError, Event, Event_oneof_event, EventEntries,
         EventLogType, EventRow, EventRowOpType,
     },
-    kvrpcpb::ExtraOp as TxnExtraOp,
+    kvrpcpb::{ApiVersion, ExtraOp as TxnExtraOp},
     metapb::{Region, RegionEpoch},
     raft_cmdpb::{AdminCmdType, AdminRequest, AdminResponse, CmdType, PutRequest, Request},
 };
@@ -341,6 +341,7 @@ pub struct Delegate {
     lock_tracker: LockTracker,
     downstreams: Vec<Downstream>,
     txn_extra_op: Arc<AtomicCell<TxnExtraOp>>,
+    api_version: ApiVersion,
     failed: bool,
 
     created: Instant,
@@ -515,6 +516,7 @@ impl Delegate {
         region_id: u64,
         memory_quota: Arc<MemoryQuota>,
         txn_extra_op: Arc<AtomicCell<TxnExtraOp>>,
+        api_version: ApiVersion,
     ) -> Delegate {
         Delegate {
             region_id,
@@ -524,6 +526,7 @@ impl Delegate {
             lock_tracker: LockTracker::Pending,
             downstreams: Vec::new(),
             txn_extra_op,
+            api_version,
             failed: false,
 
             created: Instant::now_coarse(),
@@ -1021,8 +1024,11 @@ impl Delegate {
     }
 
     fn sink_put(&mut self, put: PutRequest, rows_builder: &mut RowsBuilder) -> Result<()> {
-        let key_mode = ApiV2::parse_key_mode(put.get_key());
-        if key_mode == KeyMode::Raw {
+        // Only API v2 keeps the first byte `r` for RawKV keys. Under the other
+        // versions a transactional key may begin with it.
+        if self.api_version == ApiVersion::V2
+            && ApiV2::parse_key_mode(put.get_key()) == KeyMode::Raw
+        {
             self.sink_raw_put(put, rows_builder)
         } else {
             self.sink_txn_put(put, rows_builder)
@@ -1485,7 +1491,7 @@ mod tests {
         );
         downstream.set_sink(sink);
 
-        let mut delegate = Delegate::new(region_id, quota, Default::default());
+        let mut delegate = Delegate::new(region_id, quota, Default::default(), ApiVersion::V2);
         delegate.subscribe(downstream).unwrap();
         assert!(delegate.handle.is_observing());
 
@@ -1617,7 +1623,7 @@ mod tests {
         // Create a new delegate.
         let memory_quota = Arc::new(MemoryQuota::new(usize::MAX));
         let txn_extra_op = Arc::new(AtomicCell::new(TxnExtraOp::Noop));
-        let mut delegate = Delegate::new(1, memory_quota, txn_extra_op.clone());
+        let mut delegate = Delegate::new(1, memory_quota, txn_extra_op.clone(), ApiVersion::V2);
         assert_eq!(txn_extra_op.load(), TxnExtraOp::Noop);
         assert!(delegate.handle.is_observing());
 
@@ -1740,7 +1746,7 @@ mod tests {
         .unwrap();
         let memory_quota = Arc::new(MemoryQuota::new(usize::MAX));
         let txn_extra_op = Arc::new(AtomicCell::new(TxnExtraOp::Noop));
-        let mut delegate = Delegate::new(1, memory_quota, txn_extra_op);
+        let mut delegate = Delegate::new(1, memory_quota, txn_extra_op, ApiVersion::V2);
         assert!(delegate.handle.is_observing());
         assert!(delegate.init_lock_tracker());
 
@@ -1803,7 +1809,7 @@ mod tests {
         .unwrap();
         let memory_quota = Arc::new(MemoryQuota::new(usize::MAX));
         let txn_extra_op = Arc::new(AtomicCell::new(TxnExtraOp::Noop));
-        let mut delegate = Delegate::new(1, memory_quota, txn_extra_op);
+        let mut delegate = Delegate::new(1, memory_quota, txn_extra_op, ApiVersion::V2);
         assert!(delegate.handle.is_observing());
         assert!(delegate.init_lock_tracker());
 
@@ -1935,9 +1941,53 @@ mod tests {
     }
 
     #[test]
+    fn test_sink_txn_puts_with_raw_key_prefix_under_api_v1() {
+        let quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let mut delegate = Delegate::new(1, quota, Default::default(), ApiVersion::V1);
+        assert!(delegate.init_lock_tracker());
+
+        let key = Key::from_raw(b"rkey");
+        let mut prewrite = PutRequest::default();
+        prewrite.key = key.as_encoded().clone();
+        prewrite.cf = "lock".to_owned();
+        prewrite.value = Lock::new(
+            LockType::Put,
+            prewrite.key.clone(),
+            1.into(),
+            10,
+            Some(b"v".to_vec()),
+            TimeStamp::zero(),
+            0,
+            TimeStamp::zero(),
+            false,
+        )
+        .to_bytes();
+        let mut commit = PutRequest::default();
+        commit.key = key.append_ts(2.into()).into_encoded();
+        commit.cf = "write".to_owned();
+        commit.value = txn_types::Write::new(WriteType::Put, 1.into(), Some(b"v".to_vec()))
+            .as_ref()
+            .to_bytes();
+
+        for (put, r_type) in [
+            (prewrite, EventLogType::Prewrite),
+            (commit, EventLogType::Commit),
+        ] {
+            let mut rows_builder = RowsBuilder::default();
+            delegate.sink_put(put, &mut rows_builder).unwrap();
+            let (raws, txns) = rows_builder.finish_build();
+            assert!(raws.is_empty());
+            assert_eq!(txns.len(), 1);
+            assert_eq!(txns[0].v.key, b"rkey");
+            assert_eq!(txns[0].v.r_type, r_type);
+            assert_eq!(txns[0].v.value, b"v");
+        }
+    }
+
+    #[test]
     fn test_lock_tracker() {
         let quota = Arc::new(MemoryQuota::new(usize::MAX));
-        let mut delegate = Delegate::new(1, quota.clone(), Default::default());
+        let mut delegate = Delegate::new(1, quota.clone(), Default::default(), ApiVersion::V2);
         // lock tracker is preparing
         assert!(delegate.init_lock_tracker());
         assert!(!delegate.init_lock_tracker());
@@ -2000,7 +2050,7 @@ mod tests {
     #[test]
     fn test_lock_tracker_untrack_vacant() {
         let quota = Arc::new(MemoryQuota::new(usize::MAX));
-        let mut delegate = Delegate::new(1, quota.clone(), Default::default());
+        let mut delegate = Delegate::new(1, quota.clone(), Default::default(), ApiVersion::V2);
         assert!(delegate.init_lock_tracker());
         assert!(!delegate.init_lock_tracker());
 
