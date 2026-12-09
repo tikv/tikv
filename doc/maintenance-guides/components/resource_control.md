@@ -284,6 +284,8 @@ Read admission and accounting:
   released. External and asynchronous submissions retain the registry lookup.
 - CPU checkpoints combine consume and retry under one CPU lock, preserving
   both refill observations with fresh timestamps sampled inside that lock.
+  Settlement samples poll wall time for VT and metrics before taking the CPU
+  budget lock to debit the poll's remaining CPU time.
   CPU and scheduler locks remain unnested. ThreadTime boundaries, per-poll
   tail charges and inline-poll gates are unchanged; the pop fallback still
   accounts for internal tasks and cancellation before PollChargeGuard begins.
