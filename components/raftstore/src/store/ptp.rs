@@ -1,7 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! Revoke Classic leader leases when the elapsed time on the Azure Hyper-V
-//! clock diverges from the guest's monotonic raw clock.
+//! Revoke Classic leader leases when the Azure Hyper-V clock gains time on
+//! the guest's monotonic raw clock or stops advancing.
 
 use std::{
     collections::VecDeque,
@@ -106,9 +106,8 @@ struct Sampler {
     clock: Arc<PtpClock>,
     threshold_ns: u64,
     history_ns: u64,
-    // Monotone queues. Their fronts bound every retained sample's PTP - RAW offset.
+    // Increasing lower bounds on PTP - RAW over the lease window.
     min_offsets: VecDeque<(u64, i128)>,
-    max_offsets: VecDeque<(u64, i128)>,
     last_ptp: Option<i128>,
     startup: bool,
 }
@@ -123,53 +122,41 @@ impl Sampler {
             threshold_ns: u64::try_from(threshold.as_nanos()).unwrap_or(u64::MAX),
             history_ns: u64::try_from(cfg.ptp_lease_cap().as_nanos()).unwrap_or(u64::MAX),
             min_offsets: VecDeque::new(),
-            max_offsets: VecDeque::new(),
             last_ptp: None,
             startup: true,
         }
     }
 
     fn observe(&mut self, before: u64, ptp: i128, after: u64) {
-        let span = after - before;
-        let margin = i128::from(self.threshold_ns);
-        if i128::from(span) >= margin {
-            // Keep the last precise offset for comparison when sampling resumes.
+        if after - before >= self.threshold_ns {
             return;
         }
         let oldest = after.saturating_sub(self.history_ns);
-        for offsets in [&mut self.min_offsets, &mut self.max_offsets] {
-            // A quorum round can start anywhere between two samples. Retain
-            // the preceding offset until leases from that interval expire.
-            if let Some(last) = offsets.back_mut() {
-                last.0 = after;
-            }
-            while offsets.front().is_some_and(|&(end, _)| end < oldest) {
-                offsets.pop_front();
-            }
+        let offsets = &mut self.min_offsets;
+        // A quorum round can start between samples. Keep the preceding offset
+        // until leases from the end of that gap expire.
+        if let Some(last) = offsets.back_mut() {
+            last.0 = after;
         }
-        // clock_gettime sampled PTP somewhere inside [before, after]. Compare the
-        // widest possible difference, including uncertainty at both endpoints.
-        let low = ptp - i128::from(after);
-        let high = ptp - i128::from(before);
+        while offsets.front().is_some_and(|&(end, _)| end < oldest) {
+            offsets.pop_front();
+        }
         if let Some(previous) = self.last_ptp.replace(ptp) {
             self.startup = false;
-            let stable = ptp > previous
-                && high - self.min_offsets[0].1 < margin
-                && self.max_offsets[0].1 - low < margin;
+            // PTP was read between the RAW timestamps. Its current upper bound
+            // and the lowest earlier bound give the largest possible gain.
+            let high = ptp - i128::from(before);
+            let stable = ptp > previous && high - offsets[0].1 < i128::from(self.threshold_ns);
             self.clock.set_open(stable);
             if !stable {
-                self.min_offsets.clear();
-                self.max_offsets.clear();
+                offsets.clear();
             }
         }
-        while self.min_offsets.back().is_some_and(|&(_, min)| min >= low) {
-            self.min_offsets.pop_back();
+        let low = ptp - i128::from(after);
+        while offsets.back().is_some_and(|&(_, min)| min >= low) {
+            offsets.pop_back();
         }
-        self.min_offsets.push_back((after, low));
-        while self.max_offsets.back().is_some_and(|&(_, max)| max <= high) {
-            self.max_offsets.pop_back();
-        }
-        self.max_offsets.push_back((after, high));
+        offsets.push_back((after, low));
     }
 
     fn on_read_error(&self) {
@@ -358,19 +345,22 @@ mod tests {
     fn test_ptp_drift_and_offset_step() {
         let mut sampler = Sampler::new(&Config::default());
         let start = nanos(monotonic_raw_now());
-        // Each 20 ms of RAW adds 1 us of negative offset (-50 ppm). The
-        // accumulated drift exceeds 50 ms over the run, but stays below 1 ms
-        // in any lease.
+        // PTP gains 60 ms over the run, but less than 1 ms in any lease.
         for i in 0..=60_000 {
             let raw = start + i * 20_000_000;
-            sampler.observe(raw, i128::from(raw) - i128::from(i * 1000), raw);
+            sampler.observe(raw, i128::from(raw) + i128::from(i * 1000), raw);
             if i > 0 {
                 assert!(sampler.clock.window().is_some());
             }
         }
-        let raw = start + 60_001 * 20_000_000;
-        // From -60 ms to +20 ms in one sample.
-        sampler.observe(raw, i128::from(raw) + 20_000_000, raw);
+        // RAW advances 100 ms and PTP advances 40 ms. Keep the same lease window.
+        let window = sampler.clock.window();
+        let raw = start + 60_000 * 20_000_000 + 100_000_000;
+        sampler.observe(raw, i128::from(raw), raw);
+        assert_eq!(sampler.clock.window(), window);
+        // A subsequent gain of exactly 50 ms from that new low fences the lease.
+        let raw = raw + 1_000_000;
+        sampler.observe(raw, i128::from(raw) + 50_000_000, raw);
         assert!(sampler.clock.window().is_none());
     }
 

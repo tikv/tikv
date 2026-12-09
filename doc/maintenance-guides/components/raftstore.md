@@ -191,8 +191,8 @@ High-risk contracts:
   PTP with the guest RAW clock. The lease cap is the election timeout minus
   one Raft tick and `ptp-lease-fence-threshold`, floored at zero. At zero, the
   Store logs a startup warning, skips the sampler, and uses ReadIndex for
-  leader reads. If PTP stalls, moves backward, or its offset from RAW varies
-  by at least the threshold, the Store fences its leader leases. After a VM
+  leader reads. If PTP stalls, moves backward, or gains at least the threshold
+  on RAW within a lease window, the Store fences its leader leases. After a VM
   freeze, a read can still use an unexpired lease before the sampler detects
   the anomaly.
 - Sampling delays and device errors preserve valid leases. The sampler logs
