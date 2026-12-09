@@ -201,8 +201,8 @@ High-risk contracts:
   quorum round. Cached snapshots and batched ReadIndex requests must also
   belong to the new window.
 - A device I/O error logs once while the sampler retries once per second.
-  Existing valid leases and new Raft renewals work during an outage. A
-  previously fenced lease still needs a fresh round. Recovery compares the
+  At startup or in a healthy window, Raft leases remain available. A window
+  closed by a clock anomaly stays closed across I/O errors. Recovery compares the
   first usable sample with the last one before the outage. After a VM freeze,
   a reader that runs before the next precise sample can still use an old
   lease if the guest RAW clock shows it as valid.

@@ -139,9 +139,11 @@ fn test_ptp_lease_quorum_fallback_and_recovery() {
 
     fail::cfg(point, "return(stalled)").unwrap();
     wait_route(&cluster, b"v", true);
+    fail::cfg(point, "return(error)").unwrap();
+    thread::sleep(Duration::from_secs(1)); // Try renewing during the device outage.
     cluster.must_put(b"k", b"new");
     assert!(check_read(&cluster, None, b"new"));
-    fail::cfg(point, "return(error)").unwrap();
+    fail::cfg(point, "return(0)").unwrap();
     wait_route(&cluster, b"new", false);
     // Reuse the batch that cached the old value before the fence.
     check_read(&cluster, Some(batch), b"new");

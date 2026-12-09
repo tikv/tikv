@@ -110,6 +110,7 @@ struct Sampler {
     min_offsets: VecDeque<(u64, i128)>,
     max_offsets: VecDeque<(u64, i128)>,
     last_ptp: Option<i128>,
+    startup: bool,
 }
 
 impl Sampler {
@@ -124,14 +125,8 @@ impl Sampler {
             min_offsets: VecDeque::new(),
             max_offsets: VecDeque::new(),
             last_ptp: None,
+            startup: true,
         }
-    }
-
-    fn close(&mut self) {
-        self.clock.set_open(false);
-        self.min_offsets.clear();
-        self.max_offsets.clear();
-        self.last_ptp = None;
     }
 
     fn observe(&mut self, before: u64, ptp: i128, after: u64) {
@@ -156,19 +151,16 @@ impl Sampler {
         // widest possible difference, including uncertainty at both endpoints.
         let low = ptp - i128::from(after);
         let high = ptp - i128::from(before);
-        let stable = match self.last_ptp {
-            Some(last_ptp) => {
-                ptp > last_ptp
-                    && high - self.min_offsets[0].1 < margin
-                    && self.max_offsets[0].1 - low < margin
+        if let Some(previous) = self.last_ptp.replace(ptp) {
+            self.startup = false;
+            let stable = ptp > previous
+                && high - self.min_offsets[0].1 < margin
+                && self.max_offsets[0].1 - low < margin;
+            self.clock.set_open(stable);
+            if !stable {
+                self.min_offsets.clear();
+                self.max_offsets.clear();
             }
-            // An I/O error at startup may already have admitted Raft leases.
-            None => self.clock.window().is_some(),
-        };
-        if stable {
-            self.clock.set_open(true);
-        } else {
-            self.close();
         }
         while self.min_offsets.back().is_some_and(|&(_, min)| min >= low) {
             self.min_offsets.pop_back();
@@ -178,7 +170,12 @@ impl Sampler {
             self.max_offsets.pop_back();
         }
         self.max_offsets.push_back((after, high));
-        self.last_ptp = Some(ptp);
+    }
+
+    fn on_read_error(&self) {
+        if self.startup {
+            self.clock.set_open(true);
+        }
     }
 
     fn run(&mut self, stop: Receiver<()>, sample_interval: Duration) {
@@ -209,7 +206,7 @@ impl Sampler {
                 Err(e) => {
                     if last_read.take().is_some() {
                         delayed = false;
-                        self.clock.set_open(true);
+                        self.on_read_error();
                         error!("failed to sample Hyper-V PTP clock";
                             "path" => DEVICE, "err" => %e);
                     }
@@ -218,7 +215,7 @@ impl Sampler {
                 }
             };
             if stop.recv_timeout(delay) != Err(mpsc::RecvTimeoutError::Timeout) {
-                self.close();
+                self.clock.set_open(false);
                 return;
             }
         }
@@ -380,7 +377,7 @@ mod tests {
     fn test_ptp_device_outage_preserves_grants_until_observed_clock_step() {
         let mut sampler = Sampler::new(&Config::default());
         let clock = sampler.clock.clone();
-        clock.set_open(true); // Device missing at startup.
+        sampler.on_read_error(); // Device missing at startup.
         let sent = monotonic_raw_now();
         let since = clock.grant_after(sent).unwrap();
         // The first successful read is too slow to establish a baseline.
@@ -392,13 +389,13 @@ mod tests {
 
         // Both clocks advanced equally during an outage longer than the
         // offset history. Ordinary Raft renewals remain in the same window.
-        clock.set_open(true);
+        sampler.on_read_error();
         let later = raw + sampler.history_ns * 2;
         sampler.observe(later, i128::from(later), later);
         assert_eq!(clock.grant_after(sent), Some(since));
 
         // Two offset changes add up to the threshold across recovery.
-        clock.set_open(true);
+        sampler.on_read_error();
         let later = later + sampler.history_ns * 2;
         sampler.observe(later, i128::from(later + sampler.threshold_ns / 2), later);
         assert_eq!(clock.grant_after(sent), Some(since));
@@ -406,10 +403,8 @@ mod tests {
         let later = later + 1;
         sampler.observe(later, i128::from(later + sampler.threshold_ns), later);
         assert!(clock.window().is_none());
-        // An I/O error must not revive a quorum round sent before the jump.
-        clock.set_open(true);
-        assert_eq!(clock.grant_after(sent), None);
-        assert_ne!(clock.grant_after(monotonic_raw_now()).unwrap(), since);
+        sampler.on_read_error();
+        assert!(clock.window().is_none());
     }
 
     #[test]
