@@ -810,17 +810,42 @@ where
         if self.cfg.allow_unsafe_vote_after_start {
             return None;
         }
-        let deadline = TiInstant::Monotonic(self.unsafe_vote_deadline?);
-        let current_time =
-            TiInstant::Monotonic(*self.current_time.get_or_insert_with(monotonic_raw_now));
-        let remain_duration = deadline.saturating_duration_since(current_time);
-        if remain_duration > Duration::ZERO {
-            Some(remain_duration)
-        } else {
-            self.unsafe_vote_deadline.take();
-            None
+        take_unsafe_vote_remain(&mut self.unsafe_vote_deadline, || {
+            *self.current_time.get_or_insert_with(monotonic_raw_now)
+        })
+    }
+}
+
+/// Returns the remaining unsafe-vote period, or `None` once the deadline has
+/// passed.
+///
+/// The deadline is one election timeout after the node starts, so it normally
+/// passes while the store is running. That is not a backward jump of the
+/// monotonic clock, and must not be reported as one:
+/// `saturating_duration_since` logs an error whenever its receiver is earlier
+/// than its argument.
+///
+/// Both `deadline` and `now` come from `monotonic_raw_now()`
+/// (`CLOCK_MONOTONIC_RAW`), so compare `Timespec` directly rather than wrapping
+/// them in `TiInstant::Monotonic`. `now` is evaluated lazily only while a
+/// deadline is still set so callers avoid reading the clock or populating a
+/// cached batch timestamp after the window has expired.
+pub fn take_unsafe_vote_remain(
+    deadline: &mut Option<Timespec>,
+    now: impl FnOnce() -> Timespec,
+) -> Option<Duration> {
+    let current_deadline = (*deadline)?;
+    let current_time = now();
+    if current_deadline > current_time {
+        if let Some(remain) = Duration::try_from(current_deadline - current_time)
+            .ok()
+            .filter(|remain| !remain.is_zero())
+        {
+            return Some(remain);
         }
     }
+    *deadline = None;
+    None
 }
 
 impl<EK, ER, T: Transport> PollContext<EK, ER, T>
@@ -3701,13 +3726,160 @@ impl<EK: KvEngine, ER: RaftEngine, T: Transport> StoreFsmDelegate<'_, EK, ER, T>
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, time::Duration};
+    use std::{
+        collections::BTreeMap,
+        sync::{Arc, Mutex, MutexGuard},
+        thread::ThreadId,
+        time::Duration,
+    };
 
     use engine_rocks::{RangeOffsets, RangeProperties, RocksCompactedEvent};
     use engine_traits::CompactedEvent;
     use kvproto::raft_serverpb::ExtraMessageType;
+    use tikv_util::time::{Instant as TiInstant, Timespec};
 
-    use super::{ExtraMessageFullLogLimiter, StoreMeta};
+    use super::{ExtraMessageFullLogLimiter, StoreMeta, take_unsafe_vote_remain};
+
+    static GLOBAL_LOG_CAPTURE_LOCK: Mutex<()> = Mutex::new(());
+
+    struct ThreadLogCapture {
+        thread_id: ThreadId,
+        records: Arc<Mutex<Vec<(slog::Level, String)>>>,
+        prev: Arc<slog::Logger>,
+    }
+
+    impl slog::Drain for ThreadLogCapture {
+        type Ok = ();
+        type Err = slog::Never;
+
+        fn log(
+            &self,
+            record: &slog::Record<'_>,
+            values: &slog::OwnedKVList,
+        ) -> std::result::Result<Self::Ok, Self::Err> {
+            if std::thread::current().id() == self.thread_id {
+                self.records
+                    .lock()
+                    .unwrap()
+                    .push((record.level(), record.msg().to_string()));
+                return Ok(());
+            }
+            slog::Drain::log(&*self.prev, record, values)
+        }
+    }
+
+    struct GlobalLogCaptureGuard {
+        _lock: MutexGuard<'static, ()>,
+        prev: Arc<slog::Logger>,
+        records: Arc<Mutex<Vec<(slog::Level, String)>>>,
+    }
+
+    impl GlobalLogCaptureGuard {
+        fn new() -> Self {
+            let _lock = GLOBAL_LOG_CAPTURE_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = slog_global::get_global();
+            let records = Arc::new(Mutex::new(Vec::new()));
+            let drain = ThreadLogCapture {
+                thread_id: std::thread::current().id(),
+                records: Arc::clone(&records),
+                prev: Arc::clone(&prev),
+            };
+            slog_global::set_global(slog::Logger::root(drain, slog::o!()));
+            Self {
+                _lock,
+                prev,
+                records,
+            }
+        }
+
+        fn take_records(&self) -> Vec<(slog::Level, String)> {
+            std::mem::take(&mut *self.records.lock().unwrap())
+        }
+    }
+
+    impl Drop for GlobalLogCaptureGuard {
+        fn drop(&mut self) {
+            slog_global::set_global((*self.prev).clone());
+        }
+    }
+
+    fn ts(sec: i64) -> Timespec {
+        Timespec::new(sec, 0)
+    }
+
+    #[test]
+    fn test_unsafe_vote_deadline_in_the_past_is_not_a_clock_jump() {
+        let capture = GlobalLogCaptureGuard::new();
+
+        // Guard that this capture observes the error emitted by the old
+        // saturating_duration_since path, so reverting to it fails this test.
+        let _ =
+            TiInstant::Monotonic(ts(100)).saturating_duration_since(TiInstant::Monotonic(ts(110)));
+        let old_records = capture.take_records();
+        assert!(
+            old_records.iter().any(|(level, msg)| {
+                *level == slog::Level::Error && msg.contains("monotonic time jumped back")
+            }),
+            "expected capture to observe monotonic clock jump error, got: {old_records:?}"
+        );
+
+        let mut deadline = Some(ts(100));
+        assert_eq!(take_unsafe_vote_remain(&mut deadline, || ts(110)), None);
+        assert_eq!(deadline, None);
+        let records = capture.take_records();
+        assert!(
+            records.is_empty(),
+            "expired unsafe-vote deadline must not log errors, got: {records:?}"
+        );
+    }
+
+    #[test]
+    fn test_unsafe_vote_deadline_counts_down_and_then_expires() {
+        let mut deadline = Some(Timespec::new(100, 500_000_000));
+        assert_eq!(
+            take_unsafe_vote_remain(&mut deadline, || Timespec::new(99, 750_000_000)),
+            Some(Duration::from_millis(750))
+        );
+        assert_eq!(deadline, Some(Timespec::new(100, 500_000_000)));
+        assert_eq!(
+            take_unsafe_vote_remain(&mut deadline, || Timespec::new(100, 500_000_000)),
+            None
+        );
+        assert_eq!(deadline, None);
+
+        // Once expired, subsequent checks must not read the clock or populate
+        // a per-batch cached timestamp.
+        let mut current_time = None;
+        let mut clock_reads = 0;
+        assert_eq!(
+            take_unsafe_vote_remain(&mut deadline, || {
+                clock_reads += 1;
+                *current_time.get_or_insert_with(|| ts(110))
+            }),
+            None
+        );
+        assert_eq!(clock_reads, 0);
+        assert_eq!(current_time, None);
+    }
+
+    #[test]
+    fn test_unsafe_vote_deadline_absent_does_not_read_clock() {
+        let mut deadline = None;
+        let mut current_time = None;
+        let mut clock_reads = 0;
+        assert_eq!(
+            take_unsafe_vote_remain(&mut deadline, || {
+                clock_reads += 1;
+                *current_time.get_or_insert_with(|| ts(110))
+            }),
+            None
+        );
+        assert_eq!(deadline, None);
+        assert_eq!(clock_reads, 0);
+        assert_eq!(current_time, None);
+    }
 
     fn snapshot_source_meta(is_ready: bool) -> StoreMeta {
         let mut meta = StoreMeta::new(0);
