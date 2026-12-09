@@ -126,21 +126,9 @@ fn test_ptp_lease_quorum_fallback_and_recovery() {
     };
     wait_route(&cluster, b"v", false);
     assert!(!check_read(&cluster, Some(batch.clone()), b"v"));
-    fail::cfg("delay_mock_ptp_read", "sleep(100)").unwrap();
-    thread::sleep(Duration::from_millis(150)); // Each PTP read exceeds the 50 ms threshold.
-    assert!(!check_read(&cluster, None, b"v"));
-    fail::remove("delay_mock_ptp_read");
-    wait_route(&cluster, b"v", false);
 
     let store_count = cluster.get_node_ids().len();
-    let inject_read_error = || {
-        let handled = "after_ptp_read_error";
-        let (tx, rx) = crossbeam::channel::unbounded();
-        fail::cfg_callback(handled, move || {
-            let _ = tx.send(thread::current().id());
-        })
-        .unwrap();
-        fail::cfg(point, "return(error)").unwrap();
+    let wait_for_samplers = |rx: &crossbeam::channel::Receiver<thread::ThreadId>| {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut samplers = HashSet::new();
         while samplers.len() < store_count {
@@ -149,6 +137,28 @@ fn test_ptp_lease_quorum_fallback_and_recovery() {
                     .expect("timed out waiting for PTP samplers"),
             );
         }
+    };
+    let (tx, rx) = crossbeam::channel::unbounded();
+    fail::cfg_callback("delay_mock_ptp_read", move || {
+        let _ = tx.send(thread::current().id());
+        thread::sleep(Duration::from_millis(100));
+    })
+    .unwrap();
+    wait_for_samplers(&rx);
+    // On its next read each sampler has already processed its first slow sample.
+    wait_for_samplers(&rx);
+    assert!(!check_read(&cluster, None, b"v"));
+    fail::remove("delay_mock_ptp_read");
+
+    let inject_read_error = || {
+        let handled = "after_ptp_read_error";
+        let (tx, rx) = crossbeam::channel::unbounded();
+        fail::cfg_callback(handled, move || {
+            let _ = tx.send(thread::current().id());
+        })
+        .unwrap();
+        fail::cfg(point, "return(error)").unwrap();
+        wait_for_samplers(&rx);
         fail::remove(handled);
     };
     inject_read_error();
