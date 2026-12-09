@@ -38,7 +38,6 @@ fn test_pool() -> ThreadPool<TaskCell> {
             cpu_refill_interval: Duration::from_millis(1),
             slice_precharge: Duration::from_micros(500),
             max_idle_service_lag: Duration::from_secs(1),
-            max_time_slice: Duration::from_millis(1),
         },
     );
     YatpPoolBuilder::new(DefaultTicker::default())

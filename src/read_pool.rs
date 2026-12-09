@@ -842,7 +842,6 @@ pub fn build_yatp_read_pool_with_name<E: Engine, R: FlowStatsReporter>(
                 cpu_refill_interval: config.cpu_refill_interval.0,
                 slice_precharge: config.slice_precharge.0,
                 max_idle_service_lag: config.max_idle_service_lag.0,
-                max_time_slice: config.max_time_slice.0,
             },
         );
         // YATP physically starts extra workers to support online growth. Its

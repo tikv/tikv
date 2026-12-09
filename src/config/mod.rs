@@ -2529,9 +2529,6 @@ pub struct UnifiedReadPoolConfig {
     /// its first dispatch. Zero brings it up to the current reference.
     #[online_config(skip)]
     pub max_idle_service_lag: ReadableDuration,
-    /// Cooperative execution target; indivisible operations may exceed it.
-    #[online_config(skip)]
-    pub max_time_slice: ReadableDuration,
     /// Only applies without resource control. RC pools keep configured workers
     /// and use the shared CPU gate to control execution.
     pub auto_adjust_pool_size: bool,
@@ -2598,9 +2595,6 @@ impl UnifiedReadPoolConfig {
         if self.slice_precharge.0 > Duration::from_millis(10) {
             return Err("readpool.unified.slice-precharge should be <= 10ms".into());
         }
-        if self.max_time_slice.0.is_zero() {
-            return Err("readpool.unified.max-time-slice should be > 0".into());
-        }
         if !self.cpu_threshold.is_finite() || self.cpu_threshold < 0.0 || self.cpu_threshold > 1.0 {
             return Err("readpool.unified.cpu-threshold should be between 0.0 and 1.0".into());
         }
@@ -2626,7 +2620,6 @@ impl Default for UnifiedReadPoolConfig {
             cpu_refill_interval: ReadableDuration(DEFAULT_CPU_REFILL_INTERVAL),
             slice_precharge: ReadableDuration::micros(500),
             max_idle_service_lag: ReadableDuration(DEFAULT_MAX_IDLE_SERVICE_LAG),
-            max_time_slice: ReadableDuration::millis(1),
             auto_adjust_pool_size: false,
             cpu_threshold: 0.0, // 0 means no threshold (disabled)
         }
@@ -2730,12 +2723,6 @@ mod unified_read_pool_tests {
         .unwrap_err();
         UnifiedReadPoolConfig {
             slice_precharge: ReadableDuration::millis(11),
-            ..cfg
-        }
-        .validate()
-        .unwrap_err();
-        UnifiedReadPoolConfig {
-            max_time_slice: ReadableDuration::millis(0),
             ..cfg
         }
         .validate()

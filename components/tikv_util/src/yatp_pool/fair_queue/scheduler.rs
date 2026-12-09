@@ -726,7 +726,6 @@ mod tests {
                 cpu_refill_interval: DEFAULT_CPU_REFILL_INTERVAL,
                 slice_precharge: Duration::from_micros(500),
                 max_idle_service_lag,
-                max_time_slice: Duration::from_millis(1),
             },
         )
     }
@@ -1231,7 +1230,6 @@ mod tests {
                 cpu_refill_interval: DEFAULT_CPU_REFILL_INTERVAL,
                 slice_precharge: Duration::from_micros(500),
                 max_idle_service_lag: DEFAULT_MAX_IDLE_SERVICE_LAG,
-                max_time_slice: Duration::from_millis(1),
             },
         );
         let ctx = ResourceControlContext {

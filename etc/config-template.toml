@@ -149,11 +149,6 @@
 ## bring it up to the reference after accounting for remote service.
 # max-idle-service-lag = "1s"
 
-## Target wall-time slice checked at cooperative safe points. Must be positive.
-## A synchronous storage call or indivisible computation can exceed this value;
-## it is not a hard preemption deadline.
-# max-time-slice = "1ms"
-
 [readpool.storage]
 ## Whether to use the unified read pool to handle storage requests.
 # use-unified-pool = true

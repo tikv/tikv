@@ -1,20 +1,15 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    marker::PhantomData,
-    time::{Duration, Instant},
-};
+use std::{marker::PhantomData, time::Instant};
 
 use api_version::KvFormat;
-use tikv_util::task_reschedule::current_max_time_slice;
+use tikv_util::task_reschedule::MAX_TIME_SLICE;
 use yatp::task::future::reschedule;
 
 use super::{OwnedKvPairEntry, Storage, range::*, ranges_iter::*};
 use crate::error::StorageError;
 
 const KEY_BUFFER_CAPACITY: usize = 64;
-/// Fallback time slice for scans outside a configured read-pool context.
-const MAX_TIME_SLICE: Duration = Duration::from_millis(1);
 /// Number of storage operations between time-slice checks within a range.
 const CHECK_KEYS: usize = 32;
 
@@ -61,7 +56,7 @@ impl RescheduleChecker {
     async fn check_reschedule(&mut self, force_check: bool) {
         self.prev_key_count += 1;
         if (force_check || self.prev_key_count.is_multiple_of(CHECK_KEYS))
-            && self.slice_start.elapsed() > current_max_time_slice().unwrap_or(MAX_TIME_SLICE)
+            && self.slice_start.elapsed() > MAX_TIME_SLICE
         {
             reschedule().await;
             self.slice_start = Instant::now();
@@ -320,6 +315,8 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use api_version::{ApiV1, keyspace::KvPairEntry};
     use futures::executor::block_on;
 
@@ -344,7 +341,8 @@ mod tests {
         use futures::{FutureExt, task::noop_waker_ref};
 
         let mut checker = RescheduleChecker::new();
-        checker.slice_start = Instant::now() - Duration::from_secs(1);
+        let expired_slice_start = Instant::now() - Duration::from_secs(1);
+        checker.slice_start = expired_slice_start;
         for _ in 1..CHECK_KEYS {
             assert!(checker.check_reschedule(false).now_or_never().is_some());
         }
@@ -355,60 +353,7 @@ mod tests {
             assert!(next.as_mut().poll(&mut cx).is_ready());
         }
         assert_eq!(checker.prev_key_count, 0);
-    }
-
-    #[test]
-    fn test_cooperative_slice_follows_scanner_across_polls() {
-        use std::{
-            future::Future,
-            task::{Context, Poll},
-        };
-
-        use tikv_util::task_reschedule::PollRescheduleContextGuard;
-
-        let slice = Duration::from_secs(60);
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        for scanner_expired in [false, true] {
-            // Empty ranges exercise the checks on range changes and the reset
-            // after a yield.
-            let mut ranges = vec![Range::from(PointRange::from("missing")); 2 * CHECK_KEYS];
-            ranges.push(PointRange::from("foo").into());
-            let mut scanner = RangesScanner::<_, ApiV1>::new(RangesScannerOptions {
-                storage: create_storage(),
-                ranges,
-                scan_backward_in_range: false,
-                is_key_only: false,
-                is_scanned_range_aware: true,
-                load_commit_ts: false,
-            });
-            let now = Instant::now();
-            let old = now - 2 * slice;
-            let poll_start = if scanner_expired {
-                scanner.rescheduler.slice_start = old;
-                now
-            } else {
-                // The 1 ms fallback would yield, but the configured slice
-                // measured from the scanner is still available.
-                scanner.rescheduler.slice_start = now - Duration::from_millis(100);
-                old
-            };
-            let mut next = Box::pin(scanner.next());
-            let first = {
-                let _guard = PollRescheduleContextGuard::new(poll_start, slice);
-                next.as_mut().poll(&mut cx)
-            };
-            let result = if scanner_expired {
-                assert!(first.is_pending());
-                let _guard = PollRescheduleContextGuard::new(Instant::now(), slice);
-                next.as_mut().poll(&mut cx)
-            } else {
-                first
-            };
-            match result {
-                Poll::Ready(Ok(Some(row))) => assert_eq!(row.0, b"foo"),
-                other => panic!("unexpected scan result: {other:?}"),
-            }
-        }
+        assert!(checker.slice_start > expired_slice_start);
     }
 
     #[test]

@@ -267,8 +267,8 @@ Read admission and accounting:
 - The internal scheduler task ID identifies one live task for lookup and
   cancellation. The reusable MLFQ history task ID tracks accumulated task time
   across priorities of the same group.
-- CPU ratio, per-RG base capacity, precharge, idle service lag, and time slice are startup
-  settings. Global capacity follows configured workers times tasks per worker;
+- CPU ratio, per-RG base capacity, precharge, and idle service lag are startup
+  settings. Global capacity follows configured workers times tasks per worker, and
   online changes update the queue shared by existing handles.
 - The atomic queued-nonempty hint is only for YATP preemption. Publish its
   final value under the scheduler lock after queue changes, without exposing

@@ -126,9 +126,6 @@ pub struct FairQueueConfig {
     pub slice_precharge: Duration,
     /// Maximum service lag a previously dispatched group can retain on waking.
     pub max_idle_service_lag: Duration,
-    /// Cooperative wall-time slice, observed at task yield points rather than
-    /// enforced by interrupting arbitrary synchronous work.
-    pub max_time_slice: Duration,
 }
 
 #[derive(Debug, Default)]
@@ -163,7 +160,6 @@ impl FairQueue {
         assert!(config.cpu_cores.is_finite() && config.cpu_cores > 0.0);
         assert!(config.cpu_ratio.is_finite() && config.cpu_ratio > 0.0 && config.cpu_ratio <= 1.0);
         assert!(config.max_tasks > 0 && config.max_tasks_per_group > 0);
-        assert!(!config.max_time_slice.is_zero());
         let default_policy = provider.group("default");
         let scheduler = Scheduler::new(&default_policy, config);
         Arc::new(Self {

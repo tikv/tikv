@@ -203,9 +203,8 @@ impl PollChargeGuard {
             .with(|a| a.borrow().clone())
             .filter(|d| d.borrow().record.id == id);
         let slice = dispatch.as_ref().map(|d| {
-            let mut dispatch = d.borrow_mut();
-            dispatch.begin_poll();
-            PollRescheduleContextGuard::new(Instant::now(), dispatch.shared.config.max_time_slice)
+            d.borrow_mut().begin_poll();
+            PollRescheduleContextGuard::new(Instant::now())
         });
         Self {
             dispatch,

@@ -1152,7 +1152,7 @@ mod tests {
             time::{Duration, Instant},
         };
 
-        use tikv_util::task_reschedule::PollRescheduleContextGuard;
+        use tikv_util::task_reschedule::{MAX_TIME_SLICE, PollRescheduleContextGuard};
 
         let store = TestStore::new(CHECKPOINT_KEYS as u64 + 1);
         let mut snapshot_store = store.store();
@@ -1179,12 +1179,12 @@ mod tests {
             ));
             let mut cx = TaskContext::from_waker(futures::task::noop_waker_ref());
             {
-                let _guard = PollRescheduleContextGuard::new(Instant::now(), Duration::ZERO);
+                let _guard = PollRescheduleContextGuard::new(Instant::now() - MAX_TIME_SLICE);
                 assert!(future.as_mut().poll(&mut cx).is_pending());
             }
             let actual = {
                 let _guard =
-                    PollRescheduleContextGuard::new(Instant::now(), Duration::from_secs(60));
+                    PollRescheduleContextGuard::new(Instant::now() + Duration::from_secs(60));
                 match future.as_mut().poll(&mut cx) {
                     Poll::Ready(result) => result.unwrap(),
                     Poll::Pending => panic!("batch get did not resume after its checkpoint"),
@@ -1215,7 +1215,7 @@ mod tests {
             time::{Duration, Instant},
         };
 
-        use tikv_util::task_reschedule::PollRescheduleContextGuard;
+        use tikv_util::task_reschedule::{MAX_TIME_SLICE, PollRescheduleContextGuard};
 
         let make_scanner = || FixtureStoreScanner {
             data: (0..CHECKPOINT_KEYS + 2)
@@ -1238,11 +1238,11 @@ mod tests {
         let mut future = Box::pin(scan_with_reschedule(&mut scanner, 3, CHECKPOINT_KEYS));
         let mut cx = TaskContext::from_waker(futures::task::noop_waker_ref());
         {
-            let _guard = PollRescheduleContextGuard::new(Instant::now(), Duration::ZERO);
+            let _guard = PollRescheduleContextGuard::new(Instant::now() - MAX_TIME_SLICE);
             assert!(future.as_mut().poll(&mut cx).is_pending());
         }
         let actual = {
-            let _guard = PollRescheduleContextGuard::new(Instant::now(), Duration::from_secs(60));
+            let _guard = PollRescheduleContextGuard::new(Instant::now() + Duration::from_secs(60));
             match future.as_mut().poll(&mut cx) {
                 Poll::Ready(result) => result.unwrap(),
                 Poll::Pending => panic!("scan did not resume after its checkpoint"),

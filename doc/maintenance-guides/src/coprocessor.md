@@ -227,12 +227,11 @@ collection and finalization are in `src/coprocessor/batch.rs`.
 
 ## Cooperative Read Scheduling
 
-- `RangesScanner` checks its time slice after the first operation of a new
+- `RangesScanner` checks its 1 ms time slice after the first operation of a new
   range and every 32 completed get/scan operations, including empty ranges.
   The clock starts at scanner creation and restarts when a scanner yield
-  resumes. Group-fair reads use the configured slice, with a 1 ms fallback
-  outside a configured poll. The fair read pool checks and charges CPU at
-  poll boundaries for these scans.
+  resumes. The fair read pool checks and charges CPU at poll boundaries for
+  these scans.
 - The read-pool wrapper scopes its time-slice and CPU-budget guard to one
   synchronous poll. After a scan returns, executor work can continue past the
   time slice until the next checkpoint or the end of the poll.
