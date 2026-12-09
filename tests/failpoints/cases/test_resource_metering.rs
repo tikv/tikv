@@ -2,6 +2,9 @@
 
 //! Failpoint regression test for TopSQL per-poll Coprocessor tag isolation.
 
+#[path = "../../resource_metering_barrier.rs"]
+mod barrier;
+
 use std::{
     collections::HashMap,
     sync::{
@@ -40,7 +43,6 @@ use tipb::ResourceGroupTag;
 use tracker::{INVALID_TRACKER_TOKEN, TrackerToken, get_tls_tracker_token};
 
 const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
-const WARMUP_POLL_INTERVAL: Duration = Duration::from_millis(60);
 
 fn run_isolated<F: FnOnce() + Send + 'static>(f: F) {
     let result = std::thread::spawn(move || {
@@ -106,6 +108,15 @@ fn wait_for_tag(
             ),
         }
     }
+}
+
+fn collect_reports(harness: &MeteringHarness, acc: &mut HashMap<Vec<u8>, TagMetrics>, id: &str) {
+    let tag = make_sql_tag(id.as_bytes());
+    let marker = harness.factory.new_tag(&ctx_with_tag(&tag));
+    let rx = &harness.rx;
+    barrier::wait_for_collection(marker, |keys| {
+        wait_for_tag(rx, acc, &tag, |metrics| metrics.read_keys >= keys);
+    });
 }
 
 fn reported<'a>(acc: &'a HashMap<Vec<u8>, TagMetrics>, tag: &[u8]) -> &'a TagMetrics {
@@ -293,42 +304,11 @@ fn test_coprocessor_multi_poll_tag_isolation() {
         let endpoint = build_single_worker_endpoint(engine, harness.tag_factory());
         let mut acc = HashMap::new();
 
-        // Warm the single-worker Coprocessor pool until its registration lands.
-        let deadline = Instant::now() + WAIT_TIMEOUT;
-        let mut sent = Vec::new();
-        let mut round = 0u32;
-        loop {
-            let tag = make_sql_tag(format!("fp-cop-warmup-{round}").as_bytes());
-            let req = DagSelect::from(&product)
-                .key_ranges(vec![product.get_record_range_one(1)])
-                .build_with(ctx_with_tag(&tag), &[0]);
-            let _ = handle_request(&endpoint, req);
-            sent.push(tag);
-            round += 1;
-            drain_into(&harness.rx, &mut acc);
-            if sent
-                .iter()
-                .any(|t| acc.get(t).is_some_and(|m| m.read_keys > 0))
-            {
-                break;
-            }
-            if let Ok(records) = harness
-                .rx
-                .recv_deadline(deadline.min(Instant::now() + WARMUP_POLL_INTERVAL))
-            {
-                merge_batch(&records, &mut acc);
-                if sent
-                    .iter()
-                    .any(|t| acc.get(t).is_some_and(|m| m.read_keys > 0))
-                {
-                    break;
-                }
-            }
-            assert!(
-                Instant::now() < deadline,
-                "coprocessor pool thread did not register within {WAIT_TIMEOUT:?}"
-            );
-        }
+        let warmup = DagSelect::from(&product)
+            .key_ranges(vec![product.get_record_range_one(1)])
+            .build_with(Context::default(), &[0]);
+        assert!(!handle_request(&endpoint, warmup).get_data().is_empty());
+        collect_reports(&harness, &mut acc, "multi-poll-registered");
 
         // Hold the first `scanner_next` call of Tag_A until Tag_B has been
         // enqueued on the single worker pool, and ensure the slice exceeds
@@ -472,18 +452,7 @@ fn test_coprocessor_multi_poll_tag_isolation() {
             .get_rocksdb_block_read_count();
         assert!(blocks_a > 0 && blocks_b > 0);
 
-        // Two sequential barriers guarantee at least one `SummaryRecorder::collect`
-        // tick drains `summary_records` after both requests complete: a single
-        // barrier can be observed while only its in-flight tag was sampled.
-        for phase in 0..2 {
-            let barrier_tag = make_sql_tag(format!("multi-poll-bar-p{phase}").as_bytes());
-            let bar_req = DagSelect::from(&product)
-                .key_ranges(vec![product.get_record_range_one(1)])
-                .build_with(ctx_with_tag(&barrier_tag), &[0]);
-            let bar_resp = handle_request(&endpoint, bar_req);
-            assert!(!bar_resp.get_data().is_empty(), "{:?}", bar_resp);
-            wait_for_tag(&harness.rx, &mut acc, &barrier_tag, |m| m.read_keys > 0);
-        }
+        collect_reports(&harness, &mut acc, "multi-poll-barrier");
 
         assert_eq!(reported(&acc, &tag_a).rocksdb_block_read_count, blocks_a);
         assert_eq!(reported(&acc, &tag_b).rocksdb_block_read_count, blocks_b);

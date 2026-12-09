@@ -17,6 +17,9 @@
 //! `batch_get_command` (encoded key length accounting), not on the other direct
 //! `Storage`/`TxnScheduler` calls.
 
+#[path = "../../resource_metering_barrier.rs"]
+mod barrier;
+
 use std::{
     collections::HashMap,
     sync::{
@@ -73,8 +76,6 @@ use txn_types::{Key, Mutation as TxnMutation, TimeStamp};
 /// Upper bound for any single wait; hitting it means a record was never
 /// reported.
 const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a warmup round waits for a record before sending another probe.
-const WARMUP_POLL_INTERVAL: Duration = Duration::from_millis(60);
 
 /// Runs `f` on a fresh thread while holding the shared
 /// `resource_metering` test lock.
@@ -444,56 +445,13 @@ fn seed_product_rows(
     store.commit();
 }
 
-fn record_on_current_thread(harness: &MeteringHarness, tag: &[u8]) {
-    let rm_tag = harness.tag_factory().new_tag(&ctx_with_tag(tag));
-    let _guard = rm_tag.attach();
-    resource_metering::record_read_keys(1);
-}
-
-// Two sequential barriers guarantee at least one `SummaryRecorder::collect`
-// tick drains `summary_records` after the measured request completed.
-fn run_cop_barrier(
-    endpoint: &Endpoint<RocksEngine>,
-    table: &ProductTable,
-    harness: &MeteringHarness,
-    acc: &mut HashMap<Vec<u8>, TagMetrics>,
-    id: &str,
-) {
-    for phase in 0..2 {
-        let barrier_tag = make_sql_tag(format!("{id}-p{phase}").as_bytes());
-        let req = DagSelect::from(table)
-            .key_ranges(vec![table.get_record_range_one(1)])
-            .build_with(ctx_with_tag(&barrier_tag), &[0]);
-        let resp = handle_request(endpoint, req);
-        assert!(!resp.get_data().is_empty(), "{:?}", resp);
-        wait_for_tag(&harness.rx, acc, &barrier_tag, |m| m.read_keys > 0);
-    }
-}
-
-fn run_caller_barrier(harness: &MeteringHarness, acc: &mut HashMap<Vec<u8>, TagMetrics>, id: &str) {
-    for phase in 0..2 {
-        let barrier_tag = make_sql_tag(format!("{id}-p{phase}").as_bytes());
-        record_on_current_thread(harness, &barrier_tag);
-        wait_for_tag(&harness.rx, acc, &barrier_tag, |m| m.read_keys > 0);
-    }
-}
-
-fn run_storage_read_barrier(
-    storage: &StorageApiV1<RocksEngine, MockLockManager>,
-    key: &[u8],
-    ts: u64,
-    harness: &MeteringHarness,
-    acc: &mut HashMap<Vec<u8>, TagMetrics>,
-    id: &str,
-) {
-    for phase in 0..2 {
-        let barrier_tag = make_sql_tag(format!("{id}-p{phase}").as_bytes());
-        let (val, _) =
-            block_on(storage.get(ctx_with_tag(&barrier_tag), Key::from_raw(key), ts.into()))
-                .unwrap();
-        assert!(val.is_some());
-        wait_for_tag(&harness.rx, acc, &barrier_tag, |m| m.read_keys > 0);
-    }
+fn collect_reports(harness: &MeteringHarness, acc: &mut HashMap<Vec<u8>, TagMetrics>, id: &str) {
+    let tag = make_sql_tag(id.as_bytes());
+    let marker = harness.factory.new_tag(&ctx_with_tag(&tag));
+    let rx = &harness.rx;
+    barrier::wait_for_collection(marker, |keys| {
+        wait_for_tag(rx, acc, &tag, |metrics| metrics.read_keys >= keys);
+    });
 }
 
 fn prewrite_blocking(
@@ -671,31 +629,6 @@ fn raw_put_blocking(
     rx.recv_timeout(WAIT_TIMEOUT).unwrap().unwrap();
 }
 
-fn run_scheduler_barrier(
-    storage: &StorageApiV1<RocksEngine, MockLockManager>,
-    harness: &MeteringHarness,
-    acc: &mut HashMap<Vec<u8>, TagMetrics>,
-    id: &str,
-    ts: u64,
-) {
-    for phase in 0..2 {
-        let phase_id = format!("{id}-p{phase}");
-        let barrier_tag = make_sql_tag(phase_id.as_bytes());
-        let key = phase_id.into_bytes();
-        prewrite_blocking(
-            storage,
-            vec![TxnMutation::make_put(Key::from_raw(&key), b"b".to_vec())],
-            key,
-            ts,
-            ctx_with_tag(&barrier_tag),
-        );
-        wait_for_tag(&harness.rx, acc, &barrier_tag, |m| {
-            m.logical_write_bytes > 0
-        });
-    }
-}
-
-/// Warms all four worker/caller threads concurrently until each reports once.
 fn warmup_all_pools(
     endpoint: &Endpoint<RocksEngine>,
     product: &ProductTable,
@@ -703,76 +636,18 @@ fn warmup_all_pools(
     harness: &MeteringHarness,
     acc: &mut HashMap<Vec<u8>, TagMetrics>,
 ) {
-    let deadline = Instant::now() + WAIT_TIMEOUT;
-    let mut cop_tags = Vec::new();
-    let mut caller_tags = Vec::new();
-    let mut sr_tags = Vec::new();
-    let mut sched_tags = Vec::new();
-    let mut round = 0u32;
-
-    loop {
-        let cop_warm = cop_tags
-            .iter()
-            .any(|t| acc.get(t).is_some_and(|m| m.read_keys > 0));
-        let caller_warm = caller_tags
-            .iter()
-            .any(|t| acc.get(t).is_some_and(|m| m.read_keys > 0));
-        let sr_warm = sr_tags
-            .iter()
-            .any(|t| acc.get(t).is_some_and(|m| m.read_keys > 0));
-        let sched_warm = sched_tags
-            .iter()
-            .any(|t| acc.get(t).is_some_and(|m| m.logical_write_bytes > 0));
-        if cop_warm && caller_warm && sr_warm && sched_warm {
-            return;
-        }
-
-        if !cop_warm {
-            let tag = make_sql_tag(format!("cop-warmup-{round}").as_bytes());
-            let req = DagSelect::from(product)
-                .key_ranges(vec![product.get_record_range_one(1)])
-                .build_with(ctx_with_tag(&tag), &[0]);
-            let _ = handle_request(endpoint, req);
-            cop_tags.push(tag);
-        }
-        if !caller_warm {
-            let tag = make_sql_tag(format!("caller-warmup-{round}").as_bytes());
-            record_on_current_thread(harness, &tag);
-            caller_tags.push(tag);
-        }
-        if !sr_warm {
-            let tag = make_sql_tag(format!("sr-warmup-{round}").as_bytes());
-            let _ = block_on(storage.get(ctx_with_tag(&tag), Key::from_raw(b"sr-k1"), 30.into()))
-                .unwrap();
-            sr_tags.push(tag);
-        }
-        if !sched_warm {
-            let tag = make_sql_tag(format!("sched-warmup-{round}").as_bytes());
-            let key = format!("sched-warmup-key-{round}").into_bytes();
-            prewrite_blocking(
-                storage,
-                vec![TxnMutation::make_put(Key::from_raw(&key), b"w".to_vec())],
-                key,
-                1000 + u64::from(round),
-                ctx_with_tag(&tag),
-            );
-            sched_tags.push(tag);
-        }
-
-        round += 1;
-        drain_into(&harness.rx, acc);
-        if let Ok(records) = harness
-            .rx
-            .recv_deadline(deadline.min(Instant::now() + WARMUP_POLL_INTERVAL))
-        {
-            merge_batch(&records, acc);
-        }
-        assert!(
-            Instant::now() < deadline,
-            "worker threads did not finish registering within {WAIT_TIMEOUT:?}: \
-             cop_warm={cop_warm}, caller_warm={caller_warm}, sr_warm={sr_warm}, sched_warm={sched_warm}"
-        );
-    }
+    // Empty SQL tags register each worker without leaving tagged counters
+    // that an in-flight collection could charge to the first real request.
+    let req = DagSelect::from(product)
+        .key_ranges(vec![product.get_record_range_one(1)])
+        .build_with(Context::default(), &[0]);
+    assert!(!handle_request(endpoint, req).get_data().is_empty());
+    let (value, _) =
+        block_on(storage.get(Context::default(), Key::from_raw(b"sr-k1"), 30.into())).unwrap();
+    assert!(value.is_some());
+    // Fixture prewrites have already registered the scheduler worker.
+    drop(harness.factory.new_tag(&Context::default()).attach());
+    collect_reports(harness, acc, "registered");
 }
 
 fn verify_coprocessor_paths(
@@ -795,7 +670,7 @@ fn verify_coprocessor_paths(
         .get_scan_detail_v2()
         .get_rocksdb_block_read_count();
     assert!(expected_blocks > 0);
-    run_cop_barrier(endpoint, product, harness, acc, "cop-barrier-1");
+    collect_reports(harness, acc, "cop-barrier-1");
     let m = reported(acc, &table_tag);
     assert_eq!(m.rocksdb_block_read_count, expected_blocks);
     assert!(m.logical_read_bytes > 0);
@@ -814,7 +689,7 @@ fn verify_coprocessor_paths(
         .get_scan_detail_v2()
         .get_rocksdb_block_read_count();
     assert!(expected_blocks > 0);
-    run_cop_barrier(endpoint, product, harness, acc, "cop-barrier-2");
+    collect_reports(harness, acc, "cop-barrier-2");
     let m = reported(acc, &index_tag);
     assert_eq!(m.rocksdb_block_read_count, expected_blocks);
     assert!(m.logical_read_bytes > 0);
@@ -844,7 +719,7 @@ fn verify_coprocessor_paths(
     assert!(top_blocks > 0 && child_blocks > 0);
     let expected_out_bytes =
         resp.get_data().len() as u64 + resp.get_batch_responses()[0].get_data().len() as u64;
-    run_cop_barrier(endpoint, product, harness, acc, "cop-barrier-3");
+    collect_reports(harness, acc, "cop-barrier-3");
     let m = reported(acc, &batch_tag);
     assert_eq!(m.rocksdb_block_read_count, top_blocks + child_blocks);
     assert!(m.logical_read_bytes > 0);
@@ -890,8 +765,7 @@ fn verify_coprocessor_paths(
 
     // `account_returned_response` runs on the caller thread, so fire both
     // cop-pool and caller-thread barriers before reading assertions.
-    run_cop_barrier(endpoint, product, harness, acc, "cop-barrier-4");
-    run_caller_barrier(harness, acc, "cop-caller-barrier-4");
+    collect_reports(harness, acc, "cop-barrier-4");
     let m = reported(acc, &merge_tag);
     assert_eq!(m.rocksdb_block_read_count, top_blocks + child_blocks);
     assert!(m.logical_read_bytes > 0);
@@ -918,20 +792,86 @@ fn verify_coprocessor_paths(
         );
         expected_out_bytes += r.get_data().len() as u64;
     }
-    let expected_blocks = resps
+    let last = resps
         .last()
         .unwrap()
         .get_exec_details_v2()
-        .get_scan_detail_v2()
-        .get_rocksdb_block_read_count();
-    assert!(expected_blocks > 0);
-    run_cop_barrier(endpoint, product, harness, acc, "cop-barrier-5");
+        .get_scan_detail_v2();
+    assert!(last.get_rocksdb_block_read_count() > 0);
+    assert!(last.get_processed_versions_size() > 0);
+    collect_reports(harness, acc, "cop-barrier-5");
     let m = reported(acc, &stream_tag);
-    assert_eq!(m.rocksdb_block_read_count, expected_blocks);
-    assert!(m.logical_read_bytes > 0);
+    assert_eq!(
+        m.rocksdb_block_read_count,
+        last.get_rocksdb_block_read_count()
+    );
+    assert_eq!(
+        m.logical_read_bytes,
+        last.get_processed_versions_size(),
+        "successful stream logical bytes"
+    );
     assert_eq!(m.network_out_bytes, expected_out_bytes);
     assert!(m.network_in_bytes > 0);
     assert_eq!(m.read_keys, 5);
+}
+
+// The two-row stream limit allows earlier chunks to finish before the scan
+// encounters the uncommitted last row.
+fn verify_stream_lock_error(
+    endpoint: &Endpoint<RocksEngine>,
+    product: &ProductTable,
+    storage: &StorageApiV1<RocksEngine, MockLockManager>,
+    harness: &MeteringHarness,
+    acc: &mut HashMap<Vec<u8>, TagMetrics>,
+) {
+    let key = product.get_record_range_one(6).take_start();
+    let lock_ts = 1 << 40;
+    prewrite_blocking(
+        storage,
+        vec![TxnMutation::make_put(
+            Key::from_raw(&key),
+            b"locked".to_vec(),
+        )],
+        key.clone(),
+        lock_ts,
+        Context::default(),
+    );
+    let tag = make_sql_tag(b"cop-stream-lock");
+    let req = DagSelect::from(product)
+        .key_ranges(vec![product.get_record_range(1, 6)])
+        .start_ts((lock_ts + 1).into())
+        .build_with(ctx_with_tag(&tag), &[0]);
+    let responses = block_on(
+        endpoint
+            .parse_and_handle_stream_request(req, None)
+            .collect::<Vec<_>>(),
+    );
+    let (error, chunks) = responses.split_last().unwrap();
+    assert!(!chunks.is_empty());
+    assert!(
+        chunks
+            .iter()
+            .all(|r| !r.has_locked() && !r.get_data().is_empty())
+    );
+    assert!(error.has_locked(), "{error:?}");
+    assert_eq!(error.get_locked().get_key(), key);
+    let logical_bytes = error
+        .get_exec_details_v2()
+        .get_scan_detail_v2()
+        .get_processed_versions_size();
+    assert!(
+        chunks[0]
+            .get_exec_details_v2()
+            .get_scan_detail_v2()
+            .get_processed_versions_size()
+            > 0
+    );
+    collect_reports(harness, acc, "cop-error-barrier");
+    assert_eq!(
+        reported(acc, &tag).logical_read_bytes,
+        logical_bytes,
+        "failed stream logical bytes"
+    );
 }
 
 fn verify_storage_read_pool_paths(
@@ -954,7 +894,7 @@ fn verify_storage_read_pool_paths(
         "{:?}",
         stats.stats
     );
-    run_storage_read_barrier(storage, b"sr-k1", 30, harness, acc, "sr-bar-1");
+    collect_reports(harness, acc, "sr-bar-1");
     let m = reported(acc, &get_tag);
     // `PointGetter::load_data_from_default_cf` reads `CF_DEFAULT` via `get_cf`
     // rather than a `Cursor`, so `stats.stats.data.block_read_count` stays 0
@@ -975,7 +915,7 @@ fn verify_storage_read_pool_paths(
     ))
     .unwrap();
     assert_eq!(res.len(), 2);
-    run_storage_read_barrier(storage, b"sr-k1", 30, harness, acc, "sr-bar-2");
+    collect_reports(harness, acc, "sr-bar-2");
     let m = reported(acc, &batch_get_tag);
     assert!(m.rocksdb_block_read_count > 0);
     assert!(m.logical_read_bytes > 0);
@@ -992,30 +932,60 @@ fn verify_storage_read_pool_paths(
 
     // 3. Storage::batch_get_command
     let cmd_tag = make_sql_tag(b"sr-batch-get-cmd");
-    let mut req1 = GetRequest::default();
-    req1.set_context(ctx_with_tag(&cmd_tag));
-    req1.set_key(b"sr-k1".to_vec());
-    req1.set_version(30);
-    let mut req2 = GetRequest::default();
-    req2.set_context(ctx_with_tag(&cmd_tag));
-    req2.set_key(b"sr-k2".to_vec());
-    req2.set_version(30);
+    let keys = [b"sr-k1".as_slice(), b"sr-k2", b"sr-missing"];
+    let requests = keys
+        .iter()
+        .map(|key| {
+            let mut req = GetRequest::default();
+            req.set_context(ctx_with_tag(&cmd_tag));
+            req.set_key(key.to_vec());
+            req.set_version(30);
+            req
+        })
+        .collect();
     let consumer = GetConsumer::new();
     block_on(storage.batch_get_command(
-        vec![req1, req2],
-        vec![1, 2],
-        vec![tracker::INVALID_TRACKER_TOKEN; 2],
+        requests,
+        vec![1, 2, 3],
+        vec![tracker::INVALID_TRACKER_TOKEN; keys.len()],
         consumer.clone(),
         tikv_util::time::Instant::now(),
     ))
     .unwrap();
-    assert_eq!(consumer.take_values().len(), 2);
-    run_storage_read_barrier(storage, b"sr-k1", 30, harness, acc, "sr-bar-3");
+    let values = consumer
+        .take_values()
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let expected = [Some(large_val), Some(&large_val[..256]), None];
+    assert_eq!(
+        values.iter().map(Option::as_deref).collect::<Vec<_>>(),
+        expected
+    );
+    let logical_bytes: usize = keys
+        .iter()
+        .zip(expected)
+        .filter_map(|(key, value)| value.map(|v| Key::from_raw(key).as_encoded().len() + v.len()))
+        .sum();
+    collect_reports(harness, acc, "sr-bar-3");
     let m = reported(acc, &cmd_tag);
     assert!(m.rocksdb_block_read_count > 0);
-    assert_eq!(m.network_in_bytes, 10);
-    assert_eq!(m.network_out_bytes, (large_val.len() * 2) as u64);
-    assert!(m.logical_read_bytes > 0);
+    assert_eq!(
+        m.network_in_bytes,
+        keys.iter().map(|k| k.len() as u64).sum::<u64>()
+    );
+    assert_eq!(
+        m.network_out_bytes,
+        expected
+            .into_iter()
+            .flatten()
+            .map(|v| v.len() as u64)
+            .sum::<u64>()
+    );
+    assert_eq!(
+        m.logical_read_bytes, logical_bytes as u64,
+        "batch get logical bytes"
+    );
     assert_eq!(m.read_keys, 2);
 
     // 4. Storage::buffer_batch_get (CF_LOCK + CF_DEFAULT)
@@ -1027,7 +997,7 @@ fn verify_storage_read_pool_paths(
     ))
     .unwrap();
     assert_eq!(pairs.len(), 2);
-    run_storage_read_barrier(storage, b"sr-k1", 30, harness, acc, "sr-bar-4");
+    collect_reports(harness, acc, "sr-bar-4");
     let m = reported(acc, &buf_tag);
     assert!(m.rocksdb_block_read_count > 0);
     let expected_out_bytes: u64 = pairs
@@ -1054,7 +1024,7 @@ fn verify_storage_read_pool_paths(
     ))
     .unwrap();
     assert_eq!(pairs.len(), 3);
-    run_storage_read_barrier(storage, b"sr-k1", 30, harness, acc, "sr-bar-5");
+    collect_reports(harness, acc, "sr-bar-5");
     let m = reported(acc, &scan_tag);
     assert!(m.rocksdb_block_read_count > 0);
     assert!(m.logical_read_bytes > 0);
@@ -1081,7 +1051,7 @@ fn verify_storage_read_pool_paths(
     ))
     .unwrap();
     assert_eq!(locks.len(), 2);
-    run_storage_read_barrier(storage, b"sr-k1", 30, harness, acc, "sr-bar-6");
+    collect_reports(harness, acc, "sr-bar-6");
     let m = reported(acc, &scan_lock_tag);
     assert!(m.rocksdb_block_read_count > 0);
     let expected_out_bytes: u64 = locks.iter().map(|l| u64::from(l.compute_size())).sum();
@@ -1108,7 +1078,7 @@ fn verify_txn_scheduler_paths(
         50,
         ctx_with_tag(&prewrite_tag),
     );
-    run_scheduler_barrier(storage, harness, acc, "tx-bar-1", 2001);
+    collect_reports(harness, acc, "tx-bar-1");
     let m = reported(acc, &prewrite_tag);
     assert!(m.logical_write_bytes > 0);
     assert!(m.rocksdb_block_read_count > 0);
@@ -1122,7 +1092,7 @@ fn verify_txn_scheduler_paths(
         21,
         ctx_with_tag(&commit_tag),
     );
-    run_scheduler_barrier(storage, harness, acc, "tx-bar-2", 2002);
+    collect_reports(harness, acc, "tx-bar-2");
     let m = reported(acc, &commit_tag);
     assert!(m.logical_write_bytes > 0);
     assert!(m.rocksdb_block_read_count > 0);
@@ -1139,7 +1109,7 @@ fn verify_txn_scheduler_paths(
         true,
         ctx_with_tag(&pess_tag),
     );
-    run_scheduler_barrier(storage, harness, acc, "tx-bar-3", 2003);
+    collect_reports(harness, acc, "tx-bar-3");
     let m = reported(acc, &pess_tag);
     assert!(m.logical_write_bytes > 0);
     assert!(m.network_out_bytes >= large_val.len() as u64);
@@ -1153,7 +1123,7 @@ fn verify_txn_scheduler_paths(
         30,
         ctx_with_tag(&sec_tag),
     );
-    run_scheduler_barrier(storage, harness, acc, "tx-bar-4", 2004);
+    collect_reports(harness, acc, "tx-bar-4");
     let m = reported(acc, &sec_tag);
     assert!(m.logical_write_bytes > 0);
     assert!(m.network_out_bytes > 0);
@@ -1162,7 +1132,7 @@ fn verify_txn_scheduler_paths(
     // 5. PessimisticRollbackReadPhase (detailed_io = true)
     let rb_on_tag = make_sql_tag(b"tx-pess-rb-on");
     pessimistic_rollback_read_phase_blocking(storage, 999, 999, ctx_with_tag(&rb_on_tag));
-    run_scheduler_barrier(storage, harness, acc, "tx-bar-5", 2005);
+    collect_reports(harness, acc, "tx-bar-5");
     assert!(reported(acc, &rb_on_tag).rocksdb_block_read_count > 0);
 
     // 6. RawCompareAndSwap (detailed_io = true)
@@ -1175,7 +1145,7 @@ fn verify_txn_scheduler_paths(
         new_raw_val.clone(),
         ctx_with_tag(&cas_on_tag),
     );
-    run_scheduler_barrier(storage, harness, acc, "tx-bar-6", 2006);
+    collect_reports(harness, acc, "tx-bar-6");
     let m = reported(acc, &cas_on_tag);
     assert!(m.logical_write_bytes > 0);
     assert!(m.rocksdb_block_read_count > 0);
@@ -1213,8 +1183,7 @@ fn verify_io_switch_truth_table(
     let rb_off_tag = make_sql_tag(b"sw-pess-rb-off");
     pessimistic_rollback_read_phase_blocking(storage, 999, 999, ctx_with_tag(&rb_off_tag));
 
-    run_cop_barrier(endpoint, product, harness, acc, "sw-cop-bar-1");
-    run_scheduler_barrier(storage, harness, acc, "sw-sched-bar-1", 2007);
+    collect_reports(harness, acc, "sw-sched-bar-1");
 
     let m = reported(acc, &no_detail_tag);
     assert_eq!(m.rocksdb_block_read_count, 0);
@@ -1236,7 +1205,7 @@ fn verify_io_switch_truth_table(
         vec![b'm'; 512],
         ctx_with_tag(&cas_off_tag),
     );
-    run_scheduler_barrier(storage, harness, acc, "sw-sched-bar-2", 2008);
+    collect_reports(harness, acc, "sw-sched-bar-2");
     let m = reported(acc, &cas_off_tag);
     assert!(m.logical_write_bytes > 0);
     assert_eq!(m.rocksdb_block_read_count, 0);
@@ -1257,7 +1226,7 @@ fn verify_io_switch_truth_table(
             .get_rocksdb_block_read_count()
             > 0
     );
-    run_cop_barrier(endpoint, product, harness, acc, "sw-cop-bar-2");
+    collect_reports(harness, acc, "sw-cop-bar-2");
     let m = reported(acc, &off_tag);
     assert_eq!(m.read_keys, 5);
     assert_eq!(m.network_in_bytes, 0);
@@ -1283,15 +1252,15 @@ fn test_topsql_io_paths() {
         let large_val = vec![b'v'; 512];
         let lock_val = vec![b'l'; 512];
         let sr_committed = [
-            b"sr-k1".as_slice(),
-            b"sr-k2".as_slice(),
-            b"sr-k3".as_slice(),
+            (b"sr-k1", large_val.as_slice()),
+            (b"sr-k2", &large_val[..256]),
+            (b"sr-k3", large_val.as_slice()),
         ];
         prewrite_blocking(
             &storage,
             sr_committed
                 .iter()
-                .map(|k| TxnMutation::make_put(Key::from_raw(k), large_val.clone()))
+                .map(|&(key, value)| TxnMutation::make_put(Key::from_raw(key), value.to_vec()))
                 .collect(),
             b"sr-k1".to_vec(),
             10,
@@ -1299,7 +1268,10 @@ fn test_topsql_io_paths() {
         );
         commit_blocking(
             &storage,
-            sr_committed.iter().map(|k| Key::from_raw(k)).collect(),
+            sr_committed
+                .iter()
+                .map(|&(key, _)| Key::from_raw(key))
+                .collect(),
             10,
             11,
             Context::default(),
@@ -1369,6 +1341,7 @@ fn test_topsql_io_paths() {
         warmup_all_pools(&endpoint, &product, &storage, &harness, &mut acc);
 
         verify_coprocessor_paths(&endpoint, &product, &harness, &mut acc);
+        verify_stream_lock_error(&endpoint, &product, &storage, &harness, &mut acc);
         verify_storage_read_pool_paths(&storage, &large_val, &harness, &mut acc);
         let new_raw_val = verify_txn_scheduler_paths(&storage, &large_val, &harness, &mut acc);
         verify_io_switch_truth_table(
