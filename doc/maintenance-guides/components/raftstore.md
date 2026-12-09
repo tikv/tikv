@@ -189,15 +189,19 @@ High-risk contracts:
   valid.
 - With `raftstore.enable-ptp-lease-fence`, Classic raftstore compares Hyper-V
   PTP with the guest RAW clock. The lease cap is the election timeout minus
-  one Raft tick and `ptp-lease-fence-threshold`. If PTP stalls, moves backward,
-  or its offset from RAW varies by at least that threshold, the Store fences
-  its leader leases. After a VM freeze, a read can still use an unexpired lease
-  before the sampler detects the anomaly.
-- Sampling delays and device errors alone leave valid leases usable and an
-  existing fence in place. The sampler logs once per outage or run of delayed
-  samples. To resume lease reads after a fence, each Region must complete a
-  quorum round started after sampling stabilizes. Cached snapshots and
-  ReadIndex batches must also belong to the new window.
+  one Raft tick and `ptp-lease-fence-threshold`, floored at zero. At zero, the
+  Store logs a startup warning, skips the sampler, and uses ReadIndex for
+  leader reads. If PTP stalls, moves backward, or its offset from RAW varies
+  by at least the threshold, the Store fences its leader leases. After a VM
+  freeze, a read can still use an unexpired lease before the sampler detects
+  the anomaly.
+- Sampling delays and device errors preserve valid leases. The sampler logs
+  once per outage or run of delayed samples. If a device read fails before
+  the sampler collects two precise samples at startup, a new quorum round can
+  establish a lease. After a clock anomaly, device errors leave the fence in
+  place. Each Region can resume lease reads after a quorum round that starts
+  and completes in the new stable window. Cached snapshots and ReadIndex
+  batches must also belong to that window.
 - Resolved-ts `RegionReadProgress` has split ownership: region metadata paths
   may refresh epoch/peers, but leader ID and term must be published by Raft
   Ready leader/term transitions.
