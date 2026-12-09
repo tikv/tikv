@@ -176,6 +176,7 @@ impl Sampler {
         if self.startup {
             self.clock.set_open(true);
         }
+        fail::fail_point!("after_ptp_read_error");
     }
 
     fn run(&mut self, stop: Receiver<()>, sample_interval: Duration) {
@@ -204,9 +205,9 @@ impl Sampler {
                     sample_interval
                 }
                 Err(e) => {
+                    self.on_read_error();
                     if last_read.take().is_some() {
                         delayed = false;
-                        self.on_read_error();
                         error!("failed to sample Hyper-V PTP clock";
                             "path" => DEVICE, "err" => %e);
                     }

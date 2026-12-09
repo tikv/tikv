@@ -82,6 +82,8 @@ fn test_consistency_after_lease_pass() {
 
 #[test]
 fn test_ptp_lease_quorum_fallback_and_recovery() {
+    use std::{collections::HashSet, time::Instant};
+
     use test_raftstore::{
         CloneFilterFactory, LeaseReadFilter, configure_for_lease_read, must_get_value, new_get_cmd,
         new_node_cluster, new_request,
@@ -130,8 +132,26 @@ fn test_ptp_lease_quorum_fallback_and_recovery() {
     fail::remove("delay_mock_ptp_read");
     wait_route(&cluster, b"v", false);
 
-    fail::cfg(point, "return(error)").unwrap();
-    thread::sleep(Duration::from_millis(100));
+    let store_count = cluster.get_node_ids().len();
+    let inject_read_error = || {
+        let handled = "after_ptp_read_error";
+        let (tx, rx) = crossbeam::channel::unbounded();
+        fail::cfg_callback(handled, move || {
+            let _ = tx.send(thread::current().id());
+        })
+        .unwrap();
+        fail::cfg(point, "return(error)").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut samplers = HashSet::new();
+        while samplers.len() < store_count {
+            samplers.insert(
+                rx.recv_deadline(deadline)
+                    .expect("timed out waiting for PTP samplers"),
+            );
+        }
+        fail::remove(handled);
+    };
+    inject_read_error();
     assert!(!check_read(&cluster, None, b"v"));
     thread::sleep(Duration::from_secs(1)); // Renew beyond the original Raft lease.
     cluster.must_put(b"k", b"v");
@@ -139,8 +159,7 @@ fn test_ptp_lease_quorum_fallback_and_recovery() {
 
     fail::cfg(point, "return(stalled)").unwrap();
     wait_route(&cluster, b"v", true);
-    fail::cfg(point, "return(error)").unwrap();
-    thread::sleep(Duration::from_secs(1)); // Try renewing during the device outage.
+    inject_read_error();
     cluster.must_put(b"k", b"new");
     assert!(check_read(&cluster, None, b"new"));
     fail::cfg(point, "return(0)").unwrap();
