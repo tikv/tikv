@@ -106,7 +106,17 @@ impl Default for FairQueueMetrics {
 // All fair queues report to the same process-wide metrics. Workers from other
 // YATP pools can tick without allocating a histogram or registering metrics.
 thread_local! {
-    static POLL_METRICS: OnceCell<LocalPollMetrics> = const { OnceCell::new() };
+    static WORKER_METRICS: LocalWorkerMetrics = const { LocalWorkerMetrics {
+        polls: OnceCell::new(),
+        gate_pending: OnceCell::new(),
+    } };
+}
+
+struct LocalWorkerMetrics {
+    polls: OnceCell<LocalPollMetrics>,
+    // A gated pop can run under YATP's parking lock before the first poll.
+    // Keep its counter independent of histogram allocation.
+    gate_pending: OnceCell<LocalIntCounter>,
 }
 
 struct LocalPollMetrics {
@@ -115,15 +125,20 @@ struct LocalPollMetrics {
     poll_duration: LocalHistogram,
 }
 
-impl LocalPollMetrics {
+impl LocalWorkerMetrics {
     fn flush(&self) {
-        self.wall_nanos.flush();
-        self.cpu_nanos.flush();
-        self.poll_duration.flush();
+        if let Some(polls) = self.polls.get() {
+            polls.wall_nanos.flush();
+            polls.cpu_nanos.flush();
+            polls.poll_duration.flush();
+        }
+        if let Some(counter) = self.gate_pending.get() {
+            counter.flush();
+        }
     }
 }
 
-impl Drop for LocalPollMetrics {
+impl Drop for LocalWorkerMetrics {
     fn drop(&mut self) {
         // A worker can exit before its next tick. LocalIntCounter has no
         // drop-time flush of its own.
@@ -143,10 +158,21 @@ impl FairQueueMetrics {
         self.poll_duration.observe(wall.as_secs_f64());
     }
 
-    /// Fair-queue workers all write to the same three process-wide collectors.
+    pub(super) fn record_gate_pending(&self) {
+        let recorded = WORKER_METRICS.try_with(|local| {
+            local
+                .gate_pending
+                .get_or_init(|| self.gate_pending.local())
+                .inc();
+        });
+        if recorded.is_err() {
+            self.gate_pending.inc();
+        }
+    }
+
     pub(super) fn record_worker_poll(&self, wall: Duration, cpu: Duration) {
-        let recorded = POLL_METRICS.try_with(|local| {
-            let local = local.get_or_init(|| LocalPollMetrics {
+        let recorded = WORKER_METRICS.try_with(|local| {
+            let local = local.polls.get_or_init(|| LocalPollMetrics {
                 wall_nanos: self.wall_nanos.local(),
                 cpu_nanos: self.cpu_nanos.local(),
                 poll_duration: self.poll_duration.local(),
@@ -167,12 +193,8 @@ impl FairQueueMetrics {
     }
 }
 
-pub(super) fn flush_poll_metrics() {
-    POLL_METRICS.with(|local| {
-        if let Some(metrics) = local.get() {
-            metrics.flush();
-        }
-    });
+pub(super) fn flush_worker_metrics() {
+    WORKER_METRICS.with(LocalWorkerMetrics::flush);
 }
 
 #[cfg(test)]
@@ -180,10 +202,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn worker_poll_metrics_flush_on_tick_and_exit() {
+    fn worker_metrics_flush_on_tick_and_exit() {
         struct FinalPoll(FairQueueMetrics);
         impl Drop for FinalPoll {
             fn drop(&mut self) {
+                self.0.record_gate_pending();
                 self.0
                     .record_worker_poll(Duration::from_millis(1), Duration::from_millis(1));
             }
@@ -194,10 +217,12 @@ mod tests {
         // contribute to the totals checked here.
         let wall = IntCounter::new("wall", "wall").unwrap();
         let cpu = IntCounter::new("cpu", "cpu").unwrap();
+        let gate = IntCounter::new("gate", "gate").unwrap();
         let histogram = Histogram::with_opts(HistogramOpts::new("poll", "poll")).unwrap();
         let metrics = FairQueueMetrics {
             wall_nanos: wall.clone(),
             cpu_nanos: cpu.clone(),
+            gate_pending: gate.clone(),
             poll_duration: histogram.clone(),
             ..FairQueueMetrics::default()
         };
@@ -208,23 +233,30 @@ mod tests {
                 FINAL_POLL.with(|pending| {
                     pending.get_or_init(|| FinalPoll(metrics.clone()));
                 });
+                metrics.record_gate_pending();
+                metrics.record_gate_pending();
+                assert_eq!(gate.get(), 0);
+                WORKER_METRICS.with(|local| assert!(local.polls.get().is_none()));
                 metrics.record_worker_poll(Duration::from_millis(4), Duration::from_millis(2));
                 assert_eq!(
                     (wall.get(), cpu.get(), histogram.get_sample_count()),
                     (0, 0, 0)
                 );
-                flush_poll_metrics();
-                flush_poll_metrics();
+                flush_worker_metrics();
+                flush_worker_metrics();
+                assert_eq!(gate.get(), 2);
                 assert_eq!(
                     (wall.get(), cpu.get(), histogram.get_sample_count()),
                     (4_000_000, 2_000_000, 1)
                 );
                 // Leave a partial batch when the worker exits before its next tick.
+                metrics.record_gate_pending();
                 metrics.record_worker_poll(Duration::from_millis(8), Duration::from_millis(3));
             });
             // The implicit scoped join can return before TLS destructors run.
             worker.join().unwrap();
         });
+        assert_eq!(gate.get(), 4);
         assert_eq!(
             (wall.get(), cpu.get(), histogram.get_sample_count()),
             (13_000_000, 6_000_000, 3)
