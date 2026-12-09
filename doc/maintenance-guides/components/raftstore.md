@@ -186,26 +186,18 @@ High-risk contracts:
 - Snapshot lifecycle must not leak:
   generation, transport, application, and cleanup are all coupled.
 - Local reads must only bypass raft when lease and read-progress guarantees are
-  valid. With `raftstore.enable-ptp-lease-fence`, Classic raftstore samples
-  `/dev/ptp_hyperv` every `ptp-sample-interval` (default 1 ms).
-  `ptp-lease-fence-threshold` (default 50 ms) bounds the range of PTP minus
-  RAW offsets over a lease, including measurement uncertainty.
-  Both settings take effect at startup. The longest lease ends one tick and
-  one threshold before the election timeout (8.950 s by default).
-- The sampler logs an error when the RAW interval between reads reaches the
-  threshold, once per consecutive run of delayed samples. A delay alone leaves
-  valid Raft leases usable. If a PTP read itself takes at least the threshold,
-  the sampler discards it and keeps the last precise offset for comparison.
-- A stalled or backward PTP clock or an offset outside the error budget
-  invalidates old grants. Once sampling stabilizes, each Region needs a new
-  quorum round. Cached snapshots and batched ReadIndex requests must also
-  belong to the new window.
-- A device I/O error logs once while the sampler retries once per second.
-  At startup or in a healthy window, Raft leases remain available. A window
-  closed by a clock anomaly stays closed across I/O errors. Recovery compares the
-  first usable sample with the last one before the outage. After a VM freeze,
-  a reader that runs before the next precise sample can still use an old
-  lease if the guest RAW clock shows it as valid.
+  valid.
+- With `raftstore.enable-ptp-lease-fence`, Classic raftstore compares Hyper-V
+  PTP with the guest RAW clock. The lease cap is the election timeout minus
+  one Raft tick and `ptp-lease-fence-threshold`. If PTP stalls, moves backward,
+  or its offset from RAW varies by at least that threshold, the Store fences
+  its leader leases. After a VM freeze, a read can still use an unexpired lease
+  before the sampler detects the anomaly.
+- Sampling delays and device errors alone leave valid leases usable and an
+  existing fence in place. The sampler logs once per outage or run of delayed
+  samples. To resume lease reads after a fence, each Region must complete a
+  quorum round started after sampling stabilizes. Cached snapshots and
+  ReadIndex batches must also belong to the new window.
 - Resolved-ts `RegionReadProgress` has split ownership: region metadata paths
   may refresh epoch/peers, but leader ID and term must be published by Raft
   Ready leader/term transitions.
