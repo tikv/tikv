@@ -154,6 +154,7 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLockR
                 params.lock_only_if_exists,
                 true,
                 false,
+                params.expected,
             ) {
                 Ok((key_res, old_value)) => {
                     res.push(key_res);
@@ -370,6 +371,7 @@ mod tests {
         let for_update_ts = for_update_ts.into();
         assert!(for_update_ts >= start_ts);
         let parameters = PessimisticLockParameters {
+            expected: None,
             pb_ctx: Context::default(),
             primary: key.to_vec(),
             start_ts,

@@ -528,7 +528,10 @@ fn test_pipelined_pessimistic_lock() {
             new_acquire_pessimistic_lock_command(vec![(key.clone(), false)], 10, 10, true, false),
             expect_pessimistic_lock_res_callback(
                 tx.clone(),
-                PessimisticLockResults(vec![PessimisticLockKeyResult::Value(None)]),
+                PessimisticLockResults(vec![PessimisticLockKeyResult::Value(
+                    None,
+                    TimeStamp::zero(),
+                )]),
             ),
         )
         .unwrap();
@@ -598,9 +601,10 @@ fn test_pipelined_pessimistic_lock() {
                 ),
                 expect_pessimistic_lock_res_callback(
                     tx.clone(),
-                    PessimisticLockResults(vec![PessimisticLockKeyResult::Value(Some(
-                        val.clone(),
-                    ))]),
+                    PessimisticLockResults(vec![PessimisticLockKeyResult::Value(
+                        Some(val.clone()),
+                        20.into(),
+                    )]),
                 ),
             )
             .unwrap();
@@ -623,7 +627,10 @@ fn test_pipelined_pessimistic_lock() {
             new_acquire_pessimistic_lock_command(vec![(key.clone(), false)], 50, 50, true, false),
             expect_pessimistic_lock_res_callback(
                 tx.clone(),
-                PessimisticLockResults(vec![PessimisticLockKeyResult::Value(Some(val.clone()))]),
+                PessimisticLockResults(vec![PessimisticLockKeyResult::Value(
+                    Some(val.clone()),
+                    20.into(),
+                )]),
             ),
         )
         .unwrap();
@@ -647,8 +654,8 @@ fn test_pipelined_pessimistic_lock() {
             expect_pessimistic_lock_res_callback(
                 tx,
                 PessimisticLockResults(vec![
-                    PessimisticLockKeyResult::Value(Some(val)),
-                    PessimisticLockKeyResult::Value(None),
+                    PessimisticLockKeyResult::Value(Some(val), 20.into()),
+                    PessimisticLockKeyResult::Value(None, TimeStamp::zero()),
                 ]),
             ),
         )
@@ -981,6 +988,7 @@ fn test_async_apply_prewrite_impl<E: Engine, F: KvFormat>(
         storage
             .sched_txn_command(
                 commands::AcquirePessimisticLock::new(
+                    vec![],
                     vec![(Key::from_raw(key), false, false)],
                     key.to_vec(),
                     start_ts,
@@ -1335,6 +1343,7 @@ fn test_async_apply_prewrite_1pc_impl<E: Engine, F: KvFormat>(
         storage
             .sched_txn_command(
                 commands::AcquirePessimisticLock::new(
+                    vec![],
                     vec![(Key::from_raw(key), false, false)],
                     key.to_vec(),
                     start_ts,

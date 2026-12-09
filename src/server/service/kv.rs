@@ -2520,7 +2520,8 @@ txn_command_future!(future_acquire_pessimistic_lock, PessimisticLockRequest, Pes
                         }
                     }
                     PessimisticLockWakeUpMode::WakeUpModeNormal => {
-                        let (values, not_founds) = res.into_legacy_values_and_not_founds();
+                        let (values, not_founds, versions) = res.into_legacy_values();
+                        resp.set_value_commit_ts(versions);
                         resp.set_values(values.into());
                         resp.set_not_founds(not_founds);
                     }

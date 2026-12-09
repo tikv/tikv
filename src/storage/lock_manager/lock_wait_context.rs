@@ -416,6 +416,7 @@ mod tests {
                 key: key.clone(),
                 lock_hash: key.gen_hash(),
                 parameters: PessimisticLockParameters {
+                    expected: None,
                     start_ts: 1.into(),
                     for_update_ts: 1.into(),
                     ..Default::default()

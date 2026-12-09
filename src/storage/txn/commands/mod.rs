@@ -213,16 +213,24 @@ impl From<PrewriteRequest> for TypedCommand<PrewriteResult> {
 
 impl From<PessimisticLockRequest> for TypedCommand<StorageResult<PessimisticLockResults>> {
     fn from(mut req: PessimisticLockRequest) -> Self {
+        let mut expected_versions = Vec::new();
         let keys = req
             .take_mutations()
             .into_iter()
-            .map(|x| match x.get_op() {
-                Op::PessimisticLock | Op::SharedPessimisticLock => (
-                    Key::from_raw(x.get_key()),
-                    x.get_assertion() == Assertion::NotExist,
-                    x.get_op() == Op::SharedPessimisticLock,
-                ),
-                _ => panic!("mismatch Op in pessimistic lock mutations"),
+            .enumerate()
+            .map(|(i, m)| {
+                if m.has_expected_row_version() {
+                    expected_versions
+                        .push((i, m.get_expected_row_version().get_commit_ts().into()));
+                }
+                match m.get_op() {
+                    Op::PessimisticLock | Op::SharedPessimisticLock => (
+                        Key::from_raw(m.get_key()),
+                        m.get_assertion() == Assertion::NotExist,
+                        m.get_op() == Op::SharedPessimisticLock,
+                    ),
+                    _ => panic!("mismatch Op in pessimistic lock mutations"),
+                }
             })
             .collect();
 
@@ -232,6 +240,7 @@ impl From<PessimisticLockRequest> for TypedCommand<StorageResult<PessimisticLock
         };
 
         AcquirePessimisticLock::new(
+            expected_versions,
             keys,
             req.take_primary_lock(),
             req.get_start_version().into(),
@@ -1128,6 +1137,7 @@ pub mod test_util {
         let snap = engine.snapshot(Default::default()).unwrap();
         let concurrency_manager = ConcurrencyManager::new_for_test(start_ts.into());
         let cmd = AcquirePessimisticLock::new(
+            vec![],
             keys.into_iter()
                 .map(|key| (Key::from_raw(key.0), key.1, false))
                 .collect(),

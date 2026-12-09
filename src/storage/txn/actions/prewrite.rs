@@ -211,6 +211,23 @@ pub fn prewrite_with_generation<S: Snapshot>(
     // can set a different assertion for the same key. We only check the first
     // assertion here, ignoring the rest.
     let is_subsequent_flush = generation > 0 && matches!(lock_status, LockStatus::Locked(_));
+    if let Some((expected, _)) = mutation.expected.filter(|(_, skip_if_locked)| {
+        !lock_amended && !(*skip_if_locked && lock_status.has_pessimistic_lock())
+    }) {
+        prev_write = if prev_write_loaded {
+            reader.data_write_from(&mutation.key, prev_write)?
+        } else {
+            reader.get_write_with_commit_ts(&mutation.key, TimeStamp::max())?
+        };
+        prev_write_loaded = true;
+        super::common::check_row_version(
+            reader.start_ts,
+            &mutation.key,
+            txn_props.primary,
+            expected,
+            prev_write.as_ref(),
+        )?;
+    }
     if !lock_amended && !is_subsequent_flush {
         let (reloaded_prev_write, reloaded) =
             mutation.check_assertion(reader, &prev_write, prev_write_loaded)?;
@@ -374,6 +391,7 @@ struct PrewriteMutation<'a> {
     should_not_exist: bool,
     should_not_write: bool,
     assertion: Assertion,
+    expected: Option<(TimeStamp, bool)>,
     txn_props: &'a TransactionProperties<'a>,
 }
 
@@ -396,7 +414,8 @@ impl<'a> PrewriteMutation<'a> {
         let is_shared_lock = matches!(mutation, Mutation::SharedLock(..));
         let mutation_type = mutation.mutation_type();
         let lock_type = LockType::from_mutation(&mutation);
-        let assertion = mutation.get_assertion();
+        let assertion = mutation.checks().assertion;
+        let expected = mutation.checks().expected;
         let (key, value) = mutation.into_key_value();
         Ok(PrewriteMutation {
             key,
@@ -414,6 +433,7 @@ impl<'a> PrewriteMutation<'a> {
             should_not_exist,
             should_not_write,
             assertion,
+            expected,
             txn_props,
         })
     }
@@ -1024,12 +1044,23 @@ fn amend_pessimistic_lock<S: Snapshot>(
     // Used pipelined pessimistic lock acquiring in this txn but failed
     // Luckily no other txn modified this lock, amend it by treat it as optimistic
     // txn.
+    // Check assertion after amending.
+    let mut prev = write.map(|(ts, w)| (w, ts));
+    if let Some((expected, _)) = mutation.expected {
+        prev = reader.data_write_from(&mutation.key, prev)?;
+        super::common::check_row_version(
+            reader.start_ts,
+            &mutation.key,
+            mutation.txn_props.primary,
+            expected,
+            prev.as_ref(),
+        )?;
+    }
+    mutation.check_assertion(reader, &prev, true)?;
+
     MVCC_CONFLICT_COUNTER
         .pipelined_acquire_pessimistic_lock_amend_success
         .inc();
-
-    // Check assertion after amending.
-    mutation.check_assertion(reader, &write.map(|(w, ts)| (ts, w)), true)?;
 
     Ok(())
 }
@@ -2836,6 +2867,92 @@ pub mod tests {
         let lock = must_locked(&mut engine, key, 40);
         assert_eq!(lock.last_change, LastChange::Unknown);
         must_rollback(&mut engine, key, 40, false);
+    }
+
+    #[test]
+    fn test_expected_row_version_with_held_or_missing_lock() {
+        let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
+        let key = b"k";
+        must_prewrite_put(&mut engine, key, b"v", key, 100);
+        must_commit(&mut engine, key, 100, 110);
+        let start_ts = 120.into();
+        let props = shared_pessimistic_props(key, start_ts, start_ts, 3000);
+        let check = |engine: &mut RocksEngine,
+                     expected: u64,
+                     skip: bool,
+                     success: bool,
+                     seeks: usize| {
+            let mut reader =
+                SnapshotReader::new(start_ts, engine.snapshot(Default::default()).unwrap(), true);
+            let mut txn = MvccTxn::new(start_ts, ConcurrencyManager::new_for_test(start_ts));
+            let mutation = Mutation::Put(
+                (Key::from_raw(key), b"updated".to_vec()),
+                txn_types::MutationChecks {
+                    assertion: Assertion::None,
+                    expected: Some((expected.into(), skip)),
+                },
+            );
+            let res = prewrite(
+                &mut txn,
+                &mut reader,
+                &props,
+                mutation,
+                &None,
+                DoPessimisticCheck,
+                None,
+            );
+            if success {
+                res.unwrap();
+            } else {
+                assert!(matches!(
+                    *res.unwrap_err().0,
+                    ErrorInner::WriteConflict {
+                        reason: WriteConflictReason::ExpectedCommitTsMismatch,
+                        conflict_commit_ts,
+                        ..
+                    } if conflict_commit_ts == 110.into()
+                ));
+            }
+            let write = reader.take_statistics().write;
+            assert_eq!(write.seek, seeks);
+            assert_eq!(write.get, 0);
+        };
+        // A read-before-lock request already knows its input. Reject it at
+        // acquire, even though 110 is below this transaction's start_ts.
+        let mut reader =
+            SnapshotReader::new(start_ts, engine.snapshot(Default::default()).unwrap(), true);
+        let mut txn = MvccTxn::new(start_ts, ConcurrencyManager::new_for_test(start_ts));
+        let err = crate::storage::txn::actions::acquire_pessimistic_lock::acquire_pessimistic_lock(
+            &mut txn,
+            &mut reader,
+            Key::from_raw(key),
+            key,
+            false,
+            3000,
+            start_ts,
+            false,
+            false,
+            TimeStamp::zero(),
+            false,
+            false,
+            false,
+            false,
+            Some(90.into()),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            *err.0,
+            ErrorInner::WriteConflict {
+                reason: WriteConflictReason::ExpectedCommitTsMismatch,
+                ..
+            }
+        ));
+        assert_eq!(reader.take_statistics().write.seek, 1);
+        // Even the fast-path request must check when the lock is missing.
+        check(&mut engine, 90, true, false, 1);
+        must_acquire_pessimistic_lock(&mut engine, key, key, 120, 120);
+        check(&mut engine, 110, true, true, 0);
+        check(&mut engine, 90, false, false, 1);
     }
 
     #[test]

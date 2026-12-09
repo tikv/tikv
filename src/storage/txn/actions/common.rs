@@ -5,6 +5,28 @@ use txn_types::{Key, LastChange, OldValue, TimeStamp, Write, WriteType};
 
 use crate::storage::mvcc::{MvccTxn, Result, SnapshotReader, TxnCommitRecord};
 
+pub(super) fn check_row_version(
+    start_ts: TimeStamp,
+    key: &Key,
+    primary: &[u8],
+    expected: TimeStamp,
+    current: Option<&(Write, TimeStamp)>,
+) -> Result<()> {
+    let actual = current.map_or(TimeStamp::zero(), |(_, ts)| *ts);
+    if actual == expected {
+        return Ok(());
+    }
+    Err(crate::storage::mvcc::ErrorInner::WriteConflict {
+        start_ts,
+        conflict_start_ts: current.map_or(TimeStamp::zero(), |(w, _)| w.start_ts),
+        conflict_commit_ts: actual,
+        key: key.to_raw()?,
+        primary: primary.to_vec(),
+        reason: kvproto::kvrpcpb::WriteConflictReason::ExpectedCommitTsMismatch,
+    }
+    .into())
+}
+
 /// Returns the new `LastChange` according to this write record. If it is
 /// unknown from the given write, try iterate to the last change and find the
 /// answer.

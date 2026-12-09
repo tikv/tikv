@@ -34,6 +34,8 @@ command! {
                 check_existence, lock_only_if_exists, ctx),
         }
         content => {
+            /// Expected row versions indexed by their position in the request.
+            expected_versions: Vec<(usize, TimeStamp)>,
             /// The set of keys to lock.
             /// (Key, bool, bool) means (key, should_not_exist, is_shared_lock)
             keys: Vec<(Key, bool, bool)>,
@@ -57,6 +59,7 @@ command! {
         }
         in_heap => {
             primary,
+            expected_versions,
             keys,
         }
 }
@@ -100,7 +103,11 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock 
         let mut updated_shared_lock_info = None;
         let need_old_value = context.extra_op == ExtraOp::ReadOldValue;
         let mut old_values = OldValues::default();
-        for (k, should_not_exist, is_shared_lock) in keys {
+        let mut expected_versions = self.expected_versions.into_iter().peekable();
+        for (i, (k, should_not_exist, is_shared_lock)) in keys.into_iter().enumerate() {
+            let expected = expected_versions
+                .next_if(|(idx, _)| *idx == i)
+                .map(|(_, ts)| ts);
             match acquire_pessimistic_lock(
                 &mut txn,
                 &mut reader,
@@ -116,6 +123,7 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock 
                 self.lock_only_if_exists,
                 self.allow_lock_with_conflict,
                 is_shared_lock,
+                expected,
             ) {
                 Ok((key_res, old_value)) => {
                     res.push(key_res);
@@ -124,6 +132,7 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock 
                 }
                 Err(MvccError(box MvccErrorInner::KeyIsLocked(lock_info))) => {
                     let request_parameters = PessimisticLockParameters {
+                        expected,
                         pb_ctx: ctx.clone(),
                         primary: self.primary.clone(),
                         start_ts,
@@ -262,18 +271,20 @@ mod tests {
         fn eq(&self, other: &Self) -> bool {
             match (self, other) {
                 (Self::Empty, Self::Empty) => true,
-                (Self::Value(a), Self::Value(b)) => a == b,
+                (Self::Value(a, ta), Self::Value(b, tb)) => a == b && ta == tb,
                 (Self::Existence(a), Self::Existence(b)) => a == b,
                 (
                     Self::LockedWithConflict {
                         value: v1,
                         conflict_ts: ts1,
+                        value_commit_ts: vt1,
                     },
                     Self::LockedWithConflict {
                         value: v2,
                         conflict_ts: ts2,
+                        value_commit_ts: vt2,
                     },
-                ) => v1 == v2 && ts1 == ts2,
+                ) => v1 == v2 && ts1 == ts2 && vt1 == vt2,
                 (Self::Waiting, Self::Waiting) => true,
                 (Self::Failed(a), Self::Failed(b)) => format!("{:?}", a) == format!("{:?}", b),
                 _ => false,
@@ -342,7 +353,16 @@ mod tests {
             let keys = vec![k1, k2, k3, k4, k5];
             let expects: Vec<PessimisticLockKeyResult> = [Some(v2), Some(v2), None, None, None]
                 .iter()
-                .map(|v| PessimisticLockKeyResult::Value(v.map(|b| b.to_vec())))
+                .map(|v| {
+                    PessimisticLockKeyResult::Value(
+                        v.map(|b| b.to_vec()),
+                        if v.is_some() {
+                            40.into()
+                        } else {
+                            TimeStamp::zero()
+                        },
+                    )
+                })
                 .collect();
             let res = pessimistic_lock(
                 &mut engine,
@@ -508,6 +528,7 @@ mod tests {
         let snap = engine.snapshot(Default::default()).unwrap();
         let concurrency_manager = ConcurrencyManager::new_for_test(start_ts.into());
         let cmd = AcquirePessimisticLock::new(
+            vec![],
             vec![(Key::from_raw(key), false, shared)],
             pk.to_vec(),
             start_ts.into(),
