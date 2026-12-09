@@ -681,7 +681,6 @@ mod tests {
         future::Future,
         pin::Pin,
         sync::{Barrier, atomic::AtomicUsize},
-        task::Poll,
         thread,
         time::Instant,
     };
@@ -1604,33 +1603,69 @@ mod tests {
     }
 
     #[test]
-    fn short_inline_polls_cannot_bypass_cpu_gate() {
+    fn inline_repoll_after_reschedule_checks_cpu_budget() {
+        use cpu_time::ThreadTime;
+        use yatp::task::future::{TaskWaitTrace, reschedule};
+
         use crate::yatp_pool::{DefaultTicker, YatpPoolBuilder};
-        let q = queue(&[10_000]);
-        let pool = YatpPoolBuilder::new(DefaultTicker::default()).build_fair_pool(q.clone());
+
+        let defaults = queue(&[10_000]);
+        // The initial credit is positive but a short poll will exhaust it.
+        // Refill cannot cover that poll's charge within the test timeout.
+        let q = FairQueue::new(
+            defaults.shared.provider.clone(),
+            FairQueueConfig {
+                cpu_cores: 0.000_001,
+                ..defaults.shared.config
+            },
+        );
+        let pool = YatpPoolBuilder::new(DefaultTicker::default())
+            .thread_count(1, 1, 1)
+            .build_fair_pool(q.clone());
         let permit = q.try_acquire(&TaskMetadata::default()).unwrap();
-        let cancel = permit.cancellation();
         let mut extras = Extras::multilevel_default();
         extras.set_metadata(permit.metadata(vec![]));
-        let polls = Arc::new(AtomicUsize::new(0));
-        let (q2, polls2) = (q.clone(), polls.clone());
-        let (tx, rx) = std::sync::mpsc::channel();
-        pool.spawn(TaskCell::new(
-            permit.wrap(futures::future::poll_fn(move |cx| {
-                if polls2.fetch_add(1, Ordering::SeqCst) == 0 {
-                    q2.shared.cpu_budget.set_balance_ns(-1e15);
-                    tx.send(()).unwrap();
+        let trace = Arc::new(TaskWaitTrace::default());
+        let (yielding, at_yield) = std::sync::mpsc::channel();
+        let (resumed, did_resume) = std::sync::mpsc::channel();
+        pool.spawn(TaskCell::new_with_wait_trace(
+            permit.wrap(async move {
+                {
+                    let start = ThreadTime::now();
+                    while start.elapsed() < Duration::from_micros(100) {
+                        std::hint::spin_loop();
+                    }
                 }
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            })),
+                yielding.send(()).unwrap();
+                reschedule().await;
+                resumed.send(()).unwrap();
+            }),
             extras,
+            Some(trace.clone()),
         ));
-        rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        thread::sleep(Duration::from_millis(30));
-        assert_eq!(polls.load(Ordering::SeqCst), 1);
-        cancel.cancel();
+        at_yield.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // The only task should inline repoll first, then requeue on CPU debt.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let stats = q.snapshot();
+            if stats.queued == 1 && stats.active_dispatches == 0 {
+                break;
+            }
+            assert!(did_resume.try_recv().is_err(), "resumed with CPU debt");
+            assert!(
+                Instant::now() < deadline,
+                "CPU gate did not requeue the task"
+            );
+            thread::yield_now();
+        }
+        assert_eq!(trace.snapshot().inline_repolls, 1);
+        assert_eq!(trace.snapshot().enqueues, 1);
+        assert!(q.shared.cpu_budget.balance_ns() < 0.0);
+        q.shared.cpu_budget.set_balance_ns(1_000.0);
+        did_resume.recv_timeout(Duration::from_secs(5)).unwrap();
         pool.shutdown();
+        assert_eq!(trace.snapshot().enqueues, 2);
         assert_eq!(q.snapshot().live_tasks, 0);
         assert_eq!(q.snapshot().reserved_vt, 0);
     }

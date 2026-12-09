@@ -227,11 +227,12 @@ collection and finalization are in `src/coprocessor/batch.rs`.
 
 ## Cooperative Read Scheduling
 
-- `RangesScanner` checks every 32 completed get/scan operations, including
-  empty ranges, when a poll-scoped cooperative context is installed. Its
-  wall-time slice starts at scanner creation and restarts when a scanner
-  yield resumes. CPU-budget checks continue to use the current poll.
-  Other callers retain the legacy scanner rescheduling policy.
+- `RangesScanner` checks its time slice after the first operation of a new
+  range and every 32 completed get/scan operations, including empty ranges.
+  The clock starts at scanner creation and restarts when a scanner yield
+  resumes. Group-fair reads use the configured slice, with a 1 ms fallback
+  outside a configured poll. The fair read pool checks and charges CPU at
+  poll boundaries for these scans.
 - The read-pool wrapper scopes its time-slice and CPU-budget guard to one
   synchronous poll. After a scan returns, executor work can continue past the
   time slice until the next checkpoint or the end of the poll.
@@ -249,7 +250,7 @@ collection and finalization are in `src/coprocessor/batch.rs`.
 - Memory-lock checks must happen before serving reads that could violate lock
   semantics.
 - Handler execution must respect request deadline and cancellation behavior.
-- Range scanners must check the cooperative scheduling budget even when point
+- Range scanners must check the cooperative time slice even when point
   lookups or interval scans produce no rows, so empty multi-range requests do
   not monopolize a read-pool worker.
 - Memory quota and concurrency limiters must remain cheap and correct.
