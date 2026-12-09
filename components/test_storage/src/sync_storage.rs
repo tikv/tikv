@@ -329,7 +329,7 @@ impl<E: Engine, F: KvFormat> SyncTestStorage<E, F> {
             commit_ts.map(Into::into).unwrap_or_else(TimeStamp::zero),
         );
         wait_op!(|cb| self.store.sched_txn_command(
-            commands::ResolveLockReadPhase::new(txn_status, None, ctx),
+            commands::ResolveLockReadPhase::new(txn_status, None, false, ctx),
             cb,
         ))
         .unwrap()
@@ -342,7 +342,7 @@ impl<E: Engine, F: KvFormat> SyncTestStorage<E, F> {
     ) -> Result<()> {
         let txn_status: HashMap<TimeStamp, TimeStamp> = txns.into_iter().collect();
         wait_op!(|cb| self.store.sched_txn_command(
-            commands::ResolveLockReadPhase::new(txn_status, None, ctx),
+            commands::ResolveLockReadPhase::new(txn_status, None, true, ctx),
             cb,
         ))
         .unwrap()

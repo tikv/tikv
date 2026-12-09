@@ -871,6 +871,7 @@ mod tests {
                 term: term6,
                 applied_term: term6 - 1,
                 leader_lease: Some(remote),
+                tso_read_bound: None,
                 last_valid_ts: Timespec::new(0, 0),
                 txn_extra_op: Arc::new(AtomicCell::new(TxnExtraOp::default())),
                 txn_ext: txn_ext.clone(),

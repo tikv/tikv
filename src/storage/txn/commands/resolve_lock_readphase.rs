@@ -27,6 +27,8 @@ command! {
             /// Maps lock_ts to commit_ts. See ./resolve_lock.rs for details.
             txn_status: HashMap<TimeStamp, TimeStamp>,
             scan_key: Option<Key>,
+            /// The first GC batch scan must account for locks reported by ScanLock.
+            gc_batch: bool,
         }
         in_heap => {
             txn_status,
@@ -138,7 +140,7 @@ mod tests {
     ) -> ProcessResult {
         let snapshot = engine.snapshot(Default::default()).unwrap();
         let mut statistics = Statistics::default();
-        ResolveLockReadPhase::new(txn_status, scan_key, Context::default())
+        ResolveLockReadPhase::new(txn_status, scan_key, false, Context::default())
             .cmd
             .process_read(snapshot, &mut statistics)
             .unwrap()

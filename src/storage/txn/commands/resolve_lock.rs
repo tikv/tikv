@@ -146,6 +146,9 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for ResolveLock {
             ProcessResult::Res
         } else {
             let next_cmd = ResolveLockReadPhase {
+                // This batch's write or no-op confirmation fences the initial scan.
+                // The next page retains its term in ctx.
+                gc_batch: false,
                 ctx: ctx.clone(),
                 deadline: self.deadline,
                 txn_status,

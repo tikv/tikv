@@ -53,7 +53,7 @@ use raftstore::{
     },
 };
 use thiserror::Error;
-use tikv_kv::{ExtraRegionOverride, OnAppliedCb, WriteEvent, write_modifies};
+use tikv_kv::{ExtraRegionOverride, OnAppliedCb, UnversionedRead, WriteEvent, write_modifies};
 use tikv_util::{
     callback::must_call,
     future::{paired_future_callback, paired_must_called_future_callback},
@@ -376,6 +376,7 @@ where
     S: RaftStoreRouter<E> + LocalReadRouter<E> + 'static,
 {
     router: RaftRouterWrap<S, E>,
+    enable_tso_lease: bool,
     engine: E,
     txn_extra_scheduler: Option<Arc<dyn TxnExtraScheduler>>,
     region_info_accessor: Option<RegionInfoAccessor>,
@@ -396,11 +397,17 @@ where
     ) -> RaftKv<E, S> {
         RaftKv {
             router: RaftRouterWrap::new(router),
+            enable_tso_lease: false,
             engine,
             txn_extra_scheduler: None,
             region_info_accessor,
             region_leaders,
         }
+    }
+
+    pub fn with_tso_lease(mut self, enabled: bool) -> Self {
+        self.enable_tso_lease = enabled;
+        self
     }
 
     pub fn set_txn_extra_scheduler(&mut self, txn_extra_scheduler: Arc<dyn TxnExtraScheduler>) {
@@ -442,6 +449,10 @@ where
 {
     type Snap = RegionSnapshot<E::Snapshot>;
     type Local = E;
+
+    fn tso_lease_enabled(&self) -> bool {
+        self.enable_tso_lease
+    }
 
     fn kv_engine(&self) -> Option<E> {
         Some(self.engine.clone())
@@ -651,7 +662,7 @@ where
 
     type SnapshotRes = impl Future<Output = kv::Result<Self::Snap>> + Send;
     fn async_snapshot(&mut self, ctx: SnapContext<'_>) -> Self::SnapshotRes {
-        async_snapshot(&mut self.router, ctx)
+        async_snapshot(&mut self.router, ctx, self.enable_tso_lease)
     }
 
     fn release_snapshot(&mut self) {
@@ -661,7 +672,7 @@ where
     type IMSnap = RegionSnapshot<HybridEngineSnapshot<E, RegionCacheMemoryEngine>>;
     type IMSnapshotRes = impl Future<Output = kv::Result<Self::IMSnap>> + Send;
     fn async_in_memory_snapshot(&mut self, ctx: SnapContext<'_>) -> Self::IMSnapshotRes {
-        async_snapshot(&mut self.router, ctx).map_ok(|region_snap| {
+        async_snapshot(&mut self.router, ctx, self.enable_tso_lease).map_ok(|region_snap| {
             // TODO: Remove replace_snapshot. Taking a snapshot and replacing it
             // with a new one is a bit confusing.
             // A better way to build an in-memory snapshot is to return
@@ -734,9 +745,17 @@ where
     }
 }
 
+fn needs_tso_read_quorum(ctx: &SnapContext<'_>, enable_tso_lease: bool) -> bool {
+    enable_tso_lease
+        && (ctx.pb_ctx.get_isolation_level() == IsolationLevel::RcCheckTs
+            || (ctx.unversioned_read == UnversionedRead::ReadIndex
+                && ctx.start_ts.is_none_or(|ts| ts.is_zero() || ts.is_max())))
+}
+
 fn async_snapshot<E, S>(
     router: &mut RaftRouterWrap<S, E>,
     mut ctx: SnapContext<'_>,
+    enable_tso_lease: bool,
 ) -> impl Future<Output = kv::Result<RegionSnapshot<E::Snapshot>>> + Send
 where
     E: KvEngine,
@@ -764,7 +783,21 @@ where
     let mut header = new_request_header(ctx.pb_ctx, ctx.extra_region_override.as_ref());
     let mut flags = 0;
     let need_encoded_start_ts = ctx.start_ts.is_none_or(|ts| !ts.is_zero());
-    if ctx.pb_ctx.get_stale_read() && need_encoded_start_ts {
+    let needs_quorum = needs_tso_read_quorum(&ctx, enable_tso_lease);
+    header.set_read_quorum(needs_quorum);
+    let local_leader = ctx.unversioned_read.allows_local_leader();
+    if enable_tso_lease
+        && (local_leader || ctx.pb_ctx.get_isolation_level() == IsolationLevel::RcCheckTs)
+    {
+        // The replica lock checker implements SI. Route RCCheckTS to the
+        // leader so its latest-version check and lock semantics agree.
+        header.set_replica_read(false);
+    }
+    if !needs_quorum
+        && !(enable_tso_lease && local_leader)
+        && ctx.pb_ctx.get_stale_read()
+        && need_encoded_start_ts
+    {
         flags |= WriteBatchFlags::STALE_READ.bits();
     }
     if ctx.allowed_in_flashback {
@@ -812,7 +845,8 @@ where
         cb(res);
     }));
 
-    let read_ctx = ReadContext::new(ctx.read_id, ctx.start_ts.map(|ts| ts.into_inner()));
+    let mut read_ctx = ReadContext::new(ctx.read_id, ctx.start_ts.map(|ts| ts.into_inner()));
+    read_ctx.unversioned_read = ctx.unversioned_read;
     if res.is_ok() {
         res = router
             .read(read_ctx, cmd, store_cb)
@@ -974,8 +1008,40 @@ mod tests {
 
     use super::*;
 
-    // This test ensures `ReplicaReadLockChecker` won't change UUID context of read
-    // index.
+    #[test]
+    fn test_tso_lease_snapshot_read_quorum() {
+        let mut context = Context::default();
+        use UnversionedRead::{LocalLeader, LocalPeer, ReadIndex};
+        // Only internal callers can opt into the local GC snapshot.
+        context.set_stale_read(true);
+        for (ts, unversioned_read, expected) in [
+            (None, ReadIndex, true),
+            (Some(0), ReadIndex, true),
+            (Some(u64::MAX), ReadIndex, true),
+            (Some(7), ReadIndex, false),
+            (None, LocalPeer, false),
+            (Some(u64::MAX), LocalLeader, false),
+        ] {
+            let req = SnapContext {
+                pb_ctx: &context,
+                start_ts: ts.map(Into::into),
+                unversioned_read,
+                ..Default::default()
+            };
+            assert_eq!(needs_tso_read_quorum(&req, true), expected);
+            assert!(!needs_tso_read_quorum(&req, false));
+        }
+        context.set_isolation_level(IsolationLevel::RcCheckTs);
+        let req = SnapContext {
+            pb_ctx: &context,
+            start_ts: Some(7.into()),
+            unversioned_read: LocalLeader,
+            ..Default::default()
+        };
+        assert!(needs_tso_read_quorum(&req, true));
+    }
+
+    // The replica lock checker must preserve the ReadIndex UUID.
     #[test]
     fn test_replica_read_lock_checker_for_single_uuid() {
         let cm = ConcurrencyManager::new_for_test(1.into());

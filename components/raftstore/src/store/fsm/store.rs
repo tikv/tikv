@@ -755,6 +755,7 @@ where
     pub sync_write_worker: Option<WriteWorker<EK, ER, RaftRouter<EK, ER>, T>>,
     pub pending_latency_inspect: Vec<LatencyInspector>,
 
+    pub concurrency_manager: ConcurrencyManager,
     pub gc_safe_point: Arc<AtomicU64>,
 
     pub process_stat: Option<ProcessStat>,
@@ -1519,6 +1520,7 @@ pub struct RaftPollerBuilder<EK: KvEngine, ER: RaftEngine, T> {
     feature_gate: FeatureGate,
     write_senders: WriteSenders<EK, ER>,
     node_start_time: Timespec, // monotonic_raw_now
+    concurrency_manager: ConcurrencyManager,
     gc_safe_point: Arc<AtomicU64>,
     // These timestamps feed fail-fast's recent real disk-progress vetoes for
     // raft and kv respectively.
@@ -1790,6 +1792,7 @@ where
             write_senders: self.write_senders.clone(),
             sync_write_worker,
             pending_latency_inspect: vec![],
+            concurrency_manager: self.concurrency_manager.clone(),
             gc_safe_point: self.gc_safe_point.clone(),
             process_stat: None,
             extra_message_full_log_limiter: ExtraMessageFullLogLimiter::default(),
@@ -1849,6 +1852,7 @@ where
             feature_gate: self.feature_gate.clone(),
             write_senders: self.write_senders.clone(),
             node_start_time: self.node_start_time,
+            concurrency_manager: self.concurrency_manager.clone(),
             gc_safe_point: self.gc_safe_point.clone(),
             last_raft_append_success_at_millis: self.last_raft_append_success_at_millis.clone(),
             last_kv_sync_success_at_millis: self.last_kv_sync_success_at_millis.clone(),
@@ -2137,6 +2141,7 @@ impl<EK: KvEngine, ER: RaftEngine> RaftBatchSystem<EK, ER> {
             last_raft_append_success_at_millis,
             last_kv_sync_success_at_millis,
             node_start_time: self.node_start_time,
+            concurrency_manager: concurrency_manager.clone(),
             gc_safe_point,
             resource_manager: self.resource_manager.clone(),
         };

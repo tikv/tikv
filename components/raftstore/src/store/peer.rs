@@ -67,7 +67,7 @@ use txn_types::{TimeStamp, WriteBatchFlags};
 use uuid::Uuid;
 
 use super::{
-    DestroyPeerJob, LocalReadContext, cmd_resp,
+    DestroyPeerJob, cmd_resp,
     local_metrics::{IoType, RaftMetrics},
     metrics::*,
     peer_storage::{CheckApplyingSnapStatus, HandleReadyResult, PeerStorage, RAFT_INIT_LOG_TERM},
@@ -106,8 +106,8 @@ use crate::{
         unsafe_recovery::{ForceLeaderState, UnsafeRecoveryState},
         util::{RegionReadProgress, admin_cmd_epoch_lookup},
         worker::{
-            HeartbeatTask, RaftlogGcTask, ReadDelegate, ReadExecutor, ReadProgress, RegionTask,
-            SplitCheckTask,
+            HeartbeatTask, RaftlogGcTask, ReadDelegate, ReadProgress, RegionTask, SplitCheckTask,
+            execute_read,
         },
     },
 };
@@ -858,6 +858,8 @@ where
     leader_missing_time: Option<Instant>,
     #[getset(get = "pub", get_mut = "pub")]
     leader_lease: Lease,
+    /// Election floor before this leader's first renewal. Used only for split.
+    leader_election_floor: u64,
     pending_reads: ReadIndexQueue<Callback<EK::Snapshot>>,
     /// Threshold of long uncommitted proposals.
     ///
@@ -1116,6 +1118,7 @@ where
             check_quorum: !cfg.unsafe_disable_check_quorum,
             skip_bcast_commit: !cfg.raft_bcast_commit,
             pre_vote: cfg.prevote,
+            enable_tso_lease: cfg.enable_tso_lease,
             max_committed_size_per_ready: MAX_COMMITTED_SIZE_PER_READY,
             priority: if peer.is_witness { -1 } else { 0 },
             // always disable applying unpersisted log at initialization,
@@ -1185,6 +1188,7 @@ where
                 cfg.raft_store_max_leader_lease(),
                 cfg.renew_leader_lease_advance_duration(),
             ),
+            leader_election_floor: 0,
             peer_stat: PeerStat::default(),
             catch_up_logs: None,
             bcast_wake_up_time: None,
@@ -1861,6 +1865,10 @@ where
             // Epoch version changed, disable read on the local reader for this region.
             self.leader_lease.expire_remote_lease();
         }
+        if self.region().get_region_epoch() != region.get_region_epoch() {
+            self.transfer_leader_state.awaiting_ack = None;
+            self.raft_group.raft.invalidate_tso_lease();
+        }
         self.mut_store().set_region(region.clone());
         let progress = ReadProgress::region(region);
         // Always update read delegate's region to avoid stale region info after a
@@ -2151,7 +2159,7 @@ where
             // Check if the log term of this index is equal to current term, if so,
             // this index can be used to reply the read index request if the leader holds
             // the lease. Please also take a look at raft-rs.
-            if self.get_store().term(index).unwrap() == self.term() {
+            if !ctx.cfg.enable_tso_lease && self.get_store().term(index).unwrap() == self.term() {
                 let state = self.inspect_lease();
                 if let LeaseState::Valid = state {
                     // If current peer has valid lease, then we could handle the
@@ -2184,6 +2192,15 @@ where
             }
         }
 
+        // A peer created by a Raft message skips HardState writes until it
+        // installs its initial Region. It cannot promise a bound or cast a vote.
+        if ctx.cfg.enable_tso_lease && !self.is_initialized() {
+            if util::is_vote_msg(&m) {
+                return Ok(());
+            }
+            m.lease_bound = 0;
+            m.election_ts = 0;
+        }
         let from_id = m.get_from();
         let has_snap_task = self.get_store().has_gen_snap_task();
         let pre_commit_index = self.raft_group.raft.raft_log.committed;
@@ -2663,6 +2680,11 @@ where
             return;
         }
 
+        if self.raft_group.raft.tso_lease_enabled() {
+            self.txn_ext
+                .unapplied_leader_commit
+                .store(commit_index, Ordering::Release);
+        }
         // The admin cmds in `CmdEpochChecker` are proposed by the current leader so we
         // can use it to get the split/prepare-merge cmds which was committed just now.
 
@@ -2707,6 +2729,11 @@ where
     }
 
     fn on_leader_changed(&mut self, leader_id: u64, term: u64) {
+        // Ready publishes the winning term before its first entry can apply.
+        // Both split proposals and TSO renewals require that entry to be applied.
+        if self.is_leader() {
+            self.leader_election_floor = self.raft_group.raft.tso_lease_floor();
+        }
         debug!(
             "update leader info";
             "region_id" => self.region_id,
@@ -3113,6 +3140,7 @@ where
             if let Some(hs) = ready.hs() {
                 assert_eq!(hs.get_term(), self.get_store().hard_state().get_term());
                 assert_eq!(hs.get_vote(), self.get_store().hard_state().get_vote());
+                assert_eq!(hs.lease_bound, self.get_store().hard_state().lease_bound);
             }
             assert!(ready.entries().is_empty());
             assert!(ready.snapshot().is_empty());
@@ -3800,11 +3828,15 @@ where
         while let Some(mut read) = self.pending_reads.pop_front() {
             // The response of this read index request is lost, but we need it for
             // the memory lock checking result. Resend the request.
-            if let Some(read_index) = read.addition_request.take() {
+            if read.addition_request.is_some()
+                || (ctx.cfg.enable_tso_lease && read.read_index.is_none())
+            {
                 assert_eq!(read.cmds().len(), 1);
                 let (mut req, cb, _) = read.take_cmds().pop().unwrap();
                 assert_eq!(req.requests.len(), 1);
-                req.requests[0].set_read_index(*read_index);
+                if let Some(request) = read.addition_request.take() {
+                    req.requests[0].set_read_index(*request);
+                }
                 let read_cmd = RaftCommand::new(req, cb);
                 info!(
                     "re-propose read index request because the response is lost";
@@ -3873,7 +3905,25 @@ where
         read_cb.invoke_read(read_resp);
     }
 
+    fn respond_applied_leader_reads<T>(&mut self, ctx: &mut PollContext<EK, ER, T>) {
+        while let Some(mut read) = self.pending_reads.pop_front() {
+            if ctx.cfg.enable_tso_lease
+                && read.read_index.unwrap() > self.get_store().applied_index()
+            {
+                self.pending_reads.push_front(read);
+                break;
+            }
+            self.response_read(&mut read, ctx, false);
+        }
+    }
+
     fn apply_reads<T>(&mut self, ctx: &mut PollContext<EK, ER, T>, ready: &Ready) {
+        if ctx.cfg.enable_tso_lease && ready.ss().is_some() {
+            // A confirmed request may still be waiting for apply. Its quorum
+            // confirmation belongs to the previous leadership.
+            self.pending_reads.clear_on_role_change(self.term());
+            return;
+        }
         let mut propose_time = None;
         let states: Vec<_> = ready
             .read_states()
@@ -3904,9 +3954,7 @@ where
             self.pending_reads.advance_leader_reads(states);
             propose_time = self.pending_reads.last_ready().map(|r| r.propose_time);
             if self.ready_to_handle_read() {
-                while let Some(mut read) = self.pending_reads.pop_front() {
-                    self.response_read(&mut read, ctx, false);
-                }
+                self.respond_applied_leader_reads(ctx);
             }
         }
 
@@ -3958,6 +4006,14 @@ where
         let progress_to_be_updated = self.mut_store().applied_term() != applied_term;
         self.mut_store().set_apply_state(apply_state);
         self.mut_store().set_applied_term(applied_term);
+        if self.raft_group.raft.tso_lease_enabled() {
+            // Both this notification and publication of a new commit run on the
+            // peer FSM. Do not clear the fence on a partial apply batch.
+            let pending = &self.txn_ext.unapplied_leader_commit;
+            if applied_index >= pending.load(Ordering::Relaxed) {
+                pending.store(0, Ordering::Release);
+            }
+        }
 
         self.peer_stat.written_keys += apply_metrics.written_keys;
         self.peer_stat.written_bytes += apply_metrics.written_bytes;
@@ -3971,9 +4027,7 @@ where
         if !self.is_leader() {
             self.post_pending_read_index_on_replica(ctx)
         } else if self.ready_to_handle_read() {
-            while let Some(mut read) = self.pending_reads.pop_front() {
-                self.response_read(&mut read, ctx, false);
-            }
+            self.respond_applied_leader_reads(ctx);
         }
         self.pending_reads.gc();
 
@@ -3991,7 +4045,8 @@ where
             let reader = meta.readers.get_mut(&self.region_id).unwrap();
             self.maybe_update_read_progress(reader, progress);
         }
-        has_ready
+        // Advancing apply can step down the leader and queue a TimeoutNow.
+        has_ready || !self.raft_group.raft.msgs.is_empty()
     }
 
     pub fn post_split(&mut self) {
@@ -4121,6 +4176,11 @@ where
 
         let policy = self.inspect(&req);
         let res = match policy {
+            // Only LocalReader has the acquisition-time checks for a bounded
+            // snapshot. A redirect must not re-enter the time-based lease path.
+            Ok(RequestPolicy::ReadLocal) if ctx.cfg.enable_tso_lease => {
+                return self.read_index(ctx, req, err_resp, cb);
+            }
             Ok(RequestPolicy::ReadLocal) | Ok(RequestPolicy::StaleRead) => {
                 self.read_local(ctx, req, cb);
                 return false;
@@ -4240,11 +4300,20 @@ where
             "peer" => ?peer,
         );
 
+        self.transfer_leader_state.awaiting_ack = None;
         self.raft_group.transfer_leader(peer.get_id());
         self.should_wake_up = true;
     }
 
     fn pre_transfer_leader(&mut self, peer: &metapb::Peer, context: TransferLeaderContext) -> bool {
+        if self.raft_group.raft.tso_lease_enabled() {
+            if self.raft_group.raft.lead_transferee == Some(peer.id) {
+                return true;
+            }
+            // A new target supersedes the old one before waiting for warmup.
+            self.raft_group.raft.abort_leader_transfer();
+            self.transfer_leader_state.awaiting_ack = Some((self.term(), peer.id));
+        }
         // Broadcast heartbeat to make sure followers commit the entries immediately.
         // It's only necessary to ping the target peer, but ping all for simplicity.
         self.raft_group.ping();
@@ -4445,13 +4514,15 @@ where
         let now = monotonic_raw_now();
         if self.is_leader() {
             let lease_state = self.inspect_lease();
-            if can_amend_read::<Callback<EK::Snapshot>>(
-                self.pending_reads.back(),
-                &req,
-                lease_state,
-                poll_ctx.cfg.raft_store_max_leader_lease(),
-                now,
-            ) {
+            if !poll_ctx.cfg.enable_tso_lease
+                && can_amend_read::<Callback<EK::Snapshot>>(
+                    self.pending_reads.back(),
+                    &req,
+                    lease_state,
+                    poll_ctx.cfg.raft_store_max_leader_lease(),
+                    now,
+                )
+            {
                 // Must use the commit index of `PeerStorage` instead of the commit index
                 // in raft-rs which may be greater than the former one.
                 // For more details, see the annotations above `on_leader_commit_idx_changed`.
@@ -4830,6 +4901,43 @@ where
         Ok(ctx)
     }
 
+    pub(super) fn can_renew_tso_lease(&self) -> bool {
+        self.txn_ext.is_max_ts_synced()
+            && self.get_store().applied_term() == self.term()
+            && self
+                .cmd_epoch_checker
+                .last_conflict_index(true, true)
+                .is_none()
+    }
+
+    // Called on the peer FSM before serializing an admin entry. No renewal can
+    // interleave with capture/proposal; the epoch checker then blocks renewal
+    // until this entry applies, even while the quorum ACKs are in flight.
+    fn stamp_tso_lease_floor(&mut self, req: &mut RaftCmdRequest) {
+        if !req.has_admin_request() {
+            return;
+        }
+        let admin = req.mut_admin_request();
+        let kind = admin.get_cmd_type();
+        let epoch = admin_cmd_epoch_lookup(kind);
+        if !(epoch.change_ver || epoch.change_conf_ver) {
+            admin.tso_lease_floor = 0;
+            return;
+        }
+        let raft_floor = self.raft_group.raft.tso_lease_floor();
+        admin.tso_lease_floor = match kind {
+            // This proposal revokes our own reads of the old range below.
+            // Carry earlier leaders' and previously inherited range promises.
+            AdminCmdType::Split | AdminCmdType::BatchSplit => self
+                .leader_election_floor
+                .max(self.get_store().apply_state().tso_lease_floor),
+            AdminCmdType::CommitMerge => raft_floor.max(admin.tso_lease_floor),
+            _ => raft_floor,
+        };
+        self.transfer_leader_state.awaiting_ack = None;
+        self.raft_group.raft.invalidate_tso_lease();
+    }
+
     /// Propose normal request to raft
     ///
     /// Returns Ok(Either::Left(index)) means the proposal is proposed
@@ -4905,6 +5013,9 @@ where
             }
         };
 
+        if poll_ctx.cfg.enable_tso_lease {
+            self.stamp_tso_lease_floor(&mut req);
+        }
         let data = req.write_to_bytes()?;
         poll_ctx
             .raft_metrics
@@ -5272,6 +5383,10 @@ where
         };
 
         let transferred = if peer.id == self.peer.id {
+            if ctx.cfg.enable_tso_lease {
+                self.transfer_leader_state.awaiting_ack = None;
+                self.raft_group.raft.abort_leader_transfer();
+            }
             false
         } else {
             self.pre_transfer_leader(peer, transfer_leader_ctx)
@@ -5346,6 +5461,9 @@ where
             return Ok(Either::Right(index));
         }
 
+        if ctx.cfg.enable_tso_lease {
+            self.stamp_tso_lease_floor(&mut req);
+        }
         let data = req.write_to_bytes()?;
         let admin = req.get_admin_request();
         let res = if admin.has_change_peer() {
@@ -5467,16 +5585,13 @@ where
             ReadContext::new(None, None)
         };
 
-        let mut reader = PollContextReader {
-            engines: &ctx.engines,
-        };
         let _timer = ctx.raft_metrics.io_read_peer_snapshot_read.start_timer();
-        let mut resp = reader.execute(
+        let mut resp = execute_read(
             &read_ctx,
             &req,
             &Arc::new(region),
             read_index,
-            None,
+            || Arc::new(ctx.engines.kv.snapshot()),
             &ctx.coprocessor_host,
         );
         if let Some(snap) = resp.snapshot.as_mut() {
@@ -5741,7 +5856,7 @@ where
             && self.is_leader()
             && self.pending_merge_state.is_none()
             && self.prepare_merge_fence == 0
-            && self.raft_group.raft.lead_transferee.is_none()
+            && !self.raft_group.raft.proposals_paused_for_transfer()
             && self.has_applied_to_current_term()
             && self
                 .cmd_epoch_checker
@@ -6274,6 +6389,7 @@ where
         );
         if let Err(e) = pd_scheduler.schedule(PdTask::UpdateMaxTimestamp {
             region_id: self.region_id,
+            tso_lease_floor: self.raft_group.raft.tso_lease_floor(),
             initial_status,
             txn_ext: self.txn_ext.clone(),
         }) {
@@ -6496,26 +6612,6 @@ where
     }
 }
 
-struct PollContextReader<'a, EK, ER> {
-    engines: &'a Engines<EK, ER>,
-}
-
-impl<EK, ER> ReadExecutor for PollContextReader<'_, EK, ER>
-where
-    EK: KvEngine,
-    ER: RaftEngine,
-{
-    type Tablet = EK;
-
-    fn get_tablet(&mut self) -> &EK {
-        &self.engines.kv
-    }
-
-    fn get_snapshot(&mut self, _: &Option<LocalReadContext<'_, EK>>) -> Arc<EK::Snapshot> {
-        Arc::new(self.engines.kv.snapshot())
-    }
-}
-
 fn get_transfer_leader_cmd(msg: &RaftCmdRequest) -> Option<&TransferLeaderRequest> {
     if !msg.has_admin_request() {
         return None;
@@ -6655,6 +6751,9 @@ impl TransferLeaderContext {
 
 #[derive(Default)]
 pub struct TransferLeaderState {
+    /// Source term and target of the outstanding TiKV warmup/lock-flush
+    /// handshake. Consumed when Raft takes ownership of the handoff.
+    pub(super) awaiting_ack: Option<(u64, u64)>,
     /// lead_transferee if leader is in a leadership transferring.
     /// Only leader can update this field, and it is meaningful only when a peer
     /// is a leader or a leader is stepping down.
@@ -6809,6 +6908,7 @@ mod tests {
         msg.set_log_term(5);
         let mut state = TransferLeaderState {
             leader_transferee: 10,
+            awaiting_ack: None,
             transfer_leader_msg: Some((msg.clone(), Instant::now() - Duration::from_secs(1))),
             cache_warmup_state: Some(CacheWarmupState::new(
                 1,

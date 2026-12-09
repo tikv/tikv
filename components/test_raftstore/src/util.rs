@@ -4,12 +4,17 @@ use std::{
     fmt::Write,
     path::Path,
     str::FromStr,
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
     time::Duration,
 };
 
 use collections::HashMap;
+use concurrency_manager::ConcurrencyManager;
 use encryption_export::{
     DataKeyManager, FileConfig, MasterKeyConfig, data_key_manager_from_config,
 };
@@ -1539,6 +1544,37 @@ pub fn must_lock_cnt(
 
 pub fn get_tso(pd_client: &TestPdClient) -> u64 {
     block_on(pd_client.get_tso()).unwrap().into_inner()
+}
+
+/// Feed an actual PD allocation to the test store, then wait for this Region's
+/// quorum to persist the resulting upper bound.
+pub fn must_renew_tso_lease<T: Simulator>(
+    cluster: &Cluster<T>,
+    store_id: u64,
+    region_id: u64,
+    cm: &ConcurrencyManager,
+) -> (Arc<AtomicU64>, u64) {
+    cm.set_max_ts_limit(get_tso(&cluster.pd_client).into());
+    let lease_ms = cluster
+        .cfg
+        .raft_store
+        .raft_store_max_leader_lease
+        .as_millis();
+    let bound = cm.tso_lease_bound(lease_ms).unwrap();
+    let active = cluster.store_metas[&store_id].lock().unwrap().readers[&region_id]
+        .tso_read_bound
+        .clone()
+        .unwrap();
+    CasualRouter::send(
+        &cluster.get_router(store_id).unwrap(),
+        region_id,
+        CasualMessage::RenewLease,
+    )
+    .unwrap();
+    eventually(Duration::from_millis(10), Duration::from_secs(5), || {
+        active.load(Ordering::Acquire) >= bound
+    });
+    (active, bound)
 }
 
 pub fn get_raft_msg_or_default<M: protobuf::Message + Default>(

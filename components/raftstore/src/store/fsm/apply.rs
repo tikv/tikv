@@ -88,7 +88,7 @@ use crate::{
         metrics::*,
         msg::{Callback, ErrorCallback, PeerMsg, ReadResponse, SignificantMsg},
         peer::Peer,
-        peer_storage::{write_initial_apply_state, write_peer_state},
+        peer_storage::{write_initial_apply_state_with_floor, write_peer_state},
         util::{
             self, ChangePeerI, ConfChangeKind, KeysInfoFormatter, admin_cmd_epoch_lookup,
             check_flashback_state, check_req_region_epoch, compare_region_epoch,
@@ -1851,6 +1851,12 @@ where
             AdminCmdType::BatchSwitchWitness => self.exec_batch_switch_witness(ctx, request),
             AdminCmdType::InvalidAdmin => Err(box_err!("unsupported admin command type")),
         }?;
+        if matches!(exec_result, ApplyResult::Res(_)) {
+            self.apply_state.tso_lease_floor = self
+                .apply_state
+                .tso_lease_floor
+                .max(request.tso_lease_floor);
+        }
         response.set_cmd_type(cmd_type);
 
         let mut resp = RaftCmdResponse::default();
@@ -2672,6 +2678,7 @@ where
         // This method is executed only when there are unapplied entries after being
         // restarted. So there will be no callback, it's OK to return a response
         // that does not matched with its request.
+        admin_req.tso_lease_floor = req.tso_lease_floor;
         self.exec_batch_split(ctx, &admin_req)
     }
 
@@ -2855,7 +2862,13 @@ where
                 continue;
             }
             write_peer_state(kv_wb_mut, new_region, PeerState::Normal, None)
-                .and_then(|_| write_initial_apply_state(kv_wb_mut, new_region.get_id()))
+                .and_then(|_| {
+                    write_initial_apply_state_with_floor(
+                        kv_wb_mut,
+                        new_region.get_id(),
+                        req.tso_lease_floor.max(self.apply_state.tso_lease_floor),
+                    )
+                })
                 .unwrap_or_else(|e| {
                     panic!(
                         "{} fails to save split region {:?}: {:?}",
@@ -2923,6 +2936,7 @@ where
         let conf_version = region.get_region_epoch().get_conf_ver() + 1;
         region.mut_region_epoch().set_conf_ver(conf_version);
         let mut merging_state = MergeState::default();
+        merging_state.tso_lease_floor = req.tso_lease_floor;
         merging_state.set_min_index(index);
         merging_state.set_target(prepare_merge.get_target().to_owned());
         merging_state.set_commit(ctx.exec_log_index);
@@ -3049,6 +3063,13 @@ where
                 self.tag, state
             );
         }
+        // CatchUpLogs installed the source PrepareMerge before reaching this
+        // point. Merge its durable promise even if this target acquired a
+        // newer snapshot while waiting.
+        self.apply_state.tso_lease_floor = self
+            .apply_state
+            .tso_lease_floor
+            .max(state.get_merge_state().tso_lease_floor);
         let exist_region = state.get_region().to_owned();
         if *source_region != exist_region {
             panic!(
@@ -7694,6 +7715,7 @@ mod tests {
     {
         engine: E,
         origin_peers: &'a [metapb::Peer],
+        tso_lease_floor: u64,
         epoch: Rc<RefCell<RegionEpoch>>,
     }
 
@@ -7722,12 +7744,13 @@ mod tests {
             assert!(!state.has_merge_state(), "{:?}", state);
             let epoch = self.epoch.borrow();
             assert_eq!(*state.get_region().get_region_epoch(), *epoch);
-            if !check_initial {
-                return;
-            }
             let key = keys::apply_state_key(id);
             let initial_state: RaftApplyState =
                 self.engine.get_msg_cf(CF_RAFT, &key).unwrap().unwrap();
+            assert_eq!(initial_state.tso_lease_floor, self.tso_lease_floor);
+            if !check_initial {
+                return;
+            }
             assert_eq!(initial_state.get_applied_index(), RAFT_INIT_LOG_INDEX);
             assert_eq!(
                 initial_state.get_truncated_state().get_index(),
@@ -7742,6 +7765,120 @@ mod tests {
 
     fn error_msg(resp: &RaftCmdResponse) -> &str {
         resp.get_header().get_error().get_message()
+    }
+
+    fn with_tso_apply_context(f: impl FnOnce(&KvTestEngine, &mut ApplyContext<KvTestEngine>)) {
+        let (_path, engine) = create_tmp_engine("tso-apply");
+        let (_dir, importer) = create_tmp_importer("tso-apply");
+        let cfg = Config::default();
+        let (router, _system) = create_apply_batch_system(&cfg, None);
+        let (tx, _rx) = mpsc::channel();
+        let mut ctx = ApplyContext::new(
+            String::new(),
+            CoprocessorHost::default(),
+            importer,
+            dummy_scheduler().0,
+            engine.clone(),
+            router,
+            Box::new(TestNotifier { tx }),
+            &cfg,
+            1,
+            Default::default(),
+            Priority::Normal,
+            Default::default(),
+        );
+        f(&engine, &mut ctx);
+    }
+
+    #[test]
+    fn test_tso_lease_learner_promotion_floor() {
+        with_tso_apply_context(|engine, ctx| {
+            let mut reg = Registration {
+                id: 7,
+                ..Default::default()
+            };
+            reg.region.id = 1;
+            reg.region
+                .set_peers(vec![new_peer(1, 2), new_learner_peer(3, 7)].into());
+            let mut delegate = ApplyDelegate::from_registration(reg);
+            let mut req = RaftCmdRequest::default();
+            let admin = req.mut_admin_request();
+            admin.set_cmd_type(AdminCmdType::ChangePeer);
+            admin.tso_lease_floor = 119;
+            admin
+                .mut_change_peer()
+                .set_change_type(ConfChangeType::AddNode);
+            admin.mut_change_peer().set_peer(new_peer(3, 7));
+            ctx.exec_log_index = 12;
+            delegate.exec_admin_cmd(ctx, &req).unwrap();
+            delegate.write_apply_state(ctx.kv_wb_mut());
+            ctx.write_to_db();
+            let state: RegionLocalState = engine
+                .get_msg_cf(CF_RAFT, &keys::region_state_key(1))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                find_peer_by_id(state.get_region(), 7).unwrap(),
+                &new_peer(3, 7)
+            );
+            let stored: RaftApplyState = engine
+                .get_msg_cf(CF_RAFT, &keys::apply_state_key(1))
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.tso_lease_floor, 119);
+        });
+    }
+
+    #[test]
+    fn test_tso_lease_merge_floor() {
+        with_tso_apply_context(|engine, ctx| {
+            for (i, (source_floor, target_floor)) in [(120, 80), (70, 130)].into_iter().enumerate()
+            {
+                let mut source = Registration::default();
+                source.id = 1;
+                source.region.mut_peers().push(new_peer(1, source.id));
+                source.region.id = 2 * i as u64 + 1;
+                source.region.end_key = b"m".to_vec();
+                let mut target = source.dup();
+                target.region.id += 1;
+                target.region.start_key = b"m".to_vec();
+                target.region.end_key.clear();
+                let mut source = ApplyDelegate::from_registration(source);
+                let mut target = ApplyDelegate::from_registration(target);
+                let mut prepare = RaftCmdRequest::default();
+                let admin = prepare.mut_admin_request();
+                admin.set_cmd_type(AdminCmdType::PrepareMerge);
+                admin.tso_lease_floor = source_floor;
+                admin.mut_prepare_merge().set_target(target.region.clone());
+                admin.mut_prepare_merge().min_index = 1;
+                ctx.exec_log_index = 10;
+                source.exec_admin_cmd(ctx, &prepare).unwrap();
+                ctx.write_to_db();
+                let prepared: RegionLocalState = engine
+                    .get_msg_cf(CF_RAFT, &keys::region_state_key(source.region.id))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(prepared.get_merge_state().tso_lease_floor, source_floor);
+                target.ready_source_region_id = source.region.id;
+                let mut commit = RaftCmdRequest::default();
+                let admin = commit.mut_admin_request();
+                admin.set_cmd_type(AdminCmdType::CommitMerge);
+                admin.tso_lease_floor = target_floor;
+                admin
+                    .mut_commit_merge()
+                    .set_source(prepared.get_region().clone());
+                admin.mut_commit_merge().commit = 10;
+                ctx.exec_log_index = 12;
+                target.exec_admin_cmd(ctx, &commit).unwrap();
+                target.write_apply_state(ctx.kv_wb_mut());
+                ctx.write_to_db();
+                let recovered: RaftApplyState = engine
+                    .get_msg_cf(CF_RAFT, &keys::apply_state_key(target.region.id))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(recovered.tso_lease_floor, source_floor.max(target_floor));
+            }
+        });
     }
 
     #[test]
@@ -7805,12 +7942,13 @@ mod tests {
         let (capture_tx, capture_rx) = mpsc::channel();
         let epoch = Rc::new(RefCell::new(reg.region.get_region_epoch().to_owned()));
         let epoch_ = epoch.clone();
-        let mut exec_split = |router: &ApplyRouter<KvTestEngine>, reqs| {
+        let mut exec_split = |router: &ApplyRouter<KvTestEngine>, reqs, floor| {
             let epoch = epoch_.borrow();
-            let split = EntryBuilder::new(index_id, 1)
+            let mut entry = EntryBuilder::new(index_id, 1)
                 .split(reqs)
-                .epoch(epoch.get_conf_ver(), epoch.get_version())
-                .build();
+                .epoch(epoch.get_conf_ver(), epoch.get_version());
+            entry.req.mut_admin_request().tso_lease_floor = floor;
+            let split = entry.build();
             router.schedule_task(
                 1,
                 Msg::apply(apply(
@@ -7828,20 +7966,20 @@ mod tests {
         let mut splits = BatchSplitRequest::default();
         splits.set_right_derive(true);
         splits.mut_requests().push(new_split_req(b"k1", 8, vec![]));
-        let resp = exec_split(&router, splits.clone());
+        let resp = exec_split(&router, splits.clone(), 0);
         // 3 followers are required.
         assert!(error_msg(&resp).contains("id count"), "{:?}", resp);
         cmdbatch_rx.recv_timeout(Duration::from_secs(3)).unwrap();
 
         splits.mut_requests().clear();
-        let resp = exec_split(&router, splits.clone());
+        let resp = exec_split(&router, splits.clone(), 0);
         // Empty requests should be rejected.
         assert!(error_msg(&resp).contains("missing"), "{:?}", resp);
 
         splits
             .mut_requests()
             .push(new_split_req(b"k6", 8, vec![9, 10, 11]));
-        let resp = exec_split(&router, splits.clone());
+        let resp = exec_split(&router, splits.clone(), 0);
         // Out of range keys should be rejected.
         assert!(
             resp.get_header().get_error().has_key_not_in_region(),
@@ -7853,7 +7991,7 @@ mod tests {
         splits
             .mut_requests()
             .push(new_split_req(b"", 8, vec![9, 10, 11]));
-        let resp = exec_split(&router, splits.clone());
+        let resp = exec_split(&router, splits.clone(), 0);
         // Empty key will not in any region exclusively.
         assert!(error_msg(&resp).contains("missing split key"), "{:?}", resp);
 
@@ -7864,7 +8002,7 @@ mod tests {
         splits
             .mut_requests()
             .push(new_split_req(b"k1", 8, vec![9, 10, 11]));
-        let resp = exec_split(&router, splits.clone());
+        let resp = exec_split(&router, splits.clone(), 0);
         // keys should be in ascend order.
         assert!(error_msg(&resp).contains("invalid"), "{:?}", resp);
 
@@ -7875,11 +8013,12 @@ mod tests {
         splits
             .mut_requests()
             .push(new_split_req(b"k2", 8, vec![9, 10]));
-        let resp = exec_split(&router, splits.clone());
+        let resp = exec_split(&router, splits.clone(), 0);
         // All requests should be checked.
         assert!(error_msg(&resp).contains("id count"), "{:?}", resp);
-        let checker = SplitResultChecker {
+        let mut checker = SplitResultChecker {
             engine,
+            tso_lease_floor: 0,
             origin_peers: &peers,
             epoch: epoch.clone(),
         };
@@ -7888,7 +8027,7 @@ mod tests {
         splits
             .mut_requests()
             .push(new_split_req(b"k1", 8, vec![9, 10, 11]));
-        let resp = exec_split(&router, splits.clone());
+        let resp = exec_split(&router, splits.clone(), 0);
         // Split should succeed.
         assert!(!resp.get_header().has_error(), "{:?}", resp);
         let mut new_version = epoch.borrow().get_version() + 1;
@@ -7901,7 +8040,8 @@ mod tests {
             .mut_requests()
             .push(new_split_req(b"k4", 12, vec![13, 14, 15]));
         splits.set_right_derive(false);
-        let resp = exec_split(&router, splits.clone());
+        checker.tso_lease_floor = 117;
+        let resp = exec_split(&router, splits.clone(), 117);
         // Right derive should be respected.
         assert!(!resp.get_header().has_error(), "{:?}", resp);
         new_version = epoch.borrow().get_version() + 1;
@@ -7917,7 +8057,7 @@ mod tests {
             .mut_requests()
             .push(new_split_req(b"k3", 20, vec![21, 22, 23]));
         splits.set_right_derive(true);
-        let resp = exec_split(&router, splits.clone());
+        let resp = exec_split(&router, splits.clone(), 0);
         // Right derive should be respected.
         assert!(!resp.get_header().has_error(), "{:?}", resp);
         new_version = epoch.borrow().get_version() + 2;
@@ -7934,7 +8074,7 @@ mod tests {
             .mut_requests()
             .push(new_split_req(b"k32", 28, vec![29, 30, 31]));
         splits.set_right_derive(false);
-        let resp = exec_split(&router, splits);
+        let resp = exec_split(&router, splits, 0);
         // Right derive should be respected.
         assert!(!resp.get_header().has_error(), "{:?}", resp);
         new_version = epoch.borrow().get_version() + 2;

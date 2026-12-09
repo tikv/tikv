@@ -910,3 +910,78 @@ fn test_node_lease_restart_during_isolation() {
     must_read_on_peer(&mut cluster, peer1.clone(), region.clone(), key, b"v1");
     must_error_read_on_peer(&mut cluster, peer2.clone(), region.clone(), key, timeout);
 }
+
+#[test]
+fn test_tso_lease_renewal_and_transfer() {
+    let mut cluster = new_node_cluster(0, 3);
+    cluster.pd_client.disable_default_operator();
+    cluster.cfg.raft_store.enable_tso_lease = true;
+    cluster.cfg.raft_store.hibernate_regions = false;
+    cluster.cfg.raft_store.check_leader_lease_interval = ReadableDuration::millis(100);
+    cluster.run();
+    cluster.must_put(b"k", b"v");
+    let region = cluster.get_region(b"k");
+    let id = region.get_id();
+    let leader = cluster.leader_of_region(id).unwrap();
+
+    let cm = cluster.sim.rl().get_concurrency_manager(leader.store_id);
+    let (active, expected) = must_renew_tso_lease(&cluster, leader.store_id, id, &cm);
+    let parent_bound = |cluster: &Cluster<NodeCluster>, store_id| {
+        cluster
+            .raft_local_state(id, store_id)
+            .get_hard_state()
+            .lease_bound
+    };
+    assert!(parent_bound(&cluster, leader.store_id) >= expected);
+    assert!(
+        region
+            .peers
+            .iter()
+            .any(|p| p.id != leader.id && parent_bound(&cluster, p.store_id) >= expected)
+    );
+
+    // A timestamp-less Get must obtain a fresh quorum even on the leader.
+    let detector = LeaseReadFilter::default();
+    cluster.add_send_filter(CloneFilterFactory(detector.clone()));
+    must_read_on_peer(&mut cluster, leader.clone(), region.clone(), b"k", b"v");
+    assert!(!detector.ctx.rl().is_empty());
+    let target = region
+        .peers
+        .iter()
+        .find(|p| p.id != leader.id)
+        .unwrap()
+        .clone();
+    cluster.pd_client.set_tso(expected.into());
+    cluster.must_transfer_leader(id, target.clone());
+    assert_eq!(active.load(Ordering::Acquire), 0);
+    must_read_on_peer(&mut cluster, target.clone(), region.clone(), b"k", b"v");
+
+    let election_floor = parent_bound(&cluster, target.store_id);
+    assert!(election_floor > expected);
+    let cm = cluster.sim.rl().get_concurrency_manager(target.store_id);
+    let (active, renewed) = must_renew_tso_lease(&cluster, target.store_id, id, &cm);
+    assert!(renewed > election_floor);
+    // Observe the proposer's read bound before Raft sends the split to followers.
+    let (tx, rx) = mpsc::channel();
+    let split = Callback::write_ext(
+        Box::new(|res| assert!(!res.response.get_header().has_error(), "{:?}", res.response)),
+        Some(Box::new(move || {
+            tx.send(active.load(Ordering::Acquire)).unwrap()
+        })),
+        None,
+    );
+    cluster.split_region(&region, b"m", split);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), 0);
+    let child = cluster.get_region_with(b"k", |r| r.id != id);
+    // Mock PD advances only on allocation. The child must serve while PD is
+    // still below the parent's renewed bound, even after a leadership transfer.
+    cluster.must_put(b"k", b"child");
+    assert!(get_tso(&cluster.pd_client) < renewed);
+    assert_eq!(
+        cluster
+            .apply_state(child.id, target.store_id)
+            .tso_lease_floor,
+        election_floor
+    );
+    assert!(parent_bound(&cluster, target.store_id) >= renewed);
+}

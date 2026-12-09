@@ -385,7 +385,8 @@ impl ServerCluster {
             engines.kv.clone(),
             Some(region_info_accessor.clone()),
             region_info_accessor.region_leaders(),
-        );
+        )
+        .with_tso_lease(cfg.raft_store.enable_tso_lease);
 
         // Create storage.
         let pd_worker = LazyWorker::new("test-pd-worker");

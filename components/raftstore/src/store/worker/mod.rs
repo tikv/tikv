@@ -19,6 +19,7 @@ mod split_config;
 mod split_controller;
 mod split_validator;
 
+pub(super) use self::read::execute_read;
 pub use self::{
     check_leader::{Runner as CheckLeaderRunner, Task as CheckLeaderTask},
     cleanup::{Runner as CleanupRunner, Task as CleanupTask},
@@ -34,9 +35,8 @@ pub use self::{
     },
     raftlog_gc::{Runner as RaftlogGcRunner, Task as RaftlogGcTask},
     read::{
-        CachedReadDelegate, LocalReadContext, LocalReader, LocalReaderCore,
-        Progress as ReadProgress, ReadDelegate, ReadExecutor, ReadExecutorProvider,
-        StoreMetaDelegate, TrackVer,
+        CachedReadDelegate, LocalReader, LocalReaderCore, Progress as ReadProgress, ReadDelegate,
+        ReadExecutorProvider, StoreMetaDelegate, TrackVer,
     },
     refresh_config::{
         BatchComponent as RaftStoreBatchComponent, BatchComponent, Runner as RefreshConfigRunner,
