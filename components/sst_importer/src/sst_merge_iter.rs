@@ -509,7 +509,7 @@ mod tests {
         assert!(BinaryIterator::prefer_current_write(b"?a", b"?bc").unwrap());
         assert!(BinaryIterator::prefer_current_write(b"?a", b"R\x01").unwrap());
         assert!(!BinaryIterator::prefer_current_write(b"?a", b"P\x01").unwrap());
-        assert!(BinaryIterator::prefer_current_write(b"P\x01", b"?b").is_err());
+        BinaryIterator::prefer_current_write(b"P\x01", b"?b").unwrap_err();
     }
 
     #[test]
