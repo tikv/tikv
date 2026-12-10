@@ -382,6 +382,7 @@ mod tests {
             is_first_lock: false,
             lock_only_if_exists: false,
             allow_lock_with_conflict: true,
+            is_shared_lock_upgrade: false,
         };
 
         let key = Key::from_raw(key);
@@ -396,6 +397,7 @@ mod tests {
             parameters,
             should_not_exist: false,
             is_shared_lock: false,
+            is_lock_upgrade: false,
             lock_wait_token: token,
             legacy_wake_up_index: Some(0),
             req_states,

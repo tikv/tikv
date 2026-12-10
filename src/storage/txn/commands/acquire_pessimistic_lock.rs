@@ -141,6 +141,7 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock 
                         is_first_lock: self.is_first_lock,
                         lock_only_if_exists: self.lock_only_if_exists,
                         allow_lock_with_conflict: self.allow_lock_with_conflict,
+                        is_shared_lock_upgrade: false,
                     };
                     let lock_info = WriteResultLockInfo::new(
                         lock_info,

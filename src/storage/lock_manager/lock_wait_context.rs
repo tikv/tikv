@@ -279,10 +279,11 @@ impl<L: LockManager> LockWaitContext<L> {
 
                 fail_point!("lock_wait_context_after_cancel_marked");
 
-                let entry = self
+                if self
                     .lock_wait_queues
-                    .remove_by_token(&self.shared_states.key, self.shared_states.lock_wait_token);
-                if entry.is_none() {
+                    .remove_by_token(&self.shared_states.key, self.shared_states.lock_wait_token)
+                    .is_none()
+                {
                     // It's absent in the queue infers that it's already popped out from the queue
                     // so that it will be woken up normally. However
                     // it may still meet lock and tries to enter waiting state again. In such case,
@@ -422,6 +423,7 @@ mod tests {
                 },
                 should_not_exist: false,
                 is_shared_lock: false,
+                is_lock_upgrade: false,
                 lock_wait_token: token,
                 req_states: ctx.get_shared_states().clone(),
                 legacy_wake_up_index: None,
