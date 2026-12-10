@@ -129,3 +129,6 @@ exceptions = [
 unknown-git = "deny"
 unknown-registry = "deny"
 allow-org = { github = ["tikv", "pingcap", "rust-lang"] }
+# Revert before merge: the block sampler is in this fork until it is in
+# tikv/rust-rocksdb.
+allow-git = ["https://github.com/0xPoe/rust-rocksdb"]
