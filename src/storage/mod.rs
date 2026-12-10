@@ -4093,7 +4093,10 @@ pub mod test_util {
         ) -> bool {
             match (lhs, rhs) {
                 (PessimisticLockKeyResult::Empty, PessimisticLockKeyResult::Empty) => true,
-                (PessimisticLockKeyResult::Value(l), PessimisticLockKeyResult::Value(r)) => l == r,
+                (
+                    PessimisticLockKeyResult::Value(l, lt),
+                    PessimisticLockKeyResult::Value(r, rt),
+                ) => l == r && lt == rt,
                 (
                     PessimisticLockKeyResult::Existence(l),
                     PessimisticLockKeyResult::Existence(r),
@@ -4102,12 +4105,14 @@ pub mod test_util {
                     PessimisticLockKeyResult::LockedWithConflict {
                         value: value1,
                         conflict_ts: ts1,
+                        value_commit_ts: v1,
                     },
                     PessimisticLockKeyResult::LockedWithConflict {
                         value: value2,
                         conflict_ts: ts2,
+                        value_commit_ts: v2,
                     },
-                ) => value1 == value2 && ts1 == ts2,
+                ) => value1 == value2 && ts1 == ts2 && v1 == v2,
                 (PessimisticLockKeyResult::Waiting, PessimisticLockKeyResult::Waiting) => true,
                 (PessimisticLockKeyResult::Failed(_), PessimisticLockKeyResult::Failed(_)) => false,
                 _ => false,
@@ -4233,6 +4238,7 @@ pub mod test_util {
             .unwrap_or_else(|| keys[0].0.clone().to_raw().unwrap());
         let for_update_ts: TimeStamp = for_update_ts.into();
         commands::AcquirePessimisticLock::new(
+            vec![],
             keys,
             primary,
             start_ts.into(),
@@ -6007,32 +6013,47 @@ mod tests {
         let writes = vec![
             // (Mutation, StartTS, CommitTS)
             (
-                Mutation::Put((Key::from_raw(b"k"), b"v@1".to_vec()), Assertion::None),
+                Mutation::Put(
+                    (Key::from_raw(b"k"), b"v@1".to_vec()),
+                    Assertion::None.into(),
+                ),
                 *ts.incr(),
                 *ts.incr(),
             ),
             (
-                Mutation::Put((Key::from_raw(b"k"), b"v@3".to_vec()), Assertion::None),
+                Mutation::Put(
+                    (Key::from_raw(b"k"), b"v@3".to_vec()),
+                    Assertion::None.into(),
+                ),
                 *ts.incr(),
                 *ts.incr(),
             ),
             (
-                Mutation::Put((Key::from_raw(b"k"), b"v@5".to_vec()), Assertion::None),
+                Mutation::Put(
+                    (Key::from_raw(b"k"), b"v@5".to_vec()),
+                    Assertion::None.into(),
+                ),
                 *ts.incr(),
                 *ts.incr(),
             ),
             (
-                Mutation::Put((Key::from_raw(b"k"), b"v@7".to_vec()), Assertion::None),
+                Mutation::Put(
+                    (Key::from_raw(b"k"), b"v@7".to_vec()),
+                    Assertion::None.into(),
+                ),
                 *ts.incr(),
                 *ts.incr(),
             ),
             (
-                Mutation::Delete(Key::from_raw(b"k"), Assertion::None),
+                Mutation::Delete(Key::from_raw(b"k"), Assertion::None.into()),
                 *ts.incr(),
                 *ts.incr(),
             ),
             (
-                Mutation::Put((Key::from_raw(b"k"), b"v@11".to_vec()), Assertion::None),
+                Mutation::Put(
+                    (Key::from_raw(b"k"), b"v@11".to_vec()),
+                    Assertion::None.into(),
+                ),
                 *ts.incr(),
                 *ts.incr(),
             ),
@@ -6040,7 +6061,7 @@ mod tests {
             (
                 Mutation::Put(
                     (Key::from_raw(b"k"), vec![b'v'; SHORT_VALUE_MAX_LEN + 1]),
-                    Assertion::None,
+                    Assertion::None.into(),
                 ),
                 *ts.incr(),
                 *ts.incr(),
@@ -8523,6 +8544,7 @@ mod tests {
             storage
                 .sched_txn_command(
                     commands::AcquirePessimisticLock::new(
+                        vec![],
                         vec![
                             (Key::from_raw(b"a"), false, false),
                             (Key::from_raw(b"b"), false, false),
@@ -9599,7 +9621,14 @@ mod tests {
         let results_values = |res: Vec<Option<Value>>| {
             PessimisticLockResults(
                 res.into_iter()
-                    .map(PessimisticLockKeyResult::Value)
+                    .map(|v| {
+                        let ts = if v.is_some() {
+                            20.into()
+                        } else {
+                            TimeStamp::zero()
+                        };
+                        PessimisticLockKeyResult::Value(v, ts)
+                    })
                     .collect::<Vec<_>>(),
             )
         };
@@ -9998,21 +10027,24 @@ mod tests {
             let key = |i| vec![b'k', case_num, i];
             let expected_results = if return_values {
                 vec![
-                    Res::Value(Some(b"v1".to_vec())),
+                    Res::Value(Some(b"v1".to_vec()), 20.into()),
                     Res::LockedWithConflict {
                         value: Some(b"v2".to_vec()),
                         conflict_ts: 40.into(),
+                        value_commit_ts: 40.into(),
                     },
-                    Res::Value(None),
+                    Res::Value(None, TimeStamp::zero()),
                     Res::LockedWithConflict {
                         value: Some(b"v4".to_vec()),
                         conflict_ts: 40.into(),
+                        value_commit_ts: 40.into(),
                     },
                     Res::LockedWithConflict {
                         value: None,
                         conflict_ts: 30.into(),
+                        value_commit_ts: TimeStamp::zero(),
                     },
-                    Res::Value(Some(b"v6".to_vec())),
+                    Res::Value(Some(b"v6".to_vec()), 20.into()),
                 ]
             } else if check_existence {
                 vec![
@@ -10020,15 +10052,18 @@ mod tests {
                     Res::LockedWithConflict {
                         value: Some(b"v2".to_vec()),
                         conflict_ts: 40.into(),
+                        value_commit_ts: 40.into(),
                     },
                     Res::Existence(false),
                     Res::LockedWithConflict {
                         value: Some(b"v4".to_vec()),
                         conflict_ts: 40.into(),
+                        value_commit_ts: 40.into(),
                     },
                     Res::LockedWithConflict {
                         value: None,
                         conflict_ts: 30.into(),
+                        value_commit_ts: TimeStamp::zero(),
                     },
                     Res::Existence(true),
                 ]
@@ -10038,15 +10073,18 @@ mod tests {
                     Res::LockedWithConflict {
                         value: Some(b"v2".to_vec()),
                         conflict_ts: 40.into(),
+                        value_commit_ts: 40.into(),
                     },
                     Res::Empty,
                     Res::LockedWithConflict {
                         value: Some(b"v4".to_vec()),
                         conflict_ts: 40.into(),
+                        value_commit_ts: 40.into(),
                     },
                     Res::LockedWithConflict {
                         value: None,
                         conflict_ts: 30.into(),
+                        value_commit_ts: TimeStamp::zero(),
                     },
                     Res::Empty,
                 ]
@@ -10643,6 +10681,7 @@ mod tests {
         storage
             .sched_txn_command(
                 commands::AcquirePessimisticLock::new(
+                    vec![],
                     vec![
                         (Key::from_raw(b"foo"), false, false),
                         (Key::from_raw(&k), false, false),
@@ -10738,6 +10777,7 @@ mod tests {
                 storage
                     .sched_txn_command(
                         commands::AcquirePessimisticLock::new(
+                            vec![],
                             vec![(k.clone(), false, false)],
                             k.to_raw().unwrap(),
                             lock_ts.into(),
@@ -11331,6 +11371,7 @@ mod tests {
         storage
             .sched_txn_command(
                 commands::AcquirePessimisticLock::new(
+                    vec![],
                     vec![(key1.clone(), false, false)],
                     k1.to_vec(),
                     1.into(),
@@ -11354,6 +11395,7 @@ mod tests {
         storage
             .sched_txn_command(
                 commands::AcquirePessimisticLock::new(
+                    vec![],
                     vec![(key2.clone(), false, false)],
                     k2.to_vec(),
                     10.into(),
@@ -11588,6 +11630,7 @@ mod tests {
             ],
 
             command: AcquirePessimisticLock::new(
+                vec![],
                 keys.iter()
                     .map(|&it| (Key::from_raw(it), true, false))
                     .collect(),
@@ -11616,6 +11659,7 @@ mod tests {
             ],
 
             command: AcquirePessimisticLock::new(
+                vec![],
                 keys.iter()
                     .map(|&it| (Key::from_raw(it), true, false))
                     .collect(),

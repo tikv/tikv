@@ -95,6 +95,16 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
             .get_write_with_commit_ts(key, ts, Some(self.start_ts))
     }
 
+    pub fn data_write_from(
+        &mut self,
+        key: &Key,
+        head: Option<(Write, TimeStamp)>,
+    ) -> Result<Option<(Write, TimeStamp)>> {
+        let ts = head.as_ref().map_or(TimeStamp::max(), |(_, ts)| *ts);
+        self.reader
+            .data_write_from(key, ts, Some(self.start_ts), head.map(|(w, ts)| (ts, w)))
+    }
+
     #[inline(always)]
     pub fn seek_write(&mut self, key: &Key, ts: TimeStamp) -> Result<Option<(TimeStamp, Write)>> {
         self.reader.seek_write(key, ts)
@@ -559,10 +569,20 @@ impl<S: EngineSnapshot> MvccReader<S> {
     pub fn get_write_with_commit_ts(
         &mut self,
         key: &Key,
-        mut ts: TimeStamp,
+        ts: TimeStamp,
         gc_fence_limit: Option<TimeStamp>,
     ) -> Result<Option<(Write, TimeStamp)>> {
-        let mut seek_res = self.seek_write(key, ts)?;
+        let head = self.seek_write(key, ts)?;
+        self.data_write_from(key, ts, gc_fence_limit, head)
+    }
+
+    fn data_write_from(
+        &mut self,
+        key: &Key,
+        mut ts: TimeStamp,
+        gc_fence_limit: Option<TimeStamp>,
+        mut seek_res: Option<(TimeStamp, Write)>,
+    ) -> Result<Option<(Write, TimeStamp)>> {
         loop {
             match seek_res {
                 Some((commit_ts, write)) => {
@@ -1175,6 +1195,7 @@ pub mod tests {
                 false,
                 false,
                 false,
+                None,
             )
             .unwrap();
             self.write(txn.into_modifies());

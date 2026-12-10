@@ -56,6 +56,7 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
     lock_only_if_exists: bool,
     allow_lock_with_conflict: bool,
     is_shared_lock_req: bool,
+    expected: Option<TimeStamp>,
 ) -> MvccResult<(PessimisticLockKeyResult, OldValue)> {
     fail_point!("acquire_pessimistic_lock", |err| Err(
         crate::storage::mvcc::txn::make_txn_error(err, &key, reader.start_ts).into()
@@ -75,7 +76,7 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
     // If any of `should_not_exist`, `need_value`, `need_check_existence` is set,
     // it infers a read to the value, in which case max_ts need to be updated to
     // guarantee the linearizability and snapshot isolation.
-    if should_not_exist || need_value || need_check_existence {
+    if should_not_exist || need_value || need_check_existence || expected.is_some() {
         txn.concurrency_manager.update_max_ts(for_update_ts, || {
             format!("pessimistic_lock-{}-{}", reader.start_ts, for_update_ts)
         })?;
@@ -88,6 +89,7 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
     let mut need_load_value = need_value || (need_check_existence && need_old_value);
 
     let mut val = None;
+    let mut value_commit_ts = TimeStamp::zero();
     let current_lock = reader.load_lock(&key)?;
     let mut current_shared_locks: Option<SharedLocks> = None;
     if let Some(lock_or_shared) = current_lock {
@@ -109,6 +111,7 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
                         need_old_value,
                         allow_lock_with_conflict,
                         lock,
+                        expected,
                     );
                 } else {
                     // Shared lock request blocked by exclusive lock
@@ -140,6 +143,7 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
                             need_old_value,
                             allow_lock_with_conflict,
                             shared_locks,
+                            expected,
                         );
                     }
                     if shared_locks.is_shrink_only() {
@@ -248,31 +252,30 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
         // Load value if locked_with_conflict, so that when the client (TiDB) need to
         // read the value during statement retry, it will be possible to read the value
         // from cache instead of RPC.
-        if need_value || need_check_existence || conflict_info.is_some() {
-            val = match write.write_type {
-                // If it's a valid Write, no need to read again.
-                WriteType::Put
-                    if write
-                        .as_ref()
-                        .check_gc_fence_as_latest_version(reader.start_ts) =>
-                {
-                    if need_load_value {
-                        Some(reader.load_data(&key, write)?)
-                    } else {
-                        Some(vec![])
-                    }
+        if need_value || need_check_existence || conflict_info.is_some() || expected.is_some() {
+            let current = reader.data_write_from(&key, Some((write, commit_ts)))?;
+            if let Some(expected) = expected {
+                super::common::check_row_version(
+                    reader.start_ts,
+                    &key,
+                    primary,
+                    expected,
+                    current.as_ref(),
+                )?;
+            }
+            if let Some((write, ts)) = current {
+                value_commit_ts = ts;
+                if need_load_value {
+                    val = Some(reader.load_data(&key, write)?);
+                } else if need_check_existence {
+                    val = Some(Vec::new());
                 }
-                WriteType::Delete | WriteType::Put => None,
-                WriteType::Lock | WriteType::Rollback => {
-                    if need_load_value {
-                        reader.get(&key, commit_ts.prev())?
-                    } else {
-                        reader.get_write(&key, commit_ts.prev())?.map(|_| vec![])
-                    }
-                }
-            };
+            }
         }
     } else {
+        if let Some(expected) = expected {
+            super::common::check_row_version(reader.start_ts, &key, primary, expected, None)?;
+        }
         last_change = LastChange::NotExist;
     }
     if !tls_can_enable(LAST_CHANGE_TS) {
@@ -327,6 +330,7 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
             need_check_existence,
             conflict_info.map(ConflictInfo::into_locked_with_conflict_ts),
             val,
+            value_commit_ts,
         ),
         old_value,
     ))
@@ -369,6 +373,7 @@ fn handle_existing_exclusive_lock<S: Snapshot>(
     need_old_value: bool,
     allow_lock_with_conflict: bool,
     lock: Lock,
+    expected: Option<TimeStamp>,
 ) -> MvccResult<(PessimisticLockKeyResult, OldValue)> {
     if lock.ts != reader.start_ts {
         return Err(ErrorInner::KeyIsLocked(lock.into_lock_info(key.into_raw()?)).into());
@@ -385,6 +390,7 @@ fn handle_existing_exclusive_lock<S: Snapshot>(
     let mut val = None;
     let mut need_load_value = need_value || (need_check_existence && need_old_value);
 
+    let mut value_commit_ts = TimeStamp::zero();
     let requested_for_update_ts = for_update_ts;
     let locked_with_conflict_ts = if allow_lock_with_conflict && for_update_ts < lock.for_update_ts
     {
@@ -395,31 +401,35 @@ fn handle_existing_exclusive_lock<S: Snapshot>(
         None
     };
 
-    if need_load_value || need_check_existence || should_not_exist {
-        let write = reader.get_write_with_commit_ts(&key, for_update_ts)?;
-        if let Some((write, commit_ts)) = write {
-            check_data_constraint(reader, should_not_exist, &write, commit_ts, &key).or_else(
-                |e| {
-                    if is_already_exist(&e) && commit_ts > requested_for_update_ts {
-                        let conflict_info = ConflictInfo {
-                            conflict_start_ts: write.start_ts,
-                            conflict_commit_ts: commit_ts,
-                        };
-                        return Err(conflict_info.into_write_conflict_error(
-                            reader.start_ts,
-                            primary.to_vec(),
-                            key.to_raw()?,
-                        ));
-                    }
-                    Err(e)
-                },
-            )?;
-
-            if need_load_value {
-                val = Some(reader.load_data(&key, write)?);
-            } else if need_check_existence {
-                val = Some(vec![]);
+    if let Some((write, commit_ts)) = read_locked_row(
+        reader,
+        &key,
+        primary,
+        expected,
+        lock.for_update_ts,
+        for_update_ts,
+        need_load_value || need_check_existence || should_not_exist,
+    )? {
+        value_commit_ts = commit_ts;
+        check_data_constraint(reader, should_not_exist, &write, commit_ts, &key).or_else(|e| {
+            if is_already_exist(&e) && commit_ts > requested_for_update_ts {
+                let conflict_info = ConflictInfo {
+                    conflict_start_ts: write.start_ts,
+                    conflict_commit_ts: commit_ts,
+                };
+                return Err(conflict_info.into_write_conflict_error(
+                    reader.start_ts,
+                    primary.to_vec(),
+                    key.to_raw()?,
+                ));
             }
+            Err(e)
+        })?;
+
+        if need_load_value {
+            val = Some(reader.load_data(&key, write)?);
+        } else if need_check_existence {
+            val = Some(vec![]);
         }
     }
 
@@ -458,9 +468,41 @@ fn handle_existing_exclusive_lock<S: Snapshot>(
             need_check_existence,
             locked_with_conflict_ts,
             val,
+            value_commit_ts,
         ),
         old_value,
     ))
+}
+
+// An owned lock excludes later committed row changes. A duplicate that asks
+// for an older snapshot can still require two different row images.
+fn read_locked_row<S: Snapshot>(
+    reader: &mut SnapshotReader<S>,
+    key: &Key,
+    primary: &[u8],
+    expected: Option<TimeStamp>,
+    held_for_update_ts: TimeStamp,
+    read_ts: TimeStamp,
+    need_row: bool,
+) -> MvccResult<Option<(Write, TimeStamp)>> {
+    if let Some(expected) = expected {
+        let current = reader.get_write_with_commit_ts(key, TimeStamp::max())?;
+        super::common::check_row_version(
+            reader.start_ts,
+            key,
+            primary,
+            expected,
+            current.as_ref(),
+        )?;
+        if read_ts >= held_for_update_ts {
+            return Ok(current.filter(|_| need_row));
+        }
+    }
+    if need_row {
+        reader.get_write_with_commit_ts(key, read_ts)
+    } else {
+        Ok(None)
+    }
 }
 
 fn handle_existing_shared_lock<S: Snapshot>(
@@ -476,12 +518,11 @@ fn handle_existing_shared_lock<S: Snapshot>(
     need_old_value: bool,
     allow_lock_with_conflict: bool,
     mut shared_locks: SharedLocks,
+    expected: Option<TimeStamp>,
 ) -> MvccResult<(PessimisticLockKeyResult, OldValue)> {
     debug_assert!(!allow_lock_with_conflict);
 
     let need_load_value = need_value || (need_check_existence && need_old_value);
-    // don't support load value for shared lock now.
-    let val = None;
 
     let (existing_for_update_ts, last_change, is_locked_with_conflict) = {
         let sub_lock = shared_locks
@@ -494,6 +535,20 @@ fn handle_existing_shared_lock<S: Snapshot>(
         )
     };
 
+    let row = read_locked_row(
+        reader,
+        &key,
+        primary,
+        expected,
+        existing_for_update_ts,
+        for_update_ts,
+        need_load_value || need_check_existence,
+    )?;
+    let (val, value_commit_ts) = match row {
+        Some((write, ts)) if need_load_value => (Some(reader.load_data(&key, write)?), ts),
+        Some((_, ts)) => (Some(Vec::new()), ts),
+        None => (None, TimeStamp::zero()),
+    };
     let old_value = load_old_value(
         need_old_value,
         need_load_value,
@@ -526,7 +581,13 @@ fn handle_existing_shared_lock<S: Snapshot>(
     }
 
     Ok((
-        PessimisticLockKeyResult::new_success(need_value, need_check_existence, None, val),
+        PessimisticLockKeyResult::new_success(
+            need_value,
+            need_check_existence,
+            None,
+            val,
+            value_commit_ts,
+        ),
         old_value,
     ))
 }
@@ -621,6 +682,7 @@ pub mod tests {
             lock_only_if_exists,
             true,
             false,
+            None,
         );
         if res.is_ok() {
             let modifies = txn.into_modifies();
@@ -693,6 +755,7 @@ pub mod tests {
             lock_only_if_exists,
             false,
             false,
+            None,
         )
         .unwrap();
         let modifies = txn.into_modifies();
@@ -703,7 +766,7 @@ pub mod tests {
         }
         // TODO: Adapt to new interface
         match res.0 {
-            PessimisticLockKeyResult::Value(v) => v,
+            PessimisticLockKeyResult::Value(v, _) => v,
             PessimisticLockKeyResult::Existence(e) => {
                 if e {
                     Some(vec![])
@@ -901,6 +964,7 @@ pub mod tests {
             lock_only_if_exists,
             false,
             is_shared_lock_req,
+            None,
         )
         .unwrap_err()
     }
@@ -956,6 +1020,7 @@ pub mod tests {
             false,
             false,
             true,
+            None,
         )
         .unwrap();
         let modifies = txn.into_modifies();
@@ -1585,6 +1650,7 @@ pub mod tests {
                         false,
                         false,
                         false,
+                        None,
                     )
                     .unwrap();
                     assert_eq!(old_value, OldValue::None);
@@ -1638,6 +1704,7 @@ pub mod tests {
             false,
             false,
             false,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1674,6 +1741,7 @@ pub mod tests {
             false,
             false,
             false,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1719,6 +1787,7 @@ pub mod tests {
                             false,
                             false,
                             false,
+                            None,
                         )?;
                         Ok(old_value)
                     });
@@ -1774,6 +1843,7 @@ pub mod tests {
             false,
             false,
             false,
+            None,
         )
         .unwrap_err();
 
@@ -1810,6 +1880,7 @@ pub mod tests {
             false,
             false,
             false,
+            None,
         )
         .unwrap_err();
     }

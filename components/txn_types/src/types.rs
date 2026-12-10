@@ -325,6 +325,21 @@ pub enum MutationType {
     Other,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MutationChecks {
+    pub assertion: Assertion,
+    pub expected: Option<(TimeStamp, bool)>,
+}
+
+impl From<Assertion> for MutationChecks {
+    fn from(assertion: Assertion) -> Self {
+        Self {
+            assertion,
+            expected: None,
+        }
+    }
+}
+
 /// A row mutation.
 ///
 /// It may also carry an `Assertion` field, which means it has such an
@@ -335,24 +350,24 @@ pub enum MutationType {
 #[derive(Clone)]
 pub enum Mutation {
     /// Put `Value` into `Key`, overwriting any existing value.
-    Put((Key, Value), Assertion),
+    Put((Key, Value), MutationChecks),
     /// Delete `Key`.
-    Delete(Key, Assertion),
+    Delete(Key, MutationChecks),
     /// Set a lock on `Key`.
-    Lock(Key, Assertion),
+    Lock(Key, MutationChecks),
     /// Set a shared lock on `Key`.
     ///
     /// This variant is only used by shared pessimistic locks so we can
     /// distinguish them from normal lock mutations.
-    SharedLock(Key, Assertion),
+    SharedLock(Key, MutationChecks),
     /// Put `Value` into `Key` if `Key` does not yet exist.
     ///
     /// Returns `kvrpcpb::KeyError::AlreadyExists` if the key already exists.
-    Insert((Key, Value), Assertion),
+    Insert((Key, Value), MutationChecks),
     /// Check `key` must be not exist.
     ///
     /// Returns `kvrpcpb::KeyError::AlreadyExists` if the key already exists.
-    CheckNotExists(Key, Assertion),
+    CheckNotExists(Key, MutationChecks),
 }
 
 impl HeapSize for Mutation {
@@ -381,26 +396,38 @@ impl Display for Mutation {
             Mutation::Put((key, _), assertion) => write!(
                 f,
                 "Put key:{:?} value:skipped assertion:{:?}",
-                key, assertion
+                key, assertion.assertion
             ),
             Mutation::Delete(key, assertion) => {
-                write!(f, "Delete key:{:?} assertion:{:?}", key, assertion)
+                write!(
+                    f,
+                    "Delete key:{:?} assertion:{:?}",
+                    key, assertion.assertion
+                )
             }
             Mutation::Lock(key, assertion) => {
-                write!(f, "Lock key:{:?} assertion:{:?}", key, assertion)
+                write!(f, "Lock key:{:?} assertion:{:?}", key, assertion.assertion)
             }
             Mutation::SharedLock(key, assertion) => {
-                write!(f, "SharedLock key:{:?} assertion:{:?}", key, assertion)
+                write!(
+                    f,
+                    "SharedLock key:{:?} assertion:{:?}",
+                    key, assertion.assertion
+                )
             }
             // TODO: find a proper way to print values, debug printing them in the log
             //       may result in large files.
             Mutation::Insert((key, _), assertion) => write!(
                 f,
                 "Put key:{:?} value:skipped assertion:{:?}",
-                key, assertion
+                key, assertion.assertion
             ),
             Mutation::CheckNotExists(key, assertion) => {
-                write!(f, "CheckNotExists key:{:?} assertion:{:?}", key, assertion)
+                write!(
+                    f,
+                    "CheckNotExists key:{:?} assertion:{:?}",
+                    key, assertion.assertion
+                )
             }
         }
     }
@@ -451,8 +478,8 @@ impl Mutation {
         matches!(self, Mutation::CheckNotExists(_, _))
     }
 
-    pub fn get_assertion(&self) -> Assertion {
-        *match self {
+    pub fn checks(&self) -> &MutationChecks {
+        match self {
             Mutation::Put(_, assertion) => assertion,
             Mutation::Delete(_, assertion) => assertion,
             Mutation::Lock(_, assertion) => assertion,
@@ -463,65 +490,70 @@ impl Mutation {
     }
 
     pub fn set_assertion(&mut self, assertion: Assertion) {
-        *match self {
+        match self {
             Mutation::Put(_, ref mut assertion) => assertion,
             Mutation::Delete(_, ref mut assertion) => assertion,
             Mutation::Lock(_, ref mut assertion) => assertion,
             Mutation::SharedLock(_, ref mut assertion) => assertion,
             Mutation::Insert(_, ref mut assertion) => assertion,
             Mutation::CheckNotExists(_, ref mut assertion) => assertion,
-        } = assertion;
+        }
+        .assertion = assertion;
     }
 
     /// Creates a Put mutation with none assertion.
     pub fn make_put(key: Key, value: Value) -> Self {
-        Mutation::Put((key, value), Assertion::None)
+        Mutation::Put((key, value), Assertion::None.into())
     }
 
     /// Creates a Delete mutation with none assertion.
     pub fn make_delete(key: Key) -> Self {
-        Mutation::Delete(key, Assertion::None)
+        Mutation::Delete(key, Assertion::None.into())
     }
 
     /// Creates a Lock mutation with none assertion.
     pub fn make_lock(key: Key) -> Self {
-        Mutation::Lock(key, Assertion::None)
+        Mutation::Lock(key, Assertion::None.into())
     }
 
     /// Creates a SharedLock mutation with none assertion.
     pub fn make_shared_lock(key: Key) -> Self {
-        Mutation::SharedLock(key, Assertion::None)
+        Mutation::SharedLock(key, Assertion::None.into())
     }
 
     /// Creates a Insert mutation with none assertion.
     pub fn make_insert(key: Key, value: Value) -> Self {
-        Mutation::Insert((key, value), Assertion::None)
+        Mutation::Insert((key, value), Assertion::None.into())
     }
 
     /// Creates a CheckNotExists mutation with none assertion.
     pub fn make_check_not_exists(key: Key) -> Self {
-        Mutation::CheckNotExists(key, Assertion::None)
+        Mutation::CheckNotExists(key, Assertion::None.into())
     }
 }
 
 impl From<kvrpcpb::Mutation> for Mutation {
     fn from(mut m: kvrpcpb::Mutation) -> Mutation {
+        let checks = MutationChecks {
+            assertion: m.get_assertion(),
+            expected: m.has_expected_row_version().then(|| {
+                let expected = m.get_expected_row_version();
+                (
+                    expected.get_commit_ts().into(),
+                    expected.get_skip_if_locked(),
+                )
+            }),
+        };
         match m.get_op() {
-            kvrpcpb::Op::Put => Mutation::Put(
-                (Key::from_raw(m.get_key()), m.take_value()),
-                m.get_assertion(),
-            ),
-            kvrpcpb::Op::Del => Mutation::Delete(Key::from_raw(m.get_key()), m.get_assertion()),
-            kvrpcpb::Op::Lock => Mutation::Lock(Key::from_raw(m.get_key()), m.get_assertion()),
-            kvrpcpb::Op::SharedLock => {
-                Mutation::SharedLock(Key::from_raw(m.get_key()), m.get_assertion())
+            kvrpcpb::Op::Put => Mutation::Put((Key::from_raw(m.get_key()), m.take_value()), checks),
+            kvrpcpb::Op::Del => Mutation::Delete(Key::from_raw(m.get_key()), checks),
+            kvrpcpb::Op::Lock => Mutation::Lock(Key::from_raw(m.get_key()), checks),
+            kvrpcpb::Op::SharedLock => Mutation::SharedLock(Key::from_raw(m.get_key()), checks),
+            kvrpcpb::Op::Insert => {
+                Mutation::Insert((Key::from_raw(m.get_key()), m.take_value()), checks)
             }
-            kvrpcpb::Op::Insert => Mutation::Insert(
-                (Key::from_raw(m.get_key()), m.take_value()),
-                m.get_assertion(),
-            ),
             kvrpcpb::Op::CheckNotExists => {
-                Mutation::CheckNotExists(Key::from_raw(m.get_key()), m.get_assertion())
+                Mutation::CheckNotExists(Key::from_raw(m.get_key()), checks)
             }
             _ => panic!("mismatch Op in prewrite mutations"),
         }
