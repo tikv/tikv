@@ -12,9 +12,10 @@ aliases:
     - zhangjinpeng87
   sig-critical-approvers-config-cdc:
     - likidu
-    - flowbehappy
+    - nongfushanquan
     - yudongusa
   sig-community-reviewers:
+    - 0xPoe
     - 3AceShowHand
     - 3pointer
     - CalvinNeo
@@ -25,13 +26,11 @@ aliases:
     - Leavrth
     - Mossaka
     - MrCroxx
-    - Rustin170506
     - Xuanwo
     - ethercflow
     - fredchenbj
     - gozssky
     - haojinming
-    - hbisheng
     - hhwyt
     - jayzhan211
     - jiadebin
@@ -44,6 +43,7 @@ aliases:
     - rleungx
     - tier-cap
     - wfxr
+    - winoros
     - wjhuang2016
     - wshwsh12
   sig-community-approvers:
@@ -69,6 +69,7 @@ aliases:
     - ekexium
     - gengliqi
     - glorv
+    - hbisheng
     - hicqu
     - hunterlxt
     - imtbkcat

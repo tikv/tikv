@@ -881,6 +881,25 @@ def Server() -> RowPanel:
     layout.row(
         [
             graph_panel(
+                title="Advertised Address Probe Failures",
+                description=(
+                    "The count of advertised address probe failures per TiKV instance, "
+                    "grouped by loopback, unresolved, and timeout reasons"
+                ),
+                targets=[
+                    target(
+                        expr=expr_simple(
+                            "tikv_server_advertise_addr_probe_failure_total"
+                        ),
+                        legend_format=r"{{instance}}-{{endpoint}}-{{reason}}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
                 title="Thread Pool Schedule Wait Duration" + OPTIONAL_QUANTILE_INPUT,
                 yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
                 targets=[
@@ -1077,6 +1096,10 @@ def gRPC() -> RowPanel:
                     ),
                 ],
             ),
+        ]
+    )
+    layout.row(
+        [
             graph_panel(
                 title=r"gRPC batch commands wait duration",
                 description=r"The 99.99% wait time of gRPC batch commands",
@@ -1089,6 +1112,18 @@ def gRPC() -> RowPanel:
                             is_optional_quantile=False,
                         ),
                         legend_format="P9999",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="gRPC resource group QPS",
+                description="The QPS of different resource groups of gRPC request",
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_grpc_resource_group_total", by_labels=["name"]
+                        ),
                         additional_groupby=True,
                     ),
                 ],
@@ -1207,22 +1242,6 @@ def gRPC() -> RowPanel:
                         expr=expr_sum_rate(
                             "tikv_grpc_request_source_duration_vec",
                             by_labels=["source"],
-                        ),
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            graph_panel(
-                title="gRPC resource group QPS",
-                description="The QPS of different resource groups of gRPC request",
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_grpc_resource_group_total", by_labels=["name"]
                         ),
                         additional_groupby=True,
                     ),
@@ -2450,6 +2469,24 @@ def RaftProcess() -> RowPanel:
                             "tikv_batch_system_fsm_reschedule_total",
                             by_labels=["type"],
                         ),
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Raft poller busy",
+                description="Busy threads in each raft poller pool (100% = one thread fully busy). Counts time a poller holds an FSM, including off-CPU time such as raft-engine syncs, so it can be high while raftstore CPU is low. A pool near its thread count has no spare capacity.",
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_batch_system_poller_busy_seconds_total",
+                            by_labels=["instance", "type", "priority"],
+                        ),
+                        legend_format="{{type}}-{{priority}}-{{instance}}",
                     ),
                 ],
             ),
@@ -10901,6 +10938,179 @@ def LoadShedding() -> RowPanel:
                     ),
                 ],
             ),
+            graph_panel(
+                title="Read Pool Rejections",
+                description="Read pool admission outcomes. `busy-threshold` is the client's own gate, sent as `busy_threshold_ms` from TiDB's `tidb_load_based_replica_read_threshold`: TiKV answers ServerIsBusy with its estimated wait and the client retries the read on an idle follower, so a high rate here is a redirect signal, not an error rate. `pool-full` is the queue capacity gate and has no such fallback -- the client sees a retry against the same leader. `busy-threshold-skipped` is neither: it counts requests that bypassed the estimated-wait gate because resource control owns the read queue for them, so it should rise as the other two fall.",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_unified_read_pool_busy_threshold_rejected_total",
+                            by_labels=["resource_group"],
+                        ).extra(" > 0"),
+                        legend_format="busy-threshold-{{resource_group}}",
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_unified_read_pool_full_rejected_total",
+                            by_labels=["resource_group"],
+                        ).extra(" > 0"),
+                        legend_format="pool-full-{{resource_group}}",
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_unified_read_pool_busy_threshold_skipped_total",
+                            by_labels=["resource_group"],
+                        ).extra(" > 0"),
+                        legend_format="busy-threshold-skipped-{{resource_group}}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    # Row 5: Noisy tenant demotion to the low-priority store pool
+    layout.row(
+        [
+            graph_panel(
+                title="Noisy Groups and Tables",
+                description="Resource groups blamed for the overload, and TiDB tables whose regions are demoted to the low-priority store pool.",
+                targets=[
+                    target(
+                        expr=expr_sum("tikv_resource_control_noisy_groups"),
+                        legend_format="groups-{{instance}}",
+                    ),
+                    target(
+                        expr=expr_sum("tikv_resource_control_noisy_tables"),
+                        legend_format="tables-{{instance}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Noisy Table Marks",
+                description="Outcome of attributing each raft proposal to a noisy table. Only `marked` demotes a table.",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_raftstore_noisy_table_marks_total",
+                            by_labels=["reason"],
+                        ).extra(" > 0"),
+                        legend_format="{{reason}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Region Pool Moves",
+                description="Raft FSMs moved between store poller pools by noisy-tenant demotion, by destination pool.",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_raftstore_noisy_region_demotions_total",
+                            by_labels=["to"],
+                        ).extra(" > 0"),
+                        legend_format="to-{{to}}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Store Pool Messages",
+                description="Peer messages handled per store poller pool.",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_raftstore_store_pool_msgs_total",
+                            by_labels=["instance", "pool"],
+                        ),
+                        legend_format="{{pool}}-{{instance}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Store Poller Busy",
+                description="Busy threads in each store poller pool (100% = one thread fully busy), including off-CPU time.",
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_batch_system_poller_busy_seconds_total",
+                            label_selectors=['type="store"'],
+                            by_labels=["instance", "priority"],
+                        ),
+                        legend_format="{{priority}}-{{instance}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Store Schedule Wait by Pool",
+                description="p99 time a store FSM waits to be polled, by pool. Demotion should keep the normal pool's wait low.",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_batch_system_fsm_schedule_wait_seconds",
+                            label_selectors=['type="store"'],
+                            by_labels=["instance", "priority"],
+                        ),
+                        legend_format="{{priority}}-{{instance}}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    return layout.row_panel
+
+
+def ResourceGroups() -> RowPanel:
+    layout = Layout(title="Resource Groups")
+    # Request volume first, then latency at each point the request path
+    # attributes work to a group. Only the 99.99% series is shown: with one
+    # series per group, four per group made the panels unreadable. The others
+    # are hidden rather than removed, so they can be switched back on.
+    layout.row(
+        [
+            graph_panel(
+                title="gRPC resource group QPS",
+                description='The QPS of different resource groups of gRPC request. Grouped by `resource_group` rather than the `name` label, which carries the same value and is marked for deprecation. Note this is the one per-group series whose label is not passed through `ResourceGroupManager::bounded_group_name`, so an unconfigured name reaching it appears verbatim rather than collapsing to "default".',
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_grpc_resource_group_total",
+                            by_labels=["resource_group"],
+                        ),
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel_histogram_quantiles(
+                title="gRPC Message Duration by Resource Group",
+                description="End-to-end duration of gRPC requests, attributed to the resource group named on the request. Carries no `type` breakdown on purpose: crossing 72 request types with an unbounded group name would cost ~1.1M series for no diagnostic gain, so use the per-type panels in the gRPC row to identify a slow request kind and this one to find out whose it was.",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                metric="tikv_grpc_msg_duration_seconds_by_group",
+                by_labels=["resource_group"],
+                hide_avg=True,
+                hide_count=True,
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel_histogram_quantiles(
+                title="Coprocessor Request Wait Duration by Resource Group",
+                description="Time a coprocessor request spent waiting rather than running, split by what it waited on: `all` is read pool scheduling, `snapshot` is snapshot acquisition. Throttling a noisy group shows up here first, and separating the two is the reason this metric keeps its `type` label.",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                metric="tikv_coprocessor_request_wait_seconds_by_group",
+                by_labels=["resource_group", "type"],
+                hide_avg=True,
+                hide_count=True,
+            ),
         ]
     )
     return layout.row_panel
@@ -11042,6 +11252,7 @@ dashboard = Dashboard(
         # Infrequently Used
         ResourceControl(),
         LoadShedding(),
+        ResourceGroups(),
         StatusServer(),
         Encryption(),
         TTL(),
