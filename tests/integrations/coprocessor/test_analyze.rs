@@ -454,7 +454,7 @@ fn test_analyze_sampling_blocks() {
 
     // Returns the count and the NDV sample count of the response.
     let analyze = |ndv_rate: f64, isolation_level: IsolationLevel, ranges: Vec<KeyRange>| {
-        let mut req = new_analyze_sampling_req(&product, 1, 0, 0.0);
+        let mut req = new_analyze_sampling_req(&product, 1, 0, ndv_rate);
         let mut analyze_req: AnalyzeReq = protobuf::parse_from_bytes(req.get_data()).unwrap();
         analyze_req.mut_col_req().set_ndv_rate(ndv_rate);
         analyze_req.mut_col_req().set_sketch_size(1000);
@@ -471,6 +471,10 @@ fn test_analyze_sampling_blocks() {
             collector.get_fm_sketch()[0].get_hashset().len(),
             selected as usize
         );
+        // The sample rate is the NDV rate, so the histogram keeps every
+        // selected row. With a block sample, this needs one flag for each
+        // served row.
+        assert_eq!(collector.get_samples().len(), selected as usize);
         (collector.get_count(), selected)
     };
 

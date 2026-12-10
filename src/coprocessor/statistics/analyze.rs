@@ -48,7 +48,10 @@ pub(crate) struct RowSampleBuilder<S: Snapshot, F: KvFormat> {
 
     max_sample_size: usize,
     max_fm_sketch_size: usize,
-    sample_rate: f64,
+    histogram_rate: f64,
+    /// Set for a block sample with the Bernoulli collector, see
+    /// `AnalyzeStorage::histogram_flags`.
+    histogram_flags: Option<Vec<bool>>,
     ndv_rate: Option<f64>,
     columns_info: Vec<tipb::ColumnInfo>,
     column_groups: Vec<tipb::AnalyzeColumnGroup>,
@@ -104,6 +107,22 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
             }
             None => (AnalyzeStorage::Scan(storage), ndv_rate, None),
         };
+        let ndv_rate = block_spacing.map(|s| 1.0 / s as f64).or(ndv_rate);
+        // The histogram is sampled from the rows kept for NDV, so the total
+        // chance of a row is the product of the two rates:
+        //     ndv_rate * (sample_rate / ndv_rate) = sample_rate
+        // TiDB sends `sample_rate <= ndv_rate`.
+        let histogram_rate = req.get_sample_rate() / ndv_rate.unwrap_or(1.0);
+        let max_sample_size = req.get_sample_size() as usize;
+        // Only the Bernoulli collector samples the histogram at a rate, see
+        // `new_collector`. The reservoir collector of a block sample still
+        // draws a weight per row. The flags are drawn before the executor
+        // takes the storage, while no row is served yet.
+        let histogram_flags = if max_sample_size == 0 {
+            storage.histogram_flags(histogram_rate)
+        } else {
+            None
+        };
         let mut table_scanner = BatchTableScanExecutor::new(
             storage,
             Arc::new(EvalConfig::default()),
@@ -121,10 +140,11 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
             data: table_scanner,
             block_spacing,
             accumulated_storage_stats,
-            max_sample_size: req.get_sample_size() as usize,
+            max_sample_size,
             max_fm_sketch_size: req.get_sketch_size() as usize,
-            sample_rate: req.get_sample_rate(),
-            ndv_rate: block_spacing.map(|s| 1.0 / s as f64).or(ndv_rate),
+            histogram_rate,
+            histogram_flags,
+            ndv_rate,
             columns_info,
             column_groups: req.take_column_groups().into(),
             quota_limiter,
@@ -141,16 +161,13 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
                 target_count,
             ))
         } else {
-            // The histogram is sampled from the rows kept for NDV, so the
-            // total chance of a row is the product of the two rates:
-            //     ndv_rate * (sample_rate / ndv_rate) = sample_rate
-            // TiDB sends `sample_rate <= ndv_rate`.
-            let histogram_rate = self.sample_rate / self.ndv_rate.unwrap_or(1.0);
-            Box::new(BernoulliRowSampleCollector::new(
-                histogram_rate,
+            let mut bernoulli = BernoulliRowSampleCollector::new(
+                self.histogram_rate,
                 self.max_fm_sketch_size,
                 target_count,
-            ))
+            );
+            bernoulli.keep_flags = self.histogram_flags.take().map(Vec::into_iter);
+            Box::new(bernoulli)
         };
         if self.ndv_rate.is_some() {
             let base = collector.mut_base();
@@ -277,6 +294,15 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
             sample.add_read_bytes(read_size);
             consume_quota(&self.quota_limiter, sample).await;
         }
+        // Each collected row takes one flag. A flag left over means that a
+        // sampled row was not collected, so the rows after it took the flags
+        // of other rows.
+        debug_assert!(
+            (&*collector as &dyn Any)
+                .downcast_ref::<BernoulliRowSampleCollector>()
+                .and_then(|c| c.keep_flags.as_ref())
+                .is_none_or(|flags| flags.as_slice().is_empty())
+        );
         if let Some(spacing) = self.block_spacing {
             // The rows of a block sample are 1 / spacing of the visible rows
             // on average.
@@ -542,6 +568,9 @@ struct BernoulliRowSampleCollector {
     base: BaseRowSampleCollector,
     samples: Vec<Vec<Vec<u8>>>,
     sample_rate: f64,
+    /// One flag per row to collect, which decides the row instead of a coin,
+    /// see `AnalyzeStorage::histogram_flags`.
+    keep_flags: Option<std::vec::IntoIter<bool>>,
 }
 
 impl BernoulliRowSampleCollector {
@@ -554,6 +583,7 @@ impl BernoulliRowSampleCollector {
             base: BaseRowSampleCollector::new(max_fm_sketch_size, col_and_group_len),
             samples: Vec::new(),
             sample_rate,
+            keep_flags: None,
         }
     }
 
@@ -571,6 +601,7 @@ impl Default for BernoulliRowSampleCollector {
             base: Default::default(),
             samples: Vec::new(),
             sample_rate: 0.0,
+            keep_flags: None,
         }
     }
 }
@@ -619,8 +650,11 @@ impl RowSampleCollector for BernoulliRowSampleCollector {
         self.sampling(columns_val);
     }
     fn sampling(&mut self, data: &[Vec<u8>]) {
-        let cur_rng = self.base.rng.gen_range(0.0, 1.0);
-        if cur_rng >= self.sample_rate {
+        let keep = match &mut self.keep_flags {
+            Some(flags) => flags.next().unwrap_or(false),
+            None => self.base.rng.gen_range(0.0, 1.0) < self.sample_rate,
+        };
+        if !keep {
             return;
         }
         let sample = data.to_vec();
