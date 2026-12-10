@@ -26,7 +26,7 @@ use tikv_util::{
 use tipb::{self, AnalyzeColumnsReq};
 
 use super::{
-    block_sample::{AnalyzeStorage, sample_blocks},
+    block_sample::{AnalyzeStorage, max_stratum_rows, sample_blocks},
     cmsketch::CmSketch,
     fmsketch::FmSketch,
     histogram::Histogram,
@@ -90,7 +90,14 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
                 let mut sample = quota_limiter.new_sample(false);
                 let sampled = {
                     let _guard = sample.observe_cpu();
-                    sample_blocks(&storage, &ranges, rate, &mut accumulated_storage_stats)?
+                    let max_rows = max_stratum_rows(&req);
+                    sample_blocks(
+                        &storage,
+                        &ranges,
+                        rate,
+                        max_rows,
+                        &mut accumulated_storage_stats,
+                    )?
                 };
                 sample.add_iops(report_storage_reads(&accumulated_storage_stats));
                 sample.add_read_bytes(accumulated_storage_stats.processed_size);

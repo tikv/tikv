@@ -5,11 +5,12 @@
 //!
 //! When a request sets `ndv_rate < 1` and block sampling is on, the write CF
 //! blocks are read with probability `1 / spacing`, where `spacing` is
-//! `1 / ndv_rate` rounded down, and only the visible rows of the read blocks
-//! are analyzed. Each visible row is analyzed with probability
-//! `1 / spacing`, as with row sampling at that rate, but the blocks that are
-//! not selected are not read. A histogram sampled at a rate keeps a fixed
-//! number of rows of each block, see `systematic_flags`.
+//! `1 / ndv_rate` rounded down, or less for dense blocks, see
+//! `max_stratum_rows`. Only the visible rows of the read blocks are analyzed.
+//! Each visible row is analyzed with probability `1 / spacing`, as with row
+//! sampling at that rate, but the blocks that are not selected are not read.
+//! A histogram sampled at a rate keeps a fixed number of rows of each block,
+//! see `systematic_flags`.
 
 use std::mem;
 
@@ -20,6 +21,7 @@ use tidb_query_common::storage::{
     IntervalRange, OwnedKvPairEntry, PointRange, Result as QeResult, Storage,
 };
 use tikv_alloc::trace::TraceEvent;
+use tipb::AnalyzeColumnsReq;
 use txn_types::Key;
 
 use crate::{
@@ -51,19 +53,31 @@ pub(crate) struct SampledRows {
 }
 
 /// Samples the rows of `ranges` from the write CF blocks with a probability
-/// of about `ndv_rate`, and adds the reads to `statistics`. Returns `None` if
-/// the rate is too high for block sampling to pay off, or if the store
-/// cannot sample.
+/// of at least `ndv_rate`, so that a stratum of `spacing` blocks holds at most
+/// `max_stratum_rows` rows, and adds the reads to `statistics`. Returns
+/// `None` if the rate is too high for block sampling to pay off, or if the
+/// store cannot sample.
 pub(crate) fn sample_blocks<S: Snapshot>(
     storage: &TikvStorage<SnapshotStore<S>>,
     ranges: &[KeyRange],
     ndv_rate: f64,
+    max_stratum_rows: Option<f64>,
     statistics: &mut Statistics,
 ) -> Result<Option<SampledRows>> {
     // Round the spacing down, so that the blocks read are never fewer than
     // `ndv_rate` asks for. A rate below 1 / u64::MAX saturates the spacing at
     // u64::MAX.
-    let spacing = (1.0 / ndv_rate).floor() as u64;
+    let mut spacing = (1.0 / ndv_rate).floor() as u64;
+    if let Some(max_rows) = max_stratum_rows {
+        let mut rows_per_block = 0.0_f64;
+        for range in ranges {
+            let start = Key::from_raw(range.get_start());
+            let end = Key::from_raw(range.get_end());
+            let rows = storage.store().write_cf_rows_per_block(&start, &end)?;
+            rows_per_block = rows_per_block.max(rows);
+        }
+        spacing = stratum_size(spacing, max_rows, rows_per_block);
+    }
     // A spacing of 1 reads every block, probes every row and keeps the whole
     // region in memory, which costs more than the scan.
     if spacing < 2 {
@@ -119,6 +133,36 @@ pub(crate) fn sample_blocks<S: Snapshot>(
         scanned_bytes: 0,
         memory,
     }))
+}
+
+/// Returns the most rows that a stratum of a block sample may hold for the
+/// histogram of `req`, or `None` if `req` samples no histogram at a rate.
+///
+/// A sampled block of `n` rows keeps `sample_rate * spacing * n` histogram
+/// rows on average, see `systematic_flags`. When values follow the key order,
+/// the rows of one block are alike, and TiDB takes two samples of one value
+/// for a frequent value: a TopN value, or repeats of a bucket bound. A scan
+/// keeps each row by a coin of its own, so two samples from one block are as
+/// rare as from any two rows. A block keeps at most one row when
+/// `sample_rate * spacing * n <= 1`, that is when a stratum holds at most
+/// `1 / sample_rate` rows. The engine knows only the average rows per block
+/// of an SST file, and its blocks are denser where its rows are shorter, so
+/// the bound is half of that: blocks up to twice as dense as their file still
+/// keep one row at most.
+pub(crate) fn max_stratum_rows(req: &AnalyzeColumnsReq) -> Option<f64> {
+    let rate = req.get_sample_rate();
+    (req.get_sample_size() == 0 && rate > 0.0).then(|| 0.5 / rate)
+}
+
+/// Returns the largest spacing up to `max_spacing` whose strata hold at most
+/// `max_rows` rows, in files of `rows_per_block` rows per block, but at least
+/// 1.
+fn stratum_size(max_spacing: u64, max_rows: f64, rows_per_block: f64) -> u64 {
+    if rows_per_block <= 0.0 {
+        return max_spacing;
+    }
+    // `as` saturates, and takes NaN to 0.
+    ((max_rows / rows_per_block) as u64).clamp(1, max_spacing.max(1))
 }
 
 impl SampledRows {
@@ -361,6 +405,29 @@ mod tests {
                 assert!((freq - rate).abs() < bound, "{:?}", (rate, row, freq));
             }
         }
+    }
+
+    #[test]
+    fn test_stratum_size() {
+        // 1e9 rows of 683 rows per block at the sample rate 1.1e-4: half of
+        // the 1 / 1.1e-4 rows that a stratum may hold is 6.66 blocks.
+        assert_eq!(stratum_size(20, 0.5 / 1.1e-4, 683.0), 6);
+        // Never above the spacing of the NDV rate, and at least 1.
+        assert_eq!(stratum_size(20, 0.5 / 1.1e-6, 683.0), 20);
+        assert_eq!(stratum_size(20, 0.5 / 1.1e-3, 683.0), 1);
+        // A range without files keeps its spacing.
+        assert_eq!(stratum_size(20, 100.0, 0.0), 20);
+    }
+
+    #[test]
+    fn test_max_stratum_rows() {
+        let mut req = AnalyzeColumnsReq::default();
+        req.set_sample_size(10_000);
+        // The histogram of a reservoir sample has no rate.
+        assert_eq!(max_stratum_rows(&req), None);
+        req.set_sample_size(0);
+        req.set_sample_rate(1.1e-4);
+        assert_eq!(max_stratum_rows(&req), Some(0.5 / 1.1e-4));
     }
 
     #[test]
