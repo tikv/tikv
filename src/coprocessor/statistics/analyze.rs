@@ -21,7 +21,7 @@ use tidb_query_expr::BATCH_MAX_SIZE;
 use tikv_alloc::trace::TraceEvent;
 use tikv_util::{
     metrics::{NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC, ThrottleType},
-    quota_limiter::QuotaLimiter,
+    quota_limiter::{QuotaLimiter, Sample},
 };
 use tipb::{self, AnalyzeColumnsReq};
 
@@ -169,25 +169,9 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
                 // thread and pollute it, so we use the Scanner's statistics instead.
                 let mut batch_stats = Statistics::default();
                 self.data.collect_storage_stats(&mut batch_stats);
-                let batch_iops = batch_stats.data.block_read_count
-                    + batch_stats.lock.block_read_count
-                    + batch_stats.write.block_read_count;
-                let batch_total_ops = batch_stats.data.total_op_count()
-                    + batch_stats.lock.total_op_count()
-                    + batch_stats.write.total_op_count();
-                sample.add_iops(batch_iops);
+                sample.add_iops(report_storage_reads(&batch_stats));
                 self.accumulated_storage_stats.add(&batch_stats);
 
-                metrics::ANALYZE_METRICS_STATIC
-                    .get(metrics::AnalyzeMetricKind::read_iops)
-                    .inc_by(batch_iops as u64);
-                metrics::ANALYZE_METRICS_STATIC
-                    .get(metrics::AnalyzeMetricKind::read_total_op_count)
-                    .inc_by(batch_total_ops as u64);
-                if batch_total_ops > 0 {
-                    metrics::ANALYZE_IOPS_PER_TOTAL_OP_HISTOGRAM
-                        .observe(batch_iops as f64 / batch_total_ops as f64);
-                }
                 metrics::ANALYZE_METRICS_STATIC
                     .get(metrics::AnalyzeMetricKind::next_batch_count)
                     .inc();
@@ -255,19 +239,7 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
                 read_size = self.data.peek_scanned_bytes_sum() - scanned_bytes_before;
             }
             sample.add_read_bytes(read_size);
-            // Don't let analyze bandwidth limit the quota limiter, this is already limited
-            // in rate limiter.
-            let quota_delay = {
-                // Use background limiters for both manual and auto analyze so that iops_limiter
-                // applies to manual analyze as well.
-                self.quota_limiter.consume_sample(sample, false).await
-            };
-
-            if !quota_delay.is_zero() {
-                NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
-                    .get(ThrottleType::analyze_full_sampling)
-                    .inc_by(quota_delay.as_micros() as u64);
-            }
+            consume_quota(&self.quota_limiter, sample).await;
         }
         for i in 0..self.column_groups.len() {
             let offsets = self.column_groups[i].get_column_offsets();
@@ -288,6 +260,38 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
                 collector.mut_base().total_sizes[col_pos];
         }
         Ok(AnalyzeSamplingResult::new(collector))
+    }
+}
+
+/// Reports the storage reads in `stats` to the ANALYZE metrics. Returns the
+/// RocksDB block reads, which approximate the disk IOPS.
+fn report_storage_reads(stats: &Statistics) -> usize {
+    let iops =
+        stats.data.block_read_count + stats.lock.block_read_count + stats.write.block_read_count;
+    let total_ops =
+        stats.data.total_op_count() + stats.lock.total_op_count() + stats.write.total_op_count();
+    metrics::ANALYZE_METRICS_STATIC
+        .get(metrics::AnalyzeMetricKind::read_iops)
+        .inc_by(iops as u64);
+    metrics::ANALYZE_METRICS_STATIC
+        .get(metrics::AnalyzeMetricKind::read_total_op_count)
+        .inc_by(total_ops as u64);
+    if total_ops > 0 {
+        metrics::ANALYZE_IOPS_PER_TOTAL_OP_HISTOGRAM.observe(iops as f64 / total_ops as f64);
+    }
+    iops
+}
+
+async fn consume_quota(quota_limiter: &QuotaLimiter, sample: Sample) {
+    // Don't let analyze bandwidth limit the quota limiter, this is already
+    // limited in rate limiter.
+    // Use background limiters for both manual and auto analyze so that
+    // iops_limiter applies to manual analyze as well.
+    let quota_delay = quota_limiter.consume_sample(sample, false).await;
+    if !quota_delay.is_zero() {
+        NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
+            .get(ThrottleType::analyze_full_sampling)
+            .inc_by(quota_delay.as_micros() as u64);
     }
 }
 
