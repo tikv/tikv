@@ -269,6 +269,7 @@ impl AcquirePessimisticLock {
         record_network_out_bytes(res.as_ref().map_or(0, |v| v.estimate_resp_size()));
         let pr = ProcessResult::PessimisticLockRes { res };
 
+        let response_policy = pessimistic_lock_response_policy(&modifies);
         let to_be_write = make_write_data(modifies, old_values);
 
         Ok(WriteResult {
@@ -280,9 +281,20 @@ impl AcquirePessimisticLock {
             released_locks: ReleasedLocks::new(),
             new_acquired_locks,
             lock_guards: vec![],
-            response_policy: ResponsePolicy::OnProposed,
+            response_policy,
             known_txn_status: vec![],
         })
+    }
+}
+
+fn pessimistic_lock_response_policy(modifies: &[Modify]) -> ResponsePolicy {
+    if modifies
+        .iter()
+        .all(|m| matches!(m, Modify::PessimisticLock(..)))
+    {
+        ResponsePolicy::OnProposed
+    } else {
+        ResponsePolicy::OnApplied
     }
 }
 

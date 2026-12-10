@@ -1698,11 +1698,13 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             return None;
         }
 
+        // Only pure pessimistic-lock writes can enter the in-memory table.
         if matches!(
             tag,
             CommandKind::acquire_pessimistic_lock | CommandKind::acquire_pessimistic_lock_resumed
         ) && txn_scheduler.pessimistic_lock_mode() == PessimisticLockMode::InMemory
             && !is_shared_lock_cmd
+            && matches!(response_policy, ResponsePolicy::OnProposed)
             && txn_scheduler.try_write_in_memory_pessimistic_locks(
                 txn_ext.as_deref(),
                 &mut to_be_write,
@@ -1879,7 +1881,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                         .modifies
                         .iter()
                         .filter_map(|write| match write {
-                            Modify::Put(CF_LOCK, key, ..) | Modify::Delete(CF_LOCK, key) => {
+                            Modify::Put(CF_LOCK, key, ..) | Modify::Delete(CF_LOCK, key) | Modify::PessimisticLock(key, _) => {
                                 locks.get_mut(key).map(|(_, deleted)| {
                                     *deleted = true;
                                     key.to_owned()
@@ -1995,7 +1997,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                         final_pr,
                         res,
                         lock_guards,
-                        pipelined,
+                        WriteEvent::subscribed_proposed(subscribed),
                         is_async_apply_prewrite,
                         new_acquired_locks,
                         released_lock_keys,
@@ -2063,13 +2065,14 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         };
         let tracker_token = task.tracker_token();
         let mut task_meta_data = TaskMetadata::from_ctx(task.cmd().resource_control_ctx());
-        let pipelined = task.cmd().can_be_pipelined()
-            && self.pessimistic_lock_mode() == PessimisticLockMode::Pipelined;
         let is_shared_lock_cmd = if let Command::AcquirePessimisticLock(ref cmd) = task.cmd() {
-            cmd.keys.iter().any(|k| k.2)
+            cmd.is_shared_lock_upgrade || cmd.keys.iter().any(|k| k.2)
         } else {
             false
         };
+        let pipelined = task.cmd().can_be_pipelined()
+            && self.pessimistic_lock_mode() == PessimisticLockMode::Pipelined
+            && !is_shared_lock_cmd;
         let txn_ext = snapshot.ext().get_txn_ext().cloned();
         let deadline = task.cmd().deadline();
         let write_bytes = task.cmd().write_bytes() as u64;
@@ -3052,7 +3055,7 @@ mod tests {
             ReleasedLocks::new(),
             vec![],
             vec![],
-            ResponsePolicy::OnProposed,
+            ResponsePolicy::OnApplied,
             vec![],
         );
         let mut sched_details = SchedulerDetails::new(TrackerToken::default());
@@ -3078,6 +3081,10 @@ mod tests {
         )
         .expect("shared lock update should be persisted");
 
+        assert!(matches!(
+            result.0.response_policy,
+            ResponsePolicy::OnApplied
+        ));
         assert!(txn_ext.pessimistic_locks.read().is_empty());
         engine
             .write(&Context::default(), result.0.to_be_write)
