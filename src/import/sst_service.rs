@@ -897,20 +897,6 @@ impl<E: Engine> ImportSst for ImportSstService<E> {
         IMPORT_RPC_COUNT.with_label_values(&[label]).inc();
         let timer = Instant::now_coarse();
 
-        // download method only handles single file downloads
-        // Check that this is indeed a single-file request
-        if !req.get_ssts().is_empty() {
-            let error = sst_importer::Error::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "download method only accepts single-file requests, use batch_download for multi-file requests",
-            ));
-            let mut resp = DownloadResponse::default();
-            resp.set_error(error.into());
-            let _ = sink
-                .success(resp)
-                .map_err(|e| warn!("send rpc response"; "err" => %e));
-            return;
-        }
         let importer = Arc::clone(&self.importer);
         let limiter = self.limiter.clone();
         let tablets = self.tablets.clone();
@@ -930,6 +916,15 @@ impl<E: Engine> ImportSst for ImportSstService<E> {
             sst_importer::metrics::IMPORTER_DOWNLOAD_DURATION
                 .with_label_values(&["queue"])
                 .observe(start.saturating_elapsed().as_secs_f64());
+            if !req.get_ssts().is_empty() {
+                let error = sst_importer::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "download method only accepts single-file requests, use batch_download for multi-file requests",
+                ));
+                let mut resp = DownloadResponse::default();
+                resp.set_error(error.into());
+                return crate::send_rpc_response!(Ok(resp), sink, label, timer);
+            }
             if get_disk_status(0) != DiskUsage::Normal {
                 let mut resp = DownloadResponse::default();
                 resp.set_error(Error::DiskSpaceNotEnough.into());
@@ -1005,20 +1000,6 @@ impl<E: Engine> ImportSst for ImportSstService<E> {
         IMPORT_RPC_COUNT.with_label_values(&[label]).inc();
         let timer = Instant::now_coarse();
 
-        // batch_download specifically handles multi-file downloads
-        // Check that this is indeed a multi-file request
-        if req.get_ssts().is_empty() {
-            let error = sst_importer::Error::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "batch_download method only accepts multi-file requests, use download for single-file requests",
-            ));
-            let mut resp = DownloadResponse::default();
-            resp.set_error(error.into());
-            let _ = sink
-                .success(resp)
-                .map_err(|e| warn!("send rpc response"; "err" => %e));
-            return;
-        }
         let importer = Arc::clone(&self.importer);
         let limiter = self.limiter.clone();
         let tablets = self.tablets.clone();
@@ -1038,6 +1019,15 @@ impl<E: Engine> ImportSst for ImportSstService<E> {
             sst_importer::metrics::IMPORTER_DOWNLOAD_DURATION
                 .with_label_values(&["queue"])
                 .observe(start.saturating_elapsed().as_secs_f64());
+            if req.get_ssts().is_empty() {
+                let error = sst_importer::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "batch_download method only accepts multi-file requests, use download for single-file requests",
+                ));
+                let mut resp = DownloadResponse::default();
+                resp.set_error(error.into());
+                return crate::send_rpc_response!(Ok(resp), sink, label, timer);
+            }
             if get_disk_status(0) != DiskUsage::Normal {
                 let mut resp = DownloadResponse::default();
                 resp.set_error(Error::DiskSpaceNotEnough.into());
@@ -1131,18 +1121,6 @@ impl<E: Engine> ImportSst for ImportSstService<E> {
         IMPORT_RPC_COUNT.with_label_values(&[label]).inc();
         let timer = Instant::now_coarse();
 
-        if req.get_ssts().is_empty() {
-            let error = sst_importer::Error::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "batch_download_latest_mvcc only accepts multi-file requests",
-            ));
-            let mut resp = DownloadResponse::default();
-            resp.set_error(error.into());
-            let _ = sink
-                .success(resp)
-                .map_err(|e| warn!("send rpc response"; "err" => %e));
-            return;
-        }
         let importer = Arc::clone(&self.importer);
         let limiter = self.limiter.clone();
         let tablets = self.tablets.clone();
@@ -1161,6 +1139,15 @@ impl<E: Engine> ImportSst for ImportSstService<E> {
             sst_importer::metrics::IMPORTER_DOWNLOAD_DURATION
                 .with_label_values(&["queue"])
                 .observe(start.saturating_elapsed().as_secs_f64());
+            if req.get_ssts().is_empty() || req.get_is_raw_kv() {
+                let error = sst_importer::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "batch_download_latest_mvcc requires a multi-file request with is_raw_kv=false",
+                ));
+                let mut resp = DownloadResponse::default();
+                resp.set_error(error.into());
+                return crate::send_rpc_response!(Ok(resp), sink, label, timer);
+            }
             if get_disk_status(0) != DiskUsage::Normal {
                 let mut resp = DownloadResponse::default();
                 resp.set_error(Error::DiskSpaceNotEnough.into());

@@ -1,6 +1,6 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 use std::{
-    cmp::Ordering,
+    cmp::{Ordering, Reverse},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -157,7 +157,7 @@ impl<DB> SubcompactionExec<DB> {
         let wb = WriteRef::parse(&b.value).expect("record b isn't a valid write");
 
         let sanity_check = |wa: &WriteRef<'_>, wb: &WriteRef<'_>| {
-            if wa.write_type == wb.write_type {
+            if wa.write_type == wb.write_type && wa.write_type != WriteType::Lock {
                 assert_eq!(wa.start_ts, wb.start_ts);
             }
             // This cannot be applied to `Rollback` because `protected` was encoded to
@@ -166,22 +166,62 @@ impl<DB> SubcompactionExec<DB> {
                 assert_eq!(wa.short_value, wb.short_value);
             }
         };
-        // partial ordering of two conflicting records.
+        // All examples use the write CF key k@100. Greater keeps wa, Less keeps wb.
         let partial_cmp = |wa: &WriteRef<'_>, wb: &WriteRef<'_>| {
             use WriteType::*;
             match (wa.write_type, wb.write_type) {
-                // Rollback -> Collapsed with Put happens.
-                // Should keep the Put.
-                (Put, Rollback | Put) if wa.has_overlapped_rollback => Some(Ordering::Greater),
-                (Rollback | Put, Put) if wb.has_overlapped_rollback => Some(Ordering::Less),
+                // An async commit at 100 can overwrite a rollback with start_ts 100.
+                // With Rollback on the left and the committed Put on the right, keep the Put.
+                (Rollback, Put | Delete | Lock) => Some(Ordering::Less),
+                // Source GC can remove the Put before a late cleanup writes a protected
+                // Rollback at 100. Keep the Put on the left even if it has no rollback flag.
+                (Put | Delete | Lock, Rollback) => Some(Ordering::Greater),
+                // A Lock carries no row value. Keep the Put or Delete for PiTR.
+                (Lock, Put | Delete) => Some(Ordering::Less),
+                (Put | Delete, Lock) => Some(Ordering::Greater),
+                (Lock, Lock) => {
+                    // Keep the rollback marker if present. For last_change, prefer the
+                    // newest pointer, then the shorter distance. At ts 0 this ranks
+                    // Unknown (distance 0) above NotExist (distance 1) after source GC.
+                    let rank = |w: &WriteRef<'_>| {
+                        let (ts, distance) = w.last_change.to_parts();
+                        (w.has_overlapped_rollback, ts, Reverse(distance))
+                    };
+                    // Break remaining metadata ties by bytes for a stable choice.
+                    Some(rank(wa).cmp(&rank(wb)).then_with(|| a.value.cmp(&b.value)))
+                }
+                // A protected rollback can rewrite an existing Delete at 100. Of the two
+                // copies of that Delete, keep the one with has_overlapped_rollback set.
+                (a, b)
+                    if a == b
+                        && a != Rollback
+                        && wa.has_overlapped_rollback != wb.has_overlapped_rollback =>
+                {
+                    Some(wa.has_overlapped_rollback.cmp(&wb.has_overlapped_rollback))
+                }
+                // Cleanup after a retried commit can see a different next version.
+                // Keep the copy with the longest visibility. None and Some(0) have
+                // no cutoff, so prefer the explicit zero when choosing between them.
+                (Put, Put) | (Delete, Delete)
+                    if wa.has_overlapped_rollback
+                        && wb.has_overlapped_rollback
+                        && wa.gc_fence != wb.gc_fence
+                        && wa.last_change == wb.last_change
+                        && wa.txn_source == wb.txn_source =>
+                {
+                    let rank =
+                        |w: &WriteRef<'_>| (w.gc_fence.is_none_or(|ts| ts.is_zero()), w.gc_fence);
+                    Some(rank(wa).cmp(&rank(wb)))
+                }
 
-                // Rollback -> Protected Rollback.
-                // Keep the protected one.
-                // This was observed in some versions and shouldn't happen normally.
+                // Some backups contain both plain and protected copies of a rollback.
+                // With the protected Rollback on the left, keep the left copy.
                 (Rollback, Rollback) if wa.is_protected() => Some(Ordering::Greater),
+                // With the plain Rollback on the left, keep the protected copy on the right.
                 (Rollback, Rollback) if wb.is_protected() => Some(Ordering::Less),
 
-                // No comparing rule here.
+                // A Put and a Delete at the same commit_ts cannot both be valid for k.
+                // Leave such conflicts unresolved so the caller fails compaction.
                 _ => None,
             }
         };
@@ -412,9 +452,6 @@ where
         let mut result = SubcompactionResult::of(c);
         let c = &result.origin;
         for input in &c.inputs {
-            if input.crc64xor == 0 {
-                result.expected_crc64 = None;
-            }
             if let Some(v) = result.expected_crc64.as_mut() {
                 *v ^= input.crc64xor;
             }
@@ -646,6 +683,42 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_zero_crc_does_not_mask_corrupt_input() {
+        let st = TmpStorage::create();
+        let duplicates = KvGen::new([(1, 0, 42); 2].into_iter(), |_| vec![1]);
+        let zero_crc = st.build_log_file("duplicate.log", duplicates).await;
+        assert_eq!(zero_crc.crc64xor, 0);
+
+        let records = |value| KvGen::new(gen_step(1, 1, 2).take(3), move |_| vec![value; 8]);
+        let original = st.build_log_file("other.log", records(1)).await;
+        assert_ne!(original.crc64xor, 0);
+        let group = Subcompaction::of_many([zero_crc, original.clone()]);
+        st.run_subcompaction(group.clone())
+            .await
+            .verify_checksum()
+            .unwrap();
+
+        let mut wrong_crc = original.clone();
+        wrong_crc.crc64xor = 0;
+        let err = st
+            .run_subcompaction(Subcompaction::singleton(wrong_crc))
+            .await
+            .verify_checksum()
+            .unwrap_err();
+        assert!(err.to_string().contains("crc64xor"), "{err}");
+
+        let changed = st.build_log_file("other.log", records(2)).await;
+        assert_eq!(original.id.length, changed.id.length);
+        let err = st
+            .run_subcompaction(group)
+            .await
+            .verify_checksum()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("crc64xor"), "{err}");
+    }
+
+    #[tokio::test]
     #[cfg(feature = "failpoints")]
     // Note: maybe just modify the log files?
     async fn test_failed_checksumming() {
@@ -712,6 +785,118 @@ mod test {
         ]];
         let res = process_input_for_test(items, CF_WRITE).await;
         assert_eq!(res, &[put_with_collapsed_rollback(b"key1", 60)]);
+    }
+
+    #[tokio::test]
+    async fn test_resolve_overlapped_rollback() {
+        let key = Key::from_raw(b"k").append_ts(60.into()).into_encoded();
+        let record = |write: &Write| Record {
+            key: key.clone(),
+            value: write.as_ref().to_bytes(),
+        };
+        let rollback = Write::new_rollback(60.into(), true);
+        let unprotected = Write::new_rollback(60.into(), false);
+        for ty in [WriteType::Put, WriteType::Delete, WriteType::Lock] {
+            let value = (ty == WriteType::Put).then(|| b"value".to_vec());
+            let commit = Write::new(ty, 42.into(), value);
+            let fence = if ty == WriteType::Lock { 0 } else { 80 };
+            for (previous, rewritten) in [
+                (&unprotected, commit.clone()),
+                (&rollback, commit.clone()),
+                (
+                    &commit,
+                    commit
+                        .clone()
+                        .set_overlapped_rollback(true, Some(fence.into())),
+                ),
+                (
+                    &rollback,
+                    commit.clone().set_overlapped_rollback(true, None),
+                ),
+            ] {
+                for (first, second) in [(previous, &rewritten), (&rewritten, previous)] {
+                    let files = vec![vec![record(first)], vec![record(second)]];
+                    let result = process_input_for_test(files, CF_WRITE).await;
+                    assert_eq!(result, [record(&rewritten)]);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_resolve_marked_put_and_delete_gc_fences() {
+        let c = cf_only_dummy_subcompaction(CF_WRITE);
+        for write in [
+            Write::new(WriteType::Put, 30.into(), Some(b"v".to_vec())),
+            Write::new(WriteType::Delete, 30.into(), None),
+        ] {
+            let record = |fence: Option<u64>| Record {
+                key: Key::from_raw(b"k").append_ts(40.into()).into_encoded(),
+                value: write
+                    .clone()
+                    .set_overlapped_rollback(true, fence.map(Into::into))
+                    .as_ref()
+                    .to_bytes(),
+            };
+            for (keep, discard) in [
+                (Some(0), Some(80)),
+                (None, Some(80)),
+                (Some(0), None),
+                (Some(90), Some(80)),
+            ] {
+                let dropped = record(discard);
+                let mut crc = crc64fast::Digest::new();
+                crc.write(&dropped.key);
+                crc.write(&dropped.value);
+                for (first, second) in [(keep, discard), (discard, keep)] {
+                    let files = [vec![record(first)], vec![record(second)]];
+                    let (rows, diff) =
+                        SubcompactionExec::<()>::process_input(&c, files.into_iter()).await;
+                    assert_eq!(rows, [record(keep)]);
+                    assert_eq!(diff.crc64xor_diff, crc.sum64());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_resolve_lock_conflicts() {
+        use txn_types::LastChange;
+
+        let record = |write: &Write| Record {
+            key: Key::from_raw(b"k").append_ts(40.into()).into_encoded(),
+            value: write.as_ref().to_bytes(),
+        };
+        let lock = Write::new(WriteType::Lock, 30.into(), None);
+        // In increasing preference, including equal hints with different metadata.
+        let locks = [
+            lock.clone().set_last_change(LastChange::NotExist),
+            lock.clone(),
+            lock.clone().set_txn_source(1),
+            Write::new(WriteType::Lock, 31.into(), None),
+            lock.clone()
+                .set_last_change(LastChange::make_exist(5.into(), 1)),
+            lock.clone()
+                .set_last_change(LastChange::make_exist(10.into(), 2)),
+            lock.clone()
+                .set_last_change(LastChange::make_exist(10.into(), 1)),
+            lock.set_overlapped_rollback(true, Some(0.into())),
+        ];
+        let rollback = Write::new_rollback(40.into(), true);
+        let put = Write::new(WriteType::Put, 30.into(), Some(b"v".to_vec()));
+        let delete = Write::new(WriteType::Delete, 30.into(), None);
+        for (i, lock) in locks.iter().enumerate() {
+            let pairs = locks[..i].iter().map(|other| (lock, other));
+            for (keep, discard) in pairs.chain([(lock, &rollback), (&put, lock), (&delete, lock)]) {
+                for (first, second) in [(keep, discard), (discard, keep)] {
+                    let files = vec![vec![record(first)], vec![record(second)]];
+                    assert_eq!(
+                        process_input_for_test(files, CF_WRITE).await,
+                        [record(keep)]
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

@@ -2,6 +2,7 @@
 
 use engine_rocks::RocksSstIterator;
 use engine_traits::Iterator;
+use txn_types::{Write, WriteType};
 
 const DEFAULT_SEEK_NEXT_LIMIT: usize = 32;
 
@@ -37,10 +38,8 @@ impl<'a> DefaultSeekIterator<'a> {
             {
                 continue;
             }
-            if iter.key() == key {
-                // Keep the first matched iterator. This is consistent with
-                // existing behavior where deterministic tie-breaking among
-                // equal keys is not relied on by current callers.
+            if iter.key() == key && !iter.value().is_empty() {
+                // The caller orders the SSTs by file name. Empty values are physical deletes.
                 self.matched_idx = Some(idx);
                 break;
             }
@@ -92,14 +91,19 @@ impl<'a> DefaultSeekIterator<'a> {
     }
 }
 
-/// BinaryIterator provides a multi-way merge iterator that can merge multiple
-/// sorted SST files into a single sorted stream with automatic deduplication.
+/// Merges sorted SST files into a single stream and deduplicates equal keys.
+///
+/// The write CF conflict rules are specific to PiTR. Restore writes to a new
+/// cluster or a new table ID, so retries from source transactions cannot reach
+/// the restored keys. If two rollback records differ only in their protected
+/// flag, either preserves the same MVCC read history.
 pub struct BinaryIterator<'a> {
     /// Vector of SST file iterators
     sst_iters: Vec<RocksSstIterator<'a>>,
 
     /// Minimum heap storing indices of sst_iters
     entry_cache: Vec<usize>,
+    resolve_write_conflicts: bool,
 }
 
 impl<'a> BinaryIterator<'a> {
@@ -108,24 +112,19 @@ impl<'a> BinaryIterator<'a> {
         BinaryIterator {
             sst_iters,
             entry_cache,
+            resolve_write_conflicts: false,
+        }
+    }
+
+    pub(crate) fn for_write_cf(sst_iters: Vec<RocksSstIterator<'a>>) -> Self {
+        Self {
+            resolve_write_conflicts: true,
+            ..Self::new(sst_iters)
         }
     }
 
     fn iter_key(&self, pos: usize) -> &[u8] {
         self.sst_iters[self.entry_cache[pos]].key()
-    }
-
-    /// Sift up operation to maintain heap property (move smaller elements up)
-    fn sift_up(&mut self, mut pos: usize) {
-        while pos > 0 {
-            let parent = (pos - 1) / 2;
-            if self.iter_key(pos) < self.iter_key(parent) {
-                self.entry_cache.swap(pos, parent);
-                pos = parent;
-            } else {
-                return;
-            }
-        }
     }
 
     /// Sift down operation to maintain heap property (move larger elements
@@ -151,13 +150,6 @@ impl<'a> BinaryIterator<'a> {
             pos = child;
             child = pos * 2 + 1;
         }
-    }
-
-    /// Add an iterator index to the heap
-    fn push(&mut self, from: usize) {
-        let pos = self.entry_cache.len();
-        self.entry_cache.push(from);
-        self.sift_up(pos);
     }
 
     /// Remove and return the iterator index with the smallest key (heap top)
@@ -196,13 +188,29 @@ impl<'a> BinaryIterator<'a> {
         self.entry_cache[0]
     }
 
-    fn current_key_has_duplicate(&self) -> bool {
-        if self.entry_cache.len() <= 1 {
-            return false;
+    fn duplicate_child(&self) -> Option<usize> {
+        let len = self.entry_cache.len();
+        if len < 2 {
+            return None;
         }
+        let root_key = self.iter_key(0);
+        (1..len.min(3)).find(|&pos| self.iter_key(pos) == root_key)
+    }
 
-        let key = self.sst_iters[self.peek()].key();
-        self.iter_key(1) == key || (self.entry_cache.len() > 2 && self.iter_key(2) == key)
+    fn should_skip_value(&self, value: &[u8]) -> bool {
+        const LOCK: u8 = WriteType::Lock.to_u8();
+        // A retried Lock may carry a stale last_change hint and hide an older Put.
+        value.is_empty() || (self.resolve_write_conflicts && value[0] == LOCK)
+    }
+
+    fn prefer_current_write(current: &[u8], other: &[u8]) -> txn_types::Result<bool> {
+        // BR disables GC on the restore target (gc.ratio-threshold = -1.0)
+        // so versions survive out-of-order replay. For copies of the same
+        // write, prefer the shorter encoding without extra rollback metadata.
+        if current.first() == other.first() {
+            return Ok(current.len() < other.len());
+        }
+        Ok(Write::parse_type(other)? == WriteType::Rollback)
     }
 
     fn advance_current_key(&mut self) -> engine_traits::Result<()> {
@@ -219,41 +227,31 @@ impl<'a> BinaryIterator<'a> {
         Ok(())
     }
 
-    fn advance_all_current_key(&mut self) -> engine_traits::Result<()> {
-        let mut same_from = self.pop().unwrap();
-        while !self.entry_cache.is_empty() && self.key() == self.sst_iters[same_from].key() {
-            let from = self.pop().unwrap();
-            self.advance_iter_and_push(same_from)?;
-            same_from = from;
-        }
-
-        self.advance_iter_and_push(same_from)
-    }
-
-    fn advance_iter_and_push(&mut self, from: usize) -> engine_traits::Result<()> {
-        if self.sst_iters[from].next()? {
-            self.push(from);
-        }
-        Ok(())
-    }
-
     fn try_deduplicate_current_key(&mut self) -> engine_traits::Result<bool> {
         loop {
             if self.entry_cache.is_empty() {
                 return Ok(false);
             }
 
-            if self.sst_iters[self.peek()].value().is_empty() {
-                // compact-log-backup encodes physical delete records as empty
-                // values, so any duplicate key group containing one is skipped.
-                self.advance_all_current_key()?;
+            let current = self.value();
+            if self.should_skip_value(current) {
+                // Another SST may still hold a live value for this MVCC key.
+                self.advance_current_key()?;
                 continue;
             }
 
-            if !self.current_key_has_duplicate() {
+            let Some(duplicate) = self.duplicate_child() else {
                 return Ok(true);
-            }
+            };
 
+            let other = self.sst_iters[self.entry_cache[duplicate]].value();
+            if self.should_skip_value(other)
+                || (self.resolve_write_conflicts
+                    && Self::prefer_current_write(current, other).map_err(std::io::Error::other)?)
+            {
+                // Advance the lower-priority copy. Swapping equal keys preserves the heap.
+                self.entry_cache.swap(0, duplicate);
+            }
             self.advance_current_key()?;
         }
     }
@@ -416,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn test_binary_iterator_skips_empty_value_key_groups() {
+    fn test_binary_iterator_keeps_nonempty_duplicates() {
         let temp = TempDir::new().unwrap();
         let rocks = TestEngineBuilder::new()
             .path(temp.path())
@@ -472,6 +470,7 @@ mod tests {
                 (k1.as_slice(), b""),
                 (k2.as_slice(), b"v2-dup"),
                 (k3.as_slice(), b"v3"),
+                (k4.as_slice(), b""),
             ],
         );
 
@@ -488,6 +487,9 @@ mod tests {
         let mut iter = BinaryIterator::new(iters);
 
         assert!(iter.seek_to_first().unwrap());
+        assert_eq!(iter.key(), k1.as_slice());
+        assert_eq!(iter.value(), b"v1");
+        assert!(iter.next().unwrap());
         assert_eq!(iter.key(), k2.as_slice());
         assert!(iter.value() == b"v2" || iter.value() == b"v2-dup");
         assert!(iter.next().unwrap());
@@ -496,9 +498,96 @@ mod tests {
         assert!(!iter.next().unwrap());
 
         assert!(iter.seek(&k1).unwrap());
-        assert_eq!(iter.key(), k2.as_slice());
-        assert!(iter.value() == b"v2" || iter.value() == b"v2-dup");
+        assert_eq!(iter.key(), k1.as_slice());
+        assert_eq!(iter.value(), b"v1");
         assert!(!iter.seek(&k4).unwrap());
+    }
+
+    #[test]
+    fn test_duplicate_writes_with_unknown_type() {
+        assert!(!BinaryIterator::prefer_current_write(b"?a", b"?b").unwrap());
+        assert!(BinaryIterator::prefer_current_write(b"?a", b"?bc").unwrap());
+        assert!(BinaryIterator::prefer_current_write(b"?a", b"R\x01").unwrap());
+        assert!(!BinaryIterator::prefer_current_write(b"?a", b"P\x01").unwrap());
+        assert!(BinaryIterator::prefer_current_write(b"P\x01", b"?b").is_err());
+    }
+
+    #[test]
+    fn test_write_conflicts_across_ssts() {
+        use test_sst_importer::{new_sst_reader, new_sst_writer};
+        use txn_types::{Write, WriteType};
+
+        let temp = TempDir::new().unwrap();
+        let put = Write::new(WriteType::Put, 42.into(), Some(b"value".to_vec()))
+            .set_overlapped_rollback(true, None)
+            .as_ref()
+            .to_bytes();
+        let rollback = Write::new_rollback(60.into(), true).as_ref().to_bytes();
+        let plain = Write::new_rollback(60.into(), false).as_ref().to_bytes();
+        let original = Write::new(WriteType::Put, 42.into(), Some(b"value".to_vec()))
+            .as_ref()
+            .to_bytes();
+        let key = |raw| keys::data_key(Key::from_raw(raw).append_ts(60.into()).as_encoded());
+        let delete = Write::new(WriteType::Delete, 42.into(), None)
+            .as_ref()
+            .to_bytes();
+        let keys = [key(b"a"), key(b"b"), key(b"c"), key(b"d")];
+        let mut readers = Vec::new();
+        for (i, values) in [
+            [put.as_slice(), &rollback, &original, &delete],
+            [&rollback, &plain, &put, &[]],
+            [&[], &put, &original, &rollback],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = temp.path().join(format!("{i}.sst"));
+            let path = path.to_str().unwrap();
+            let mut writer = new_sst_writer(path);
+            for (k, v) in keys.iter().zip(values) {
+                writer.put(k, v).unwrap();
+            }
+            writer.finish().unwrap();
+            readers.push(new_sst_reader(path, None));
+        }
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let mut iter = BinaryIterator::for_write_cf(
+                order
+                    .into_iter()
+                    .map(|i: usize| readers[i].iter(IterOptions::default()).unwrap())
+                    .collect(),
+            );
+            assert!(iter.seek_to_first().unwrap());
+            assert_eq!(
+                (iter.key(), iter.value()),
+                (keys[0].as_slice(), put.as_slice())
+            );
+            assert!(iter.next().unwrap());
+            assert_eq!(
+                (iter.key(), iter.value()),
+                (keys[1].as_slice(), put.as_slice())
+            );
+            assert!(iter.next().unwrap());
+            assert_eq!(
+                (iter.key(), iter.value()),
+                (keys[2].as_slice(), original.as_slice())
+            );
+            assert!(iter.next().unwrap());
+            assert_eq!(
+                (iter.key(), iter.value()),
+                (keys[3].as_slice(), delete.as_slice())
+            );
+            assert!(!iter.next().unwrap());
+            assert!(iter.seek(&keys[1]).unwrap());
+            assert_eq!(iter.value(), put.as_slice());
+        }
     }
 
     #[test]
@@ -535,23 +624,26 @@ mod tests {
             writer.finish().unwrap();
         }
 
-        // file a: k1@50, k2@30
         let d1k1 = mk_key(b"k1", 50);
         let d1k2 = mk_key(b"k2", 30);
+        let deleted = mk_key(b"k4", 10);
         write_entries(
             db.clone(),
             temp.path(),
             "d1.sst",
-            &[(d1k1.as_slice(), b"v1"), (d1k2.as_slice(), b"v2")],
+            &[
+                (d1k1.as_slice(), b"v1"),
+                (d1k2.as_slice(), b"v2"),
+                (&deleted, b""),
+            ],
         );
 
-        // file b: k3@20
         let d2k1 = mk_key(b"k3", 20);
         write_entries(
             db.clone(),
             temp.path(),
             "d2.sst",
-            &[(d2k1.as_slice(), b"v3")],
+            &[(d2k1.as_slice(), b"v3"), (&deleted, b"")],
         );
 
         let r1 = RocksSstReader::open_with_env(temp.path().join("d1.sst").to_str().unwrap(), None)
@@ -581,5 +673,6 @@ mod tests {
         assert!(seek_iter.seek_exact(&k3).unwrap());
         assert_eq!(seek_iter.key(), k3.as_slice());
         assert_eq!(seek_iter.value(), b"v3");
+        assert!(!seek_iter.seek_exact(&deleted).unwrap());
     }
 }

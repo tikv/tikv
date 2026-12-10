@@ -890,7 +890,10 @@ impl<E: KvEngine> SstImporter<E> {
                 self.remove_file_if_exists_no_throw(path)
             }
         };
-        for (name, meta) in metas {
+        // All peers must merge equally ranked writes in the same order.
+        let mut sorted_metas: Vec<_> = metas.iter().collect();
+        sorted_metas.sort_unstable_by_key(|&(name, _)| name);
+        for (name, meta) in sorted_metas {
             let path = self.source_download_path_for_output(meta, &output_path.save)?;
             clean_paths.lock().unwrap().push(path.temp.clone());
             let downloaded = self
@@ -914,24 +917,28 @@ impl<E: KvEngine> SstImporter<E> {
             Err(Error::ErrorWrapper(msg))
         });
 
-        let mut iter_option = IterOptions::default();
-        iter_option.set_fill_cache(false);
+        let (range_start, range_end) =
+            self.do_pre_rewrite(basic_meta, rewrite_rule, ext.req_type)?;
+        let cf = name_to_cf(basic_meta.get_cf_name()).unwrap();
+        let iter_option = batch_download_iter_options(cf, &range_end);
         let mut sst_iters = Vec::with_capacity(sst_readers.len());
         for sst_reader in &sst_readers {
             let sst_iter = sst_reader.reader().iter(iter_option.clone())?;
             sst_iters.push(sst_iter);
         }
-        let mut sst_iter = BinaryIterator::new(sst_iters);
+        let mut sst_iter = if cf == CF_WRITE {
+            BinaryIterator::for_write_cf(sst_iters)
+        } else {
+            BinaryIterator::new(sst_iters)
+        };
 
-        let (range_start, range_end) =
-            self.do_pre_rewrite(basic_meta, rewrite_rule, ext.req_type)?;
         self.do_rewrite_keys(
             output_path.save,
             rewrite_rule,
             range_start,
             range_end,
             &mut sst_iter,
-            name_to_cf(basic_meta.get_cf_name()).unwrap(),
+            cf,
             engine,
             ext.req_type,
             Instant::now(),
@@ -1015,7 +1022,10 @@ impl<E: KvEngine> SstImporter<E> {
             }
         };
         let mut readers_with_cf_name = Vec::with_capacity(metas.len());
-        for (name, meta) in metas {
+        // All peers must use the same first match for a duplicate default CF key.
+        let mut sorted_metas: Vec<_> = metas.iter().collect();
+        sorted_metas.sort_unstable_by_key(|&(name, _)| name);
+        for (name, meta) in sorted_metas {
             let path = self.source_download_path_for_output(meta, &write_output_path.save)?;
             clean_paths.lock().unwrap().push(path.temp.clone());
             let downloaded = self
@@ -1039,12 +1049,14 @@ impl<E: KvEngine> SstImporter<E> {
             Err(Error::ErrorWrapper(msg))
         });
 
-        let mut iter_option = IterOptions::default();
-        iter_option.set_fill_cache(false);
+        let (range_start, range_end) =
+            self.do_pre_rewrite(basic_meta, rewrite_rule, ext.req_type)?;
         let mut write_sst_iters = Vec::new();
         let mut default_sst_iters = Vec::new();
         for (reader, cf_name) in &readers_with_cf_name {
-            let sst_iter = reader.reader().iter(iter_option.clone())?;
+            let sst_iter = reader
+                .reader()
+                .iter(batch_download_iter_options(cf_name, &range_end))?;
 
             match name_to_cf(cf_name) {
                 Some(CF_WRITE) => write_sst_iters.push(sst_iter),
@@ -1061,10 +1073,8 @@ impl<E: KvEngine> SstImporter<E> {
             }
         }
 
-        let (range_start, range_end) =
-            self.do_pre_rewrite(basic_meta, rewrite_rule, ext.req_type)?;
         if !write_sst_iters.is_empty() {
-            let mut write_iter = BinaryIterator::new(write_sst_iters);
+            let mut write_iter = BinaryIterator::for_write_cf(write_sst_iters);
             let mut default_iter = DefaultSeekIterator::new(default_sst_iters);
             let mut wm = basic_meta.clone();
             wm.set_cf_name(CF_WRITE.to_owned());
@@ -2406,6 +2416,25 @@ fn is_before_start_bound<K: AsRef<[u8]>>(value: &[u8], bound: &Bound<K>) -> bool
     }
 }
 
+fn batch_download_iter_options(cf: &str, range_end: &Bound<Vec<u8>>) -> IterOptions {
+    let mut opts = IterOptions::default();
+    opts.set_fill_cache(false);
+    if cf == CF_WRITE {
+        let upper = match range_end {
+            Bound::Unbounded => return opts,
+            Bound::Excluded(end) => keys::data_key(end),
+            Bound::Included(end) => {
+                // RocksDB's upper bound is exclusive. Appending zero includes the exact key.
+                let mut upper = keys::data_key(end);
+                upper.push(0);
+                upper
+            }
+        };
+        opts.set_vec_upper_bound(upper, 0);
+    }
+    opts
+}
+
 fn is_after_end_bound<K: AsRef<[u8]>>(value: &[u8], bound: &Bound<K>) -> bool {
     match bound {
         Bound::Unbounded => false,
@@ -2758,6 +2787,11 @@ impl<E: KvEngine> SstImporter<E> {
     /// default CF value at that `Put`'s `start_ts` when the value is not
     /// inlined as a short value.
     ///
+    /// This path is only for PiTR into a new cluster or a new table ID. Old
+    /// transaction requests from the source cannot reach the restored keys.
+    /// A selected write must remain readable as of the restore point, so a GC
+    /// fence pointing past that point must not hide it from later reads.
+    ///
     /// `default_iter` may wrap zero SST iterators (e.g. write-only inputs where
     /// every latest `Put` has a short value); long values still require
     /// matching default keys in some default SST.
@@ -2881,17 +2915,13 @@ impl<E: KvEngine> SstImporter<E> {
                         continue;
                     }
 
-                    let write_ref = WriteRef::parse(write_iter.value()).map_err(|e| {
+                    let mut write_ref = WriteRef::parse(write_iter.value()).map_err(|e| {
                         Error::BadFormat(format!(
                             "write {}: {}",
                             log_wrappers::Value::key(write_origin),
                             e
                         ))
                     })?;
-                    // In log restore, upstream compact-log-backup builds SSTs from full MVCC
-                    // history. We replay those versions directly here, so gc_fence-based
-                    // latest-version filtering is unnecessary in this merged download path.
-
                     match write_ref.write_type {
                         WriteType::Put | WriteType::Delete => {
                             key_scratch
@@ -2927,7 +2957,13 @@ impl<E: KvEngine> SstImporter<E> {
                                 wrote_default = true;
                             }
 
-                            write_writer.put(&write_data_key, write_iter.value())?;
+                            // PiTR restores committed versions into a new history. A source GC
+                            // fence must not hide the restored write.
+                            if write_ref.gc_fence.take().is_some() {
+                                write_writer.put(&write_data_key, &write_ref.to_bytes())?;
+                            } else {
+                                write_writer.put(&write_data_key, write_iter.value())?;
+                            }
                             if first_origin.is_none() {
                                 first_origin = Some(keys::origin_key(&write_data_key).to_vec());
                             }
@@ -6504,7 +6540,116 @@ mod tests {
     }
 
     #[test]
-    fn test_download_files_ext_skips_empty_write_value_key_group() {
+    fn test_batch_download_write_iterator_stops_before_out_of_region_locks() {
+        let first = get_encoded_key(b"a", 10);
+        let lock = get_encoded_key(b"b", 10);
+        let last = get_encoded_key(b"c", 10);
+        let lock_value = get_write_value(WriteType::Lock, 5, None);
+        let (dir, ..) = create_external_sst_file_with_write_fn(|writer| {
+            writer.put(&first, &get_write_value(WriteType::Put, 5, Some(vec![1])))?;
+            writer.put(&lock, &lock_value)?;
+            writer.put(&last, &lock_value)?;
+            Ok(())
+        })
+        .unwrap();
+        let reader = new_sst_reader(dir.path().join("sample.sst").to_str().unwrap(), None);
+        let region_end = Key::from_raw(b"b").into_encoded();
+        let exact_end = keys::origin_key(&lock).to_vec();
+        for (cf, end, expected) in [
+            (CF_WRITE, Bound::Excluded(region_end.clone()), 1),
+            (CF_WRITE, Bound::Excluded(exact_end.clone()), 1),
+            (CF_WRITE, Bound::Included(exact_end), 2),
+            (CF_WRITE, Bound::Unbounded, 3),
+            (CF_DEFAULT, Bound::Excluded(region_end), 3),
+        ] {
+            // Count raw entries before BinaryIterator filters out Locks.
+            let mut iter = reader.iter(batch_download_iter_options(cf, &end)).unwrap();
+            assert!(iter.seek_to_first().unwrap());
+            assert_eq!(collect(iter).len(), expected, "{cf} {end:?}");
+        }
+    }
+
+    #[test]
+    fn test_batch_download_write_cf_conflicts() {
+        use txn_types::{LastChange, Write};
+
+        let plain = Write::new_rollback(100.into(), false).as_ref().to_bytes();
+        let protected = Write::new_rollback(100.into(), true).as_ref().to_bytes();
+        let lock = Write::new(WriteType::Lock, 42.into(), None);
+        let [existing, missing] = [LastChange::make_exist(10.into(), 1), LastChange::NotExist]
+            .map(|hint| lock.clone().set_last_change(hint).as_ref().to_bytes());
+        let original_lock = lock.as_ref().to_bytes();
+        let marked_lock = lock.set_overlapped_rollback(true, None).as_ref().to_bytes();
+        let delete = Write::new(WriteType::Delete, 42.into(), None);
+        let original_delete = delete.as_ref().to_bytes();
+        let fenced_delete = delete
+            .set_overlapped_rollback(true, Some(120.into()))
+            .as_ref()
+            .to_bytes();
+        let put = Write::new(WriteType::Put, 42.into(), Some(b"value".to_vec()))
+            .set_overlapped_rollback(true, None)
+            .as_ref()
+            .to_bytes();
+        // None means both copies are skipped.
+        let pairs: &[(&[u8], &[u8], Option<&[u8]>)] = &[
+            (&protected, &marked_lock, Some(&protected)),
+            (&existing, &missing, None),
+            (&protected, &put, Some(&put)),
+            (&marked_lock, &put, Some(&put)),
+            (&marked_lock, &original_delete, Some(&original_delete)),
+            (&original_lock, &marked_lock, None),
+            (&original_delete, &fenced_delete, Some(&original_delete)),
+            (&plain, &protected, Some(&plain)),
+        ];
+        let old_key = get_encoded_key(b"z", 10);
+        let old_put = get_write_value(WriteType::Put, 5, Some(b"old".to_vec()));
+        let src = tempfile::tempdir().unwrap();
+        let mut metas = Vec::new();
+        for file in 0..2 {
+            let name = format!("{file}.sst");
+            let mut writer = new_sst_writer(src.path().join(&name).to_str().unwrap());
+            for (i, &(left, right, _)) in pairs.iter().enumerate() {
+                for side in 0..2 {
+                    let key = get_encoded_key(&[(2 * i + side) as u8], 100);
+                    writer
+                        .put(&key, if side == file { left } else { right })
+                        .unwrap();
+                }
+            }
+            if file == 0 {
+                // A standalone Lock with a stale hint must not hide the previous Put.
+                writer.put(&get_encoded_key(b"z", 100), &missing).unwrap();
+                writer.put(&old_key, &old_put).unwrap();
+            }
+            let mut meta = SstMeta::default();
+            meta.set_uuid(Uuid::new_v4().as_bytes().to_vec());
+            meta.set_cf_name(CF_WRITE.to_owned());
+            meta.set_length(writer.finish().unwrap().file_size());
+            metas.push((name, meta));
+        }
+        let backend = external_storage::make_local_backend(src.path());
+        let download = |metas| {
+            run_download_files_ext_test(metas, &backend, &RewriteRule::default(), None).unwrap()
+        };
+        let first = download(metas.clone());
+        metas.reverse();
+        assert_eq!(first, download(metas));
+        let (rows, _) = first;
+        let mut rows = rows.into_iter();
+        for (i, &(_, _, expected)) in pairs.iter().enumerate() {
+            if let Some(expected) = expected {
+                for side in 0..2 {
+                    let key = get_encoded_key(&[(2 * i + side) as u8], 100);
+                    assert_eq!(rows.next(), Some((key, expected.to_vec())));
+                }
+            }
+        }
+        assert_eq!(rows.next(), Some((old_key, old_put)));
+        assert_eq!(rows.next(), None);
+    }
+
+    #[test]
+    fn test_download_files_ext_keeps_put_with_empty_write_duplicate() {
         use engine_traits::CF_WRITE;
 
         let ext_sst_dir = tempfile::tempdir().unwrap();
@@ -6518,7 +6663,7 @@ mod tests {
                     ),
                     (
                         get_encoded_key(b"t123_r02", 1),
-                        get_write_value(WriteType::Put, 1, Some(b"deleted".to_vec())),
+                        get_write_value(WriteType::Put, 1, Some(b"v2".to_vec())),
                     ),
                     (
                         get_encoded_key(b"t123_r04", 1),
@@ -6571,10 +6716,17 @@ mod tests {
             .into_encoded();
         assert_eq!(range.get_start(), &expected_start);
         assert_eq!(range.get_end(), &expected_end);
-        assert_eq!(collected.len(), 3);
+        assert_eq!(collected.len(), 4);
         assert_eq!(collected[0].0, get_encoded_key(b"t123_r01", 1));
-        assert_eq!(collected[1].0, get_encoded_key(b"t123_r03", 1));
-        assert_eq!(collected[2].0, get_encoded_key(b"t123_r04", 1));
+        assert_eq!(
+            collected[1],
+            (
+                get_encoded_key(b"t123_r02", 1),
+                get_write_value(WriteType::Put, 1, Some(b"v2".to_vec())),
+            )
+        );
+        assert_eq!(collected[2].0, get_encoded_key(b"t123_r03", 1));
+        assert_eq!(collected[3].0, get_encoded_key(b"t123_r04", 1));
     }
 
     #[test]
@@ -6667,6 +6819,86 @@ mod tests {
     }
 
     #[test]
+    fn test_batch_download_duplicate_default_values() {
+        const VALUE_LEN: usize = txn_types::SHORT_VALUE_MAX_LEN + 1;
+        let src = tempfile::tempdir().unwrap();
+        let write_sst = |name: &str, cf: &str, ts, value: &[u8]| {
+            let mut writer = new_sst_writer(src.path().join(name).to_str().unwrap());
+            writer.put(&get_encoded_key(b"k", ts), value).unwrap();
+            let mut meta = SstMeta::default();
+            meta.set_uuid(Uuid::new_v4().as_bytes().to_vec());
+            meta.set_cf_name(cf.to_owned());
+            meta.set_length(writer.finish().unwrap().file_size());
+            (name.to_owned(), meta)
+        };
+        let write = write_sst(
+            "write.sst",
+            CF_WRITE,
+            40,
+            &get_write_value(WriteType::Put, 30, None),
+        );
+        let first = write_sst("a.sst", CF_DEFAULT, 30, &[1; VALUE_LEN]);
+        let empty = write_sst("b.sst", CF_DEFAULT, 30, &[]);
+        let second = write_sst("c.sst", CF_DEFAULT, 30, &[2; VALUE_LEN]);
+        let backend = external_storage::make_local_backend(src.path());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+
+        let mixed = [([&first, &empty], 1), ([&empty, &second], 2)];
+        for (defaults, expected) in mixed {
+            let metas = defaults.into_iter().cloned().collect();
+            let (rows, _) =
+                run_download_files_ext_test(metas, &backend, &RewriteRule::default(), None)
+                    .unwrap();
+            assert_eq!(
+                rows,
+                vec![(get_encoded_key(b"k", 30), vec![expected; VALUE_LEN])]
+            );
+        }
+
+        for (defaults, expected) in mixed
+            .into_iter()
+            .chain([([&first, &second], 1), ([&second, &first], 1)])
+        {
+            let metas = defaults.into_iter().chain([&write]).cloned().collect();
+            let dir = tempfile::tempdir().unwrap();
+            let importer = SstImporter::<TestEngine>::new(
+                &Config::default(),
+                &dir,
+                None,
+                ApiVersion::V1,
+                false,
+            )
+            .unwrap();
+            let result = runtime
+                .block_on(importer.download_files_ext_with_latest_mvcc(
+                    &write.1,
+                    &metas,
+                    &backend,
+                    &RewriteRule::default(),
+                    None,
+                    Limiter::new(f64::INFINITY),
+                    create_sst_test_engine().unwrap(),
+                    DownloadExt::default().req_type(DownloadRequestType::Keyspace),
+                ))
+                .unwrap()
+                .unwrap();
+            let default = result
+                .ssts
+                .iter()
+                .find(|meta| meta.get_cf_name() == CF_DEFAULT)
+                .unwrap();
+            let path = importer.dir.join_for_read(default).unwrap().save;
+            let reader = new_sst_reader(path.to_str().unwrap(), None);
+            let mut iter = reader.iter(IterOptions::default()).unwrap();
+            assert!(iter.seek_to_first().unwrap());
+            assert_eq!(
+                collect(iter),
+                vec![(get_encoded_key(b"k", 30), vec![expected; VALUE_LEN])]
+            );
+        }
+    }
+
+    #[test]
     fn test_download_files_ext_write_default_merged() {
         use engine_traits::CF_WRITE;
 
@@ -6682,15 +6914,21 @@ mod tests {
         let write_path = ext_sst_dir.path().join("w.sst");
         let mut ww = new_sst_writer(write_path.to_str().unwrap());
         ww.put(
-            &get_encoded_key(b"tmerge_a", 200),
-            &get_write_value(WriteType::Rollback, 50, None),
+            &get_encoded_key(b"tmerge_a", 110),
+            &get_write_value(WriteType::Lock, 108, None),
         )
         .unwrap();
         ww.put(
-            &get_encoded_key(b"tmerge_a", 100),
-            &get_write_value(WriteType::Put, 50, None),
+            &get_encoded_key(b"tmerge_a", 105),
+            &get_write_value(WriteType::Rollback, 50, None),
         )
         .unwrap();
+        let committed = txn_types::Write::new(WriteType::Put, 50.into(), None)
+            .set_overlapped_rollback(true, Some(120.into()))
+            .as_ref()
+            .to_bytes();
+        ww.put(&get_encoded_key(b"tmerge_a", 100), &committed)
+            .unwrap();
         ww.put(
             &get_encoded_key(b"tmerge_b", 10),
             &get_write_value(WriteType::Put, 3, None),
@@ -6725,12 +6963,14 @@ mod tests {
         let db = create_sst_test_engine().unwrap();
         let basic_meta = write_meta.clone();
         let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut rule = RewriteRule::default();
+        rule.set_ignore_after_timestamp(110);
         let result = runtime
             .block_on(importer.download_files_ext_with_latest_mvcc(
                 &write_meta,
                 &metas,
                 &backend,
-                &RewriteRule::default(),
+                &rule,
                 None,
                 Limiter::new(f64::INFINITY),
                 db,
@@ -6759,6 +6999,10 @@ mod tests {
         let write_kvs = collect(w_iter);
         assert_eq!(write_kvs.len(), 2);
         assert_eq!(write_kvs[0].0, get_encoded_key(b"tmerge_a", 100));
+        let restored = WriteRef::parse(&write_kvs[0].1).unwrap();
+        assert_eq!(restored.gc_fence, None);
+        assert!(restored.has_overlapped_rollback);
+        assert!(restored.check_gc_fence_as_latest_version(200.into()));
         assert_eq!(write_kvs[1].0, get_encoded_key(b"tmerge_b", 10));
 
         let mut dm = basic_meta.clone();
@@ -6779,7 +7023,7 @@ mod tests {
                 &basic_meta,
                 &metas,
                 &empty_backend,
-                &RewriteRule::default(),
+                &rule,
                 None,
                 Limiter::new(f64::INFINITY),
                 db,
@@ -6832,6 +7076,7 @@ mod tests {
         let write_dup_path = ext_sst_dir.path().join("w_dup.sst");
         let mut dup_ww = new_sst_writer(write_dup_path.to_str().unwrap());
         dup_ww.put(&get_encoded_key(b"tmerge_a", 300), b"").unwrap();
+        dup_ww.put(&get_encoded_key(b"tmerge_a", 100), b"").unwrap();
         dup_ww.put(&get_encoded_key(b"tmerge_b", 30), b"").unwrap();
         let dup_w_info = dup_ww.finish().unwrap();
 
