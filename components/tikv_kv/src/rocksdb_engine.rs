@@ -381,7 +381,7 @@ impl Snapshot for Arc<RocksSnapshot> {
         read_ts: TimeStamp,
         spacing: u64,
         seed: u64,
-        f: &mut dyn FnMut(&[u8], Option<&[u8]>, u64),
+        f: &mut dyn FnMut(&[u8], Option<&[u8]>, u64, Option<&[u8]>),
     ) -> Result<Option<MvccSampleStats>> {
         Ok(engine_traits::Snapshot::sample_mvcc_rows(
             &**self,

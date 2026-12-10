@@ -119,7 +119,7 @@ impl Snapshot for RocksSnapshot {
         read_ts: u64,
         spacing: u64,
         seed: u64,
-        f: &mut dyn FnMut(&[u8], Option<&[u8]>, u64),
+        f: &mut dyn FnMut(&[u8], Option<&[u8]>, u64, Option<&[u8]>),
     ) -> Result<Option<MvccSampleStats>> {
         crate::block_sample::sample_mvcc_rows(self, start, end, read_ts, spacing, seed, f)
     }

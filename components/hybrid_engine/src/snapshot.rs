@@ -89,7 +89,7 @@ where
         read_ts: u64,
         spacing: u64,
         seed: u64,
-        f: &mut dyn FnMut(&[u8], Option<&[u8]>, u64),
+        f: &mut dyn FnMut(&[u8], Option<&[u8]>, u64, Option<&[u8]>),
     ) -> Result<Option<MvccSampleStats>> {
         self.disk_snap
             .sample_mvcc_rows(start, end, read_ts, spacing, seed, f)

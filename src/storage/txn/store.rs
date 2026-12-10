@@ -555,8 +555,8 @@ impl<S: Snapshot> SnapshotStore<S> {
     /// Samples the rows in `[lower, upper)` that are visible at the start ts
     /// of this store from a fraction of the write CF blocks; see
     /// [`engine_traits::Snapshot::sample_mvcc_rows`]. `f` gets the encoded
-    /// key of a row without its timestamp, and the value of the row. The
-    /// reads are added to `statistics`.
+    /// key of a row without its timestamp, the value of the row, and the id
+    /// of the data block of the row. The reads are added to `statistics`.
     ///
     /// The sample does not check locks, so only a read-committed store
     /// samples. Returns false, without a call to `f`, if this store or its
@@ -568,7 +568,7 @@ impl<S: Snapshot> SnapshotStore<S> {
         spacing: u64,
         seed: u64,
         statistics: &mut Statistics,
-        f: &mut dyn FnMut(&[u8], Value),
+        f: &mut dyn FnMut(&[u8], Value, Option<&[u8]>),
     ) -> Result<bool> {
         if self.isolation_level != IsolationLevel::Rc {
             return Ok(false);
@@ -587,7 +587,7 @@ impl<S: Snapshot> SnapshotStore<S> {
             self.start_ts,
             spacing,
             seed,
-            &mut |key, short_value, start_ts| {
+            &mut |key, short_value, start_ts, block| {
                 if error.is_some() {
                     return;
                 }
@@ -611,7 +611,7 @@ impl<S: Snapshot> SnapshotStore<S> {
                 };
                 statistics.write.processed_keys += 1;
                 statistics.processed_size += kv_processed_size(key.len(), value.len());
-                f(key, value);
+                f(key, value, block);
             },
         )?;
         if let Some(e) = error {

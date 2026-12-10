@@ -87,6 +87,9 @@ struct Candidate {
     version: Option<Version>,
     level: i32,
     file_number: u64,
+    /// The index of the block in `Collector::blocks`, or `None` for a row of
+    /// the memtables.
+    block: Option<usize>,
 }
 
 #[derive(Default)]
@@ -97,6 +100,11 @@ struct Collector {
     level: i32,
     file_number: u64,
     prev_index_key: Vec<u8>,
+    /// The id of each SST block read: its file number and the index key of
+    /// the previous block.
+    blocks: Vec<Vec<u8>>,
+    /// The current block in `blocks`, or `None` for the memtables.
+    block: Option<usize>,
     first_entry: bool,
     row: Vec<u8>,
     owned: bool,
@@ -112,6 +120,7 @@ impl Collector {
             version,
             level: self.level,
             file_number: self.file_number,
+            block: self.block,
         });
     }
 }
@@ -122,6 +131,17 @@ impl BlockSampleSink for Collector {
         self.file_number = file_number;
         self.prev_index_key.clear();
         self.prev_index_key.extend_from_slice(prev_index_key);
+        self.block = if level < 0 {
+            None
+        } else {
+            // The index keys of a file tell its blocks apart, so a block gets
+            // this id for any range that it is read for. Two blocks get one
+            // id only if a user key spans three blocks.
+            let mut id = file_number.to_be_bytes().to_vec();
+            id.extend_from_slice(prev_index_key);
+            self.blocks.push(id);
+            Some(self.blocks.len() - 1)
+        };
         self.first_entry = true;
         self.row.clear();
         self.owned = false;
@@ -277,7 +297,7 @@ pub(crate) fn sample_mvcc_rows(
     read_ts: u64,
     spacing: u64,
     seed: u64,
-    f: &mut dyn FnMut(&[u8], Option<&[u8]>, u64),
+    f: &mut dyn FnMut(&[u8], Option<&[u8]>, u64, Option<&[u8]>),
 ) -> Result<Option<MvccSampleStats>> {
     let read_ts = TimeStamp::new(read_ts);
     let block_reads = PerfContext::get().block_read_count();
@@ -307,18 +327,19 @@ pub(crate) fn sample_mvcc_rows(
             },
         };
         if !shadowed_by_newer(&mut sampler, &c, version.commit_ts, read_ts, &mut keys)? {
-            rows.push((c.row, version));
+            rows.push((c.row, version, c.block));
         }
     }
     // Before `f`, which can read other column families.
     let block_reads = PerfContext::get()
         .block_read_count()
         .saturating_sub(block_reads);
-    for (row, version) in &rows {
+    for (row, version, block) in &rows {
         f(
             row,
             version.short_value.as_deref(),
             version.start_ts.into_inner(),
+            block.map(|i| collector.blocks[i].as_slice()),
         );
     }
     Ok(Some(MvccSampleStats {
@@ -521,7 +542,7 @@ mod tests {
                 READ_TS,
                 spacing,
                 seed,
-                &mut |row, short_value, start_ts| {
+                &mut |row, short_value, start_ts, _| {
                     let value = match short_value {
                         Some(v) => v.to_vec(),
                         None => {
@@ -545,6 +566,40 @@ mod tests {
         let mut rows = sample(&engine, 1, 7);
         rows.sort();
         assert_eq!(rows, live);
+    }
+
+    #[test]
+    fn test_block_id_does_not_depend_on_range_split() {
+        let (_dir, engine, _) = build();
+        let snap = engine.snapshot();
+        // The block id of each row of a sample of all blocks.
+        let block_ids = |ranges: &[(&[u8], &[u8])]| {
+            let mut ids = BTreeMap::new();
+            for &(start, end) in ranges {
+                snap.sample_mvcc_rows(start, end, READ_TS, 1, 7, &mut |row, _, _, id| {
+                    ids.insert(row.to_vec(), id.map(<[u8]>::to_vec));
+                })
+                .unwrap()
+                .unwrap();
+            }
+            ids
+        };
+        let whole = block_ids(&[(keys::DATA_MIN_KEY, keys::DATA_MAX_KEY)]);
+        // Each memtable row is sampled on its own.
+        assert!(whole.values().any(Option::is_none));
+        // Split the range between two rows of one block, so that the block is
+        // read once for each half.
+        let rows: Vec<_> = whole.iter().collect();
+        let mid = rows
+            .windows(2)
+            .find(|w| w[0].1.is_some() && w[0].1 == w[1].1)
+            .map(|w| w[1].0.clone())
+            .unwrap();
+        let split = block_ids(&[
+            (keys::DATA_MIN_KEY, mid.as_slice()),
+            (mid.as_slice(), keys::DATA_MAX_KEY),
+        ]);
+        assert_eq!(whole, split);
     }
 
     #[test]
@@ -643,7 +698,7 @@ mod tests {
                 READ_TS,
                 1,
                 7,
-                &mut |_, _, _| called = true,
+                &mut |_, _, _, _| called = true,
             )
             .unwrap();
         assert_eq!(stats, None);

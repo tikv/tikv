@@ -38,7 +38,11 @@ where
     ///
     /// `start` and `end` are write CF keys without a timestamp. `f` gets the
     /// key of a row without its timestamp, the short value of the row or
-    /// `None` if the value is in the default CF, and the start ts of the row.
+    /// `None` if the value is in the default CF, the start ts of the row, and
+    /// the id of the data block that the row comes from. A block has one id
+    /// in all calls on this snapshot, so the rows of a block that two ranges
+    /// share get one id. A memtable row is sampled on its own, so it has no
+    /// id.
     ///
     /// Returns `None`, and does not call `f`, if the engine or the data in
     /// the range does not support this sampling.
@@ -49,7 +53,7 @@ where
         _read_ts: u64,
         _spacing: u64,
         _seed: u64,
-        _f: &mut dyn FnMut(&[u8], Option<&[u8]>, u64),
+        _f: &mut dyn FnMut(&[u8], Option<&[u8]>, u64, Option<&[u8]>),
     ) -> Result<Option<MvccSampleStats>> {
         Ok(None)
     }

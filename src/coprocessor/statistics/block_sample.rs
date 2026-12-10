@@ -67,7 +67,7 @@ pub(crate) fn sample_blocks<S: Snapshot>(
             spacing,
             seed,
             statistics,
-            &mut |key, value| {
+            &mut |key, value, _| {
                 memory += key.len() + value.len() + mem::size_of::<(Vec<u8>, Vec<u8>)>();
                 rows.push((key.to_vec(), value));
             },

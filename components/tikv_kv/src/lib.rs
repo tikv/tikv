@@ -537,7 +537,7 @@ pub trait Snapshot: Sync + Send + Clone {
         _read_ts: TimeStamp,
         _spacing: u64,
         _seed: u64,
-        _f: &mut dyn FnMut(&[u8], Option<&[u8]>, u64),
+        _f: &mut dyn FnMut(&[u8], Option<&[u8]>, u64, Option<&[u8]>),
     ) -> Result<Option<MvccSampleStats>> {
         Ok(None)
     }

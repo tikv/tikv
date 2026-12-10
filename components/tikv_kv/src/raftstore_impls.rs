@@ -109,7 +109,7 @@ impl<S: Snapshot> EngineSnapshot for RegionSnapshot<S> {
         read_ts: TimeStamp,
         spacing: u64,
         seed: u64,
-        f: &mut dyn FnMut(&[u8], Option<&[u8]>, u64),
+        f: &mut dyn FnMut(&[u8], Option<&[u8]>, u64, Option<&[u8]>),
     ) -> kv::Result<Option<MvccSampleStats>> {
         Ok(box_try!(self.get_snapshot().sample_mvcc_rows(
             &keys::data_key(start.as_encoded()),
@@ -117,7 +117,7 @@ impl<S: Snapshot> EngineSnapshot for RegionSnapshot<S> {
             read_ts.into_inner(),
             spacing,
             seed,
-            &mut |key, value, start_ts| f(keys::origin_key(key), value, start_ts),
+            &mut |key, value, start_ts, block| f(keys::origin_key(key), value, start_ts, block),
         )))
     }
 
