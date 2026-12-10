@@ -6,8 +6,8 @@ use std::{
 };
 
 use engine_traits::{
-    self, CfNamesExt, IterOptions, Iterable, Peekable, ReadOptions, Result, Snapshot,
-    SnapshotMiscExt,
+    self, CfNamesExt, IterOptions, Iterable, MvccSampleStats, Peekable, ReadOptions, Result,
+    Snapshot, SnapshotMiscExt,
 };
 use parking_lot::Mutex;
 use rocksdb::{DB, DBIterator, rocksdb_options::UnsafeSnap};
@@ -99,9 +99,31 @@ impl RocksSnapshot {
     pub(crate) fn new_checked(db: Arc<DB>, sequence_number: &SnapshotSequenceNumber) -> Self {
         sequence_number.with_new_snapshot(|| RocksSnapshot::new(db), RocksSnapshot::sequence_number)
     }
+
+    /// A block sampler of `cf` that sees this snapshot.
+    ///
+    /// # Safety
+    ///
+    /// The sampler must be dropped before this snapshot.
+    pub(crate) unsafe fn block_sampler(&self, cf: &str) -> Result<rocksdb::BlockSampler> {
+        let handle = get_cf_handle(&self.db, cf)?;
+        unsafe { self.db.block_sampler(handle, &self.snap) }.map_err(r2e)
+    }
 }
 
-impl Snapshot for RocksSnapshot {}
+impl Snapshot for RocksSnapshot {
+    fn sample_mvcc_rows(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        read_ts: u64,
+        spacing: u64,
+        seed: u64,
+        f: &mut dyn FnMut(&[u8], Option<&[u8]>, u64),
+    ) -> Result<Option<MvccSampleStats>> {
+        crate::block_sample::sample_mvcc_rows(self, start, end, read_ts, spacing, seed, f)
+    }
+}
 
 impl Debug for RocksSnapshot {
     fn fmt(&self, fmt: &mut Formatter<'_>) -> fmt::Result {

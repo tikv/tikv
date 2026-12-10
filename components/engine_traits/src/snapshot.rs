@@ -2,7 +2,17 @@
 
 use std::fmt::Debug;
 
-use crate::{CfNamesExt, SnapshotMiscExt, iterable::Iterable, peekable::Peekable};
+use crate::{CfNamesExt, Result, SnapshotMiscExt, iterable::Iterable, peekable::Peekable};
+
+/// What [`Snapshot::sample_mvcc_rows`] read from the write CF.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MvccSampleStats {
+    /// The entries that the sample and its probes read.
+    pub keys: usize,
+    /// The blocks that the sample and its probes read from files, as the
+    /// RocksDB perf context of the thread counts them.
+    pub block_reads: usize,
+}
 
 /// A consistent read-only view of the database.
 ///
@@ -17,5 +27,30 @@ where
     /// returns false if the in memory engine is disabled.
     fn in_memory_engine_hit(&self) -> bool {
         false
+    }
+
+    /// Samples the MVCC rows in `[start, end)` that are visible at `read_ts`
+    /// from a fraction of the data blocks of the write CF. Each SST file
+    /// gives one random block in each run of `spacing` consecutive blocks,
+    /// and the memtables give each row with probability `1 / spacing`, so a
+    /// visible row is passed with probability `1 / spacing`, within the
+    /// limits that the implementation documents. Locks are not checked.
+    ///
+    /// `start` and `end` are write CF keys without a timestamp. `f` gets the
+    /// key of a row without its timestamp, the short value of the row or
+    /// `None` if the value is in the default CF, and the start ts of the row.
+    ///
+    /// Returns `None`, and does not call `f`, if the engine or the data in
+    /// the range does not support this sampling.
+    fn sample_mvcc_rows(
+        &self,
+        _start: &[u8],
+        _end: &[u8],
+        _read_ts: u64,
+        _spacing: u64,
+        _seed: u64,
+        _f: &mut dyn FnMut(&[u8], Option<&[u8]>, u64),
+    ) -> Result<Option<MvccSampleStats>> {
+        Ok(None)
     }
 }
