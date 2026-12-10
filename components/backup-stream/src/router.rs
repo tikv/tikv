@@ -453,6 +453,8 @@ impl RouterInner {
             .store(config.file_size_limit.0, Ordering::SeqCst);
         self.temp_file_memory_quota
             .store(config.temp_file_memory_quota.0, Ordering::SeqCst);
+        self.s3_multi_part_size
+            .store(config.s3_multi_part_size.0 as usize, Ordering::SeqCst);
         for entry in self.tasks.iter() {
             entry
                 .temp_file_pool
@@ -2958,23 +2960,28 @@ mod tests {
 
         let mut cfg_manager = BackupStreamConfigManager::new(sched, cfg.clone());
 
-        let _new_cfg = BackupStreamConfig {
+        let new_cfg = BackupStreamConfig {
             max_flush_interval: ReadableDuration::minutes(2),
-            ..Default::default()
+            s3_multi_part_size: ReadableSize::mb(8),
+            ..cfg.clone()
         };
 
-        let changed = cfg.diff(&_new_cfg);
+        let changed = cfg.diff(&new_cfg);
         cfg_manager.dispatch(changed).unwrap();
 
         let cmds = collect_recv(rx);
         assert_eq!(cmds.len(), 1);
         match &cmds[0] {
             Task::ChangeConfig(cfg) => {
-                assert!(matches!(cfg, _new_cfg));
+                assert_eq!(cfg, &new_cfg);
                 router.update_config(cfg);
                 assert_eq!(
                     router.max_flush_interval.rl().to_owned(),
-                    _new_cfg.max_flush_interval.0
+                    new_cfg.max_flush_interval.0
+                );
+                assert_eq!(
+                    router.s3_multi_part_size.load(Ordering::Relaxed),
+                    new_cfg.s3_multi_part_size.0 as usize
                 );
             }
             _ => panic!("unexpected cmd!"),

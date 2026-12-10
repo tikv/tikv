@@ -2980,7 +2980,7 @@ impl BackupStreamConfig {
         }
         if self.s3_multi_part_size.0 > ReadableSize::gb(5).0 {
             warn!(
-                "backup.s3_multi_part_size cannot larger than 5GB, change it to {:?}",
+                "log_backup.s3_multi_part_size cannot exceed 5GB, resetting it to {:?}",
                 default_cfg.s3_multi_part_size
             );
             self.s3_multi_part_size = default_cfg.s3_multi_part_size;
