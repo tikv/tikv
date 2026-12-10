@@ -57,4 +57,12 @@ where
     ) -> Result<Option<MvccSampleStats>> {
         Ok(None)
     }
+
+    /// Returns the largest average count of rows per data block of the write
+    /// CF SST files that overlap `[start, end)`, or 0 if the engine does not
+    /// know it. A row is a key without a timestamp. The files are the ones of
+    /// the engine when it is called, not of the snapshot.
+    fn write_cf_rows_per_block(&self, _start: &[u8], _end: &[u8]) -> Result<f64> {
+        Ok(0.0)
+    }
 }

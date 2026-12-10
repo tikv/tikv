@@ -121,6 +121,13 @@ impl<S: Snapshot> EngineSnapshot for RegionSnapshot<S> {
         )))
     }
 
+    fn write_cf_rows_per_block(&self, start: &Key, end: &Key) -> kv::Result<f64> {
+        Ok(box_try!(self.get_snapshot().write_cf_rows_per_block(
+            &keys::data_key(start.as_encoded()),
+            &keys::data_key(end.as_encoded()),
+        )))
+    }
+
     #[inline]
     fn lower_bound(&self) -> Option<&[u8]> {
         Some(self.get_start_key())

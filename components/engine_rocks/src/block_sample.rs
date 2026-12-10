@@ -34,10 +34,10 @@ use std::{
 };
 
 use engine_traits::{CF_WRITE, MvccSampleStats, Result};
-use rocksdb::{BlockSampleSink, BlockSampler, PerfContext, ProbeScope};
+use rocksdb::{BlockSampleSink, BlockSampler, DB, PerfContext, ProbeScope, Range};
 use txn_types::{Key, TimeStamp, WriteRef, WriteType};
 
-use crate::{RocksSnapshot, r2e};
+use crate::{RocksMvccProperties, RocksSnapshot, r2e, util::get_cf_handle};
 
 /// A Put that is visible at the read ts if no newer run decides its row.
 struct Version {
@@ -348,6 +348,26 @@ pub(crate) fn sample_mvcc_rows(
     }))
 }
 
+/// See [`engine_traits::Snapshot::write_cf_rows_per_block`]. A file without
+/// MVCC properties, as an ingested file can be, gives its entries, which are
+/// never fewer than its rows.
+pub(crate) fn write_cf_rows_per_block(db: &DB, start: &[u8], end: &[u8]) -> Result<f64> {
+    let cf = get_cf_handle(db, CF_WRITE)?;
+    let files = db
+        .get_properties_of_tables_in_range(cf, &[Range::new(start, end)])
+        .map_err(r2e)?;
+    let mut max = 0.0_f64;
+    for (_, props) in files.iter() {
+        let blocks = props.num_data_blocks();
+        if blocks > 0 {
+            let rows = RocksMvccProperties::decode(props.user_collected_properties())
+                .map_or(props.num_entries(), |mvcc| mvcc.num_rows);
+            max = max.max(rows as f64 / blocks as f64);
+        }
+    }
+    Ok(max)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -361,6 +381,7 @@ mod tests {
 
     use crate::{
         RocksCfOptions, RocksDbOptions, RocksEngine,
+        properties::MvccPropertiesCollectorFactory,
         util::{FixedSuffixSliceTransform, get_cf_handle, new_engine_opt},
     };
 
@@ -703,5 +724,44 @@ mod tests {
             .unwrap();
         assert_eq!(stats, None);
         assert!(!called);
+    }
+
+    /// Returns the rows per block that a snapshot gives for one file of two
+    /// versions of each row, and that file's data blocks.
+    fn rows_per_block(write_opts: RocksCfOptions) -> (f64, u64) {
+        let dir = temp_dir();
+        let engine = new_engine(&dir, write_opts);
+        let mut history = History::new();
+        for h in 0..ROWS {
+            write(&engine, &mut history, h, 10, WriteType::Put);
+            write(&engine, &mut history, h, 20, WriteType::Put);
+        }
+        engine.flush_cfs(&[], true).unwrap();
+        let (start, end) = (keys::DATA_MIN_KEY, keys::DATA_MAX_KEY);
+        let files = engine
+            .get_range_properties_cf(CF_WRITE, start, end)
+            .unwrap();
+        let blocks: Vec<_> = files.iter().map(|(_, p)| p.num_data_blocks()).collect();
+        assert_eq!(blocks.len(), 1);
+        let got = engine
+            .snapshot()
+            .write_cf_rows_per_block(start, end)
+            .unwrap();
+        (got, blocks[0])
+    }
+
+    #[test]
+    fn test_write_cf_rows_per_block() {
+        // The MVCC properties count a row once for all its versions.
+        let mut opts = cf_opts();
+        opts.add_table_properties_collector_factory(
+            "tikv.mvcc-properties-collector",
+            MvccPropertiesCollectorFactory::default(),
+        );
+        let (got, blocks) = rows_per_block(opts);
+        assert_eq!(got, ROWS as f64 / blocks as f64);
+        // Without them, each version counts.
+        let (got, blocks) = rows_per_block(cf_opts());
+        assert_eq!(got, (2 * ROWS) as f64 / blocks as f64);
     }
 }

@@ -394,6 +394,14 @@ impl Snapshot for Arc<RocksSnapshot> {
         )?)
     }
 
+    fn write_cf_rows_per_block(&self, start: &Key, end: &Key) -> Result<f64> {
+        Ok(engine_traits::Snapshot::write_cf_rows_per_block(
+            &**self,
+            start.as_encoded(),
+            end.as_encoded(),
+        )?)
+    }
+
     fn ext(&self) -> DummySnapshotExt {
         DummySnapshotExt
     }

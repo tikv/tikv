@@ -94,6 +94,10 @@ where
         self.disk_snap
             .sample_mvcc_rows(start, end, read_ts, spacing, seed, f)
     }
+
+    fn write_cf_rows_per_block(&self, start: &[u8], end: &[u8]) -> Result<f64> {
+        self.disk_snap.write_cf_rows_per_block(start, end)
+    }
 }
 
 impl<EK, EC> Debug for HybridEngineSnapshot<EK, EC>

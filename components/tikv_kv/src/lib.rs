@@ -542,6 +542,14 @@ pub trait Snapshot: Sync + Send + Clone {
         Ok(None)
     }
 
+    /// Returns the largest average count of rows per write CF data block in
+    /// `[start, end)`, or 0 if it is not known; see
+    /// [`engine_traits::Snapshot::write_cf_rows_per_block`]. The keys are
+    /// encoded keys without a timestamp.
+    fn write_cf_rows_per_block(&self, _start: &Key, _end: &Key) -> Result<f64> {
+        Ok(0.0)
+    }
+
     // The minimum key this snapshot can retrieve.
     #[inline]
     fn lower_bound(&self) -> Option<&[u8]> {

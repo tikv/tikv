@@ -625,6 +625,13 @@ impl<S: Snapshot> SnapshotStore<S> {
         Ok(true)
     }
 
+    /// Returns the largest average count of rows per write CF data block in
+    /// `[lower, upper)`, or 0 if it is not known; see
+    /// [`engine_traits::Snapshot::write_cf_rows_per_block`].
+    pub fn write_cf_rows_per_block(&self, lower: &Key, upper: &Key) -> Result<f64> {
+        Ok(self.snapshot.write_cf_rows_per_block(lower, upper)?)
+    }
+
     fn verify_range(&self, lower_bound: &Option<Key>, upper_bound: &Option<Key>) -> Result<()> {
         if let Some(ref l) = lower_bound {
             if let Some(b) = self.snapshot.lower_bound() {

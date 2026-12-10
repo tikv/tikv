@@ -123,6 +123,10 @@ impl Snapshot for RocksSnapshot {
     ) -> Result<Option<MvccSampleStats>> {
         crate::block_sample::sample_mvcc_rows(self, start, end, read_ts, spacing, seed, f)
     }
+
+    fn write_cf_rows_per_block(&self, start: &[u8], end: &[u8]) -> Result<f64> {
+        crate::block_sample::write_cf_rows_per_block(&self.db, start, end)
+    }
 }
 
 impl Debug for RocksSnapshot {
