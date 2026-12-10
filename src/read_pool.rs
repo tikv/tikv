@@ -5,7 +5,7 @@ use std::{
     future::Future,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc::SyncSender,
     },
     time::Duration,
@@ -58,6 +58,36 @@ const READ_POOL_THREAD_LOW_THRESHOLD: f64 = 0.7;
 // avg running tasks per-thread that indicates read-pool is busy
 const RUNNING_TASKS_PER_THREAD_THRESHOLD: i64 = 3;
 
+/// The size and the task limit of a yatp read pool.
+///
+/// Every `ReadPoolHandle` of a pool shares one instance, so an online change
+/// made through the handle of `ReadPoolConfigManager` reaches the handles that
+/// storage and coprocessor spawn tasks with.
+#[derive(Debug)]
+pub struct YatpPoolLimits {
+    pool_size: AtomicUsize,
+    max_tasks_per_worker: AtomicUsize,
+}
+
+impl YatpPoolLimits {
+    fn new(pool_size: usize, max_tasks_per_worker: usize) -> Self {
+        YatpPoolLimits {
+            pool_size: AtomicUsize::new(pool_size),
+            max_tasks_per_worker: AtomicUsize::new(max_tasks_per_worker),
+        }
+    }
+
+    fn pool_size(&self) -> usize {
+        self.pool_size.load(Ordering::Relaxed)
+    }
+
+    fn max_tasks(&self) -> usize {
+        self.max_tasks_per_worker
+            .load(Ordering::Relaxed)
+            .saturating_mul(self.pool_size())
+    }
+}
+
 pub enum ReadPool {
     FuturePools {
         read_pool_high: FuturePool,
@@ -68,8 +98,7 @@ pub enum ReadPool {
         pool: yatp::ThreadPool<TaskCell>,
         running_tasks: [IntGauge; TaskPriority::PRIORITY_COUNT],
         running_threads: IntGauge,
-        max_tasks: usize,
-        pool_size: usize,
+        limits: Arc<YatpPoolLimits>,
         resource_ctl: Option<Arc<ResourceController>>,
         resource_manager: Option<Arc<ResourceGroupManager>>,
         time_slice_inspector: Arc<TimeSliceInspector>,
@@ -92,8 +121,7 @@ impl ReadPool {
                 pool,
                 running_tasks,
                 running_threads,
-                max_tasks,
-                pool_size,
+                limits,
                 resource_ctl,
                 resource_manager,
                 time_slice_inspector,
@@ -101,8 +129,7 @@ impl ReadPool {
                 remote: pool.remote().clone(),
                 running_tasks: running_tasks.clone(),
                 running_threads: running_threads.clone(),
-                max_tasks: *max_tasks,
-                pool_size: *pool_size,
+                limits: limits.clone(),
                 resource_ctl: resource_ctl.clone(),
                 resource_manager: resource_manager.clone(),
                 time_slice_inspector: time_slice_inspector.clone(),
@@ -122,8 +149,7 @@ pub enum ReadPoolHandle {
         remote: Remote<TaskCell>,
         running_tasks: [IntGauge; TaskPriority::PRIORITY_COUNT],
         running_threads: IntGauge,
-        max_tasks: usize,
-        pool_size: usize,
+        limits: Arc<YatpPoolLimits>,
         resource_ctl: Option<Arc<ResourceController>>,
         resource_manager: Option<Arc<ResourceGroupManager>>,
         time_slice_inspector: Arc<TimeSliceInspector>,
@@ -262,7 +288,7 @@ impl ReadPoolHandle {
             ReadPoolHandle::Yatp {
                 remote,
                 running_tasks,
-                max_tasks,
+                limits,
                 resource_ctl,
                 resource_manager,
                 ..
@@ -322,7 +348,7 @@ impl ReadPoolHandle {
                     resource_limiter,
                     task_priority,
                     gauge_for_spawn,
-                    *max_tasks,
+                    limits.max_tasks(),
                     remote.clone(),
                     task_cell,
                     running_tasks.to_vec(),
@@ -383,7 +409,7 @@ impl ReadPoolHandle {
             ReadPoolHandle::FuturePools {
                 read_pool_normal, ..
             } => read_pool_normal.get_pool_size(),
-            ReadPoolHandle::Yatp { pool_size, .. } => *pool_size,
+            ReadPoolHandle::Yatp { limits, .. } => limits.pool_size(),
         }
     }
 
@@ -394,9 +420,9 @@ impl ReadPoolHandle {
             } => read_pool_normal.get_running_task_count() / read_pool_normal.get_pool_size(),
             ReadPoolHandle::Yatp {
                 running_tasks,
-                pool_size,
+                limits,
                 ..
-            } => running_tasks.iter().map(|r| r.get()).sum::<i64>() as usize / *pool_size,
+            } => running_tasks.iter().map(|r| r.get()).sum::<i64>() as usize / limits.pool_size(),
         }
     }
 
@@ -408,16 +434,12 @@ impl ReadPoolHandle {
             ReadPoolHandle::Yatp {
                 remote,
                 running_threads,
-                max_tasks,
-                pool_size,
+                limits,
                 ..
             } => {
                 remote.scale_workers(max_thread_count);
-                *max_tasks = max_tasks
-                    .saturating_div(*pool_size)
-                    .saturating_mul(max_thread_count);
                 running_threads.set(max_thread_count as i64);
-                *pool_size = max_thread_count;
+                limits.pool_size.store(max_thread_count, Ordering::Relaxed);
             }
         }
     }
@@ -427,12 +449,10 @@ impl ReadPoolHandle {
             ReadPoolHandle::FuturePools { .. } => {
                 unreachable!()
             }
-            ReadPoolHandle::Yatp {
-                max_tasks,
-                pool_size,
-                ..
-            } => {
-                *max_tasks = tasks_per_thread.saturating_mul(*pool_size);
+            ReadPoolHandle::Yatp { limits, .. } => {
+                limits
+                    .max_tasks_per_worker
+                    .store(tasks_per_thread, Ordering::Relaxed);
             }
         }
     }
@@ -705,10 +725,10 @@ pub fn build_yatp_read_pool_with_name<E: Engine, R: FlowStatsReporter>(
             running_threads.set(config.max_thread_count as _);
             running_threads
         },
-        max_tasks: config
-            .max_tasks_per_worker
-            .saturating_mul(config.max_thread_count),
-        pool_size: config.max_thread_count,
+        limits: Arc::new(YatpPoolLimits::new(
+            config.max_thread_count,
+            config.max_tasks_per_worker,
+        )),
         resource_ctl,
         resource_manager,
         time_slice_inspector,
@@ -1401,6 +1421,69 @@ mod tests {
                 .get(),
             2
         );
+    }
+
+    #[test]
+    fn test_yatp_limits_shared_across_handles() {
+        let config = UnifiedReadPoolConfig {
+            min_thread_count: 1,
+            max_thread_count: 2,
+            max_tasks_per_worker: 4,
+            ..Default::default()
+        };
+        // max running tasks number starts at 2*4 = 8
+
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let pool = build_yatp_read_pool_with_name(
+            &config,
+            DummyReporter,
+            engine,
+            None,
+            None,
+            CleanupMethod::InPlace,
+            "test-yatp-limits-shared".to_owned(),
+            false,
+        );
+
+        // Storage and coprocessor spawn with their own handles, while online
+        // config changes go through the handle of `ReadPoolConfigManager`.
+        let spawn_handle = pool.handle();
+        let mut config_handle = pool.handle();
+
+        let mut senders = vec![];
+        let mut spawn = |task_id| {
+            let (tx, rx) = oneshot::channel::<()>();
+            senders.push(tx);
+            let task = async move {
+                let _ = rx.await;
+            };
+            block_on(spawn_handle.spawn(
+                task,
+                CommandPri::Normal,
+                task_id,
+                TaskMetadata::default(),
+                None,
+            ))
+        };
+
+        spawn(1).unwrap();
+        spawn(2).unwrap();
+
+        // Lower the limit to 2*1 = 2 through another handle.
+        config_handle.set_max_tasks_per_worker(1);
+        match spawn(3) {
+            Err(ReadPoolError::UnifiedReadPoolFull) => {}
+            res => panic!("should return full error, got {:?}", res),
+        }
+
+        // Scaling the pool through another handle raises the limit to 3*1 = 3.
+        config_handle.scale_pool_size(3);
+        assert_eq!(spawn_handle.get_normal_pool_size(), 3);
+        spawn(4).unwrap();
+        match spawn(5) {
+            Err(ReadPoolError::UnifiedReadPoolFull) => {}
+            res => panic!("should return full error, got {:?}", res),
+        }
     }
 
     #[test]
