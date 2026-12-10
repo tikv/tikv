@@ -1,16 +1,18 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 
+use engine_traits::CF_DEFAULT;
 use kvproto::kvrpcpb::IsolationLevel;
 use tikv_util::Either;
 use txn_types::{Key, KvPair, LastChange, OldValue, TimeStamp, TsSet, Value, ValueEntry, WriteRef};
 
 use super::{Error, ErrorInner, Result};
 use crate::storage::{
-    kv::{Snapshot, Statistics},
+    kv::{CursorBuilder, ScanMode, Snapshot, Statistics, kv_processed_size},
     metrics::*,
     mvcc::{
         EntryScanner, Error as MvccError, ErrorInner as MvccErrorInner, NewerTsCheckState,
         PointGetter, PointGetterBuilder, Scanner as MvccScanner, ScannerBuilder,
+        near_load_data_by_write,
     },
 };
 
@@ -548,6 +550,79 @@ impl<S: Snapshot> SnapshotStore<S> {
     #[inline]
     pub fn is_fill_cache(&self) -> bool {
         self.fill_cache
+    }
+
+    /// Samples the rows in `[lower, upper)` that are visible at the start ts
+    /// of this store from a fraction of the write CF blocks; see
+    /// [`engine_traits::Snapshot::sample_mvcc_rows`]. `f` gets the encoded
+    /// key of a row without its timestamp, and the value of the row. The
+    /// reads are added to `statistics`.
+    ///
+    /// The sample does not check locks, so only a read-committed store
+    /// samples. Returns false, without a call to `f`, if this store or its
+    /// snapshot cannot sample.
+    pub fn sample_mvcc_rows(
+        &self,
+        lower: &Key,
+        upper: &Key,
+        spacing: u64,
+        seed: u64,
+        statistics: &mut Statistics,
+        f: &mut dyn FnMut(&[u8], Value),
+    ) -> Result<bool> {
+        if self.isolation_level != IsolationLevel::Rc {
+            return Ok(false);
+        }
+        self.verify_range(&Some(lower.clone()), &Some(upper.clone()))?;
+        // The rows do not come in key order, so the cursor must move both
+        // ways.
+        let mut default_cursor = CursorBuilder::new(&self.snapshot, CF_DEFAULT)
+            .fill_cache(false)
+            .scan_mode(ScanMode::Mixed)
+            .build()?;
+        let mut error = None;
+        let sampled = self.snapshot.sample_mvcc_rows(
+            lower,
+            upper,
+            self.start_ts,
+            spacing,
+            seed,
+            &mut |key, short_value, start_ts| {
+                if error.is_some() {
+                    return;
+                }
+                let value = match short_value {
+                    Some(v) => v.to_vec(),
+                    None => {
+                        let user_key = Key::from_encoded_slice(key);
+                        match near_load_data_by_write(
+                            &mut default_cursor,
+                            &user_key,
+                            start_ts.into(),
+                            statistics,
+                        ) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                error = Some(e);
+                                return;
+                            }
+                        }
+                    }
+                };
+                statistics.write.processed_keys += 1;
+                statistics.processed_size += kv_processed_size(key.len(), value.len());
+                f(key, value);
+            },
+        )?;
+        if let Some(e) = error {
+            return Err(Error::from(e));
+        }
+        let Some(stats) = sampled else {
+            return Ok(false);
+        };
+        statistics.write.next += stats.keys;
+        statistics.write.block_read_count += stats.block_reads;
+        Ok(true)
     }
 
     fn verify_range(&self, lower_bound: &Option<Key>, upper_bound: &Option<Key>) -> Result<()> {

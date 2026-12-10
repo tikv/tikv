@@ -2,14 +2,14 @@
 
 use std::{num::NonZeroU64, sync::Arc};
 
-use engine_traits::{CfName, IterOptions, Peekable, ReadOptions, Snapshot};
+use engine_traits::{CfName, IterOptions, MvccSampleStats, Peekable, ReadOptions, Snapshot};
 use kvproto::kvrpcpb::ExtraOp as TxnExtraOp;
 use pd_client::BucketMeta;
 use raftstore::{
     Error as RaftServerError,
     store::{RegionIterator, RegionSnapshot, TxnExt},
 };
-use txn_types::{Key, Value};
+use txn_types::{Key, TimeStamp, Value};
 
 use crate::{
     self as kv, Error, Error as KvError, ErrorInner, Iterator as EngineIterator,
@@ -100,6 +100,25 @@ impl<S: Snapshot> EngineSnapshot for RegionSnapshot<S> {
             "injected error for iter_cf"
         )));
         RegionSnapshot::iter(self, cf, iter_opt).map_err(kv::Error::from)
+    }
+
+    fn sample_mvcc_rows(
+        &self,
+        start: &Key,
+        end: &Key,
+        read_ts: TimeStamp,
+        spacing: u64,
+        seed: u64,
+        f: &mut dyn FnMut(&[u8], Option<&[u8]>, u64),
+    ) -> kv::Result<Option<MvccSampleStats>> {
+        Ok(box_try!(self.get_snapshot().sample_mvcc_rows(
+            &keys::data_key(start.as_encoded()),
+            &keys::data_key(end.as_encoded()),
+            read_ts.into_inner(),
+            spacing,
+            seed,
+            &mut |key, value, start_ts| f(keys::origin_key(key), value, start_ts),
+        )))
     }
 
     #[inline]

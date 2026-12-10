@@ -25,14 +25,22 @@ use tikv_util::{
 };
 use tipb::{self, AnalyzeColumnsReq};
 
-use super::{cmsketch::CmSketch, fmsketch::FmSketch, histogram::Histogram};
+use super::{
+    block_sample::{AnalyzeStorage, sample_blocks},
+    cmsketch::CmSketch,
+    fmsketch::FmSketch,
+    histogram::Histogram,
+};
 use crate::{
     coprocessor::{MEMTRACE_ANALYZE, dag::TikvStorage, metrics, *},
     storage::{Snapshot, SnapshotStore, Statistics},
 };
 
 pub(crate) struct RowSampleBuilder<S: Snapshot, F: KvFormat> {
-    pub(crate) data: BatchTableScanExecutor<TikvStorage<SnapshotStore<S>>, F>,
+    pub(crate) data: BatchTableScanExecutor<AnalyzeStorage<S>, F>,
+    /// Set if the rows come from a block sample, which read each visible row
+    /// with probability `1 / spacing`.
+    block_spacing: Option<u64>,
     /// Accumulated storage statistics for this request. Filled per batch so
     /// that collect_scan_statistics can report request-scoped stats (see
     /// merge_storage_stats_into).
@@ -50,12 +58,13 @@ pub(crate) struct RowSampleBuilder<S: Snapshot, F: KvFormat> {
 }
 
 impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
-    pub(crate) fn new(
+    pub(crate) async fn new(
         mut req: AnalyzeColumnsReq,
         storage: TikvStorage<SnapshotStore<S>>,
         ranges: Vec<KeyRange>,
         quota_limiter: Arc<QuotaLimiter>,
         is_auto_analyze: bool,
+        enable_block_sampling: bool,
     ) -> Result<Self> {
         let columns_info: Vec<_> = req.take_columns_info().into();
         if columns_info.is_empty() {
@@ -72,6 +81,29 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
         } else {
             None
         };
+        let mut accumulated_storage_stats = Statistics::default();
+        let sampled = match ndv_rate {
+            Some(rate) if enable_block_sampling => {
+                let mut sample = quota_limiter.new_sample(false);
+                let sampled = {
+                    let _guard = sample.observe_cpu();
+                    sample_blocks(&storage, &ranges, rate, &mut accumulated_storage_stats)?
+                };
+                sample.add_iops(report_storage_reads(&accumulated_storage_stats));
+                sample.add_read_bytes(accumulated_storage_stats.processed_size);
+                consume_quota(&quota_limiter, sample).await;
+                sampled
+            }
+            _ => None,
+        };
+        // The rows of a block sample are already selected for NDV.
+        let (storage, row_rate, block_spacing) = match sampled {
+            Some(rows) => {
+                let spacing = rows.spacing;
+                (AnalyzeStorage::Sampled(rows), None, Some(spacing))
+            }
+            None => (AnalyzeStorage::Scan(storage), ndv_rate, None),
+        };
         let mut table_scanner = BatchTableScanExecutor::new(
             storage,
             Arc::new(EvalConfig::default()),
@@ -82,16 +114,17 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
             false, // Streaming mode is not supported in Analyze request, always false here
             req.take_primary_prefix_column_ids(),
         )?;
-        if let Some(rate) = ndv_rate {
+        if let Some(rate) = row_rate {
             table_scanner.sample_rows(rate);
         }
         Ok(Self {
             data: table_scanner,
-            accumulated_storage_stats: Statistics::default(),
+            block_spacing,
+            accumulated_storage_stats,
             max_sample_size: req.get_sample_size() as usize,
             max_fm_sketch_size: req.get_sketch_size() as usize,
             sample_rate: req.get_sample_rate(),
-            ndv_rate,
+            ndv_rate: block_spacing.map(|s| 1.0 / s as f64).or(ndv_rate),
             columns_info,
             column_groups: req.take_column_groups().into(),
             quota_limiter,
@@ -234,12 +267,21 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
                 }
             }
 
-            if self.ndv_rate.is_some() {
+            if self.block_spacing.is_some() {
+                // The block sample charged its reads when it ran.
+                read_size = 0;
+            } else if self.ndv_rate.is_some() {
                 // A skipped row fills no columns, but storage still reads it.
                 read_size = self.data.peek_scanned_bytes_sum() - scanned_bytes_before;
             }
             sample.add_read_bytes(read_size);
             consume_quota(&self.quota_limiter, sample).await;
+        }
+        if let Some(spacing) = self.block_spacing {
+            // The rows of a block sample are 1 / spacing of the visible rows
+            // on average.
+            let base = collector.mut_base();
+            base.count = base.count.saturating_mul(spacing);
         }
         for i in 0..self.column_groups.len() {
             let offsets = self.column_groups[i].get_column_offsets();

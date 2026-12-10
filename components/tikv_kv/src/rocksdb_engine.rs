@@ -17,7 +17,8 @@ use engine_rocks::{
     RocksCfOptions, RocksDbOptions, RocksEngine as BaseRocksEngine, RocksEngineIterator, get_env,
 };
 use engine_traits::{
-    CfName, Engines, IterOptions, Iterable, Iterator, KvEngine, Peekable, ReadOptions,
+    CfName, Engines, IterOptions, Iterable, Iterator, KvEngine, MvccSampleStats, Peekable,
+    ReadOptions,
 };
 use file_system::IoRateLimiter;
 use futures::{
@@ -32,7 +33,7 @@ use raftstore::{
 };
 use tempfile::{Builder, TempDir};
 use tikv_util::worker::{Runnable, Scheduler, Worker};
-use txn_types::{Key, Value};
+use txn_types::{Key, TimeStamp, Value};
 
 use super::{
     Callback, DummySnapshotExt, Engine, Error, ErrorInner, Iterator as EngineIterator, Modify,
@@ -370,6 +371,27 @@ impl Snapshot for Arc<RocksSnapshot> {
     fn iter(&self, cf: CfName, iter_opt: IterOptions) -> Result<Self::Iter> {
         trace!("RocksSnapshot: create cf iterator");
         Ok(self.iterator_opt(cf, iter_opt)?)
+    }
+
+    // The keys of this engine have no data prefix.
+    fn sample_mvcc_rows(
+        &self,
+        start: &Key,
+        end: &Key,
+        read_ts: TimeStamp,
+        spacing: u64,
+        seed: u64,
+        f: &mut dyn FnMut(&[u8], Option<&[u8]>, u64),
+    ) -> Result<Option<MvccSampleStats>> {
+        Ok(engine_traits::Snapshot::sample_mvcc_rows(
+            &**self,
+            start.as_encoded(),
+            end.as_encoded(),
+            read_ts.into_inner(),
+            spacing,
+            seed,
+            f,
+        )?)
     }
 
     fn ext(&self) -> DummySnapshotExt {

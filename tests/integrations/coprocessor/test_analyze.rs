@@ -7,6 +7,7 @@ use kvproto::{
 use protobuf::Message;
 use test_coprocessor::*;
 use test_storage::*;
+use tikv::{server::Config, storage::TestEngineBuilder};
 use tipb::{
     AnalyzeColumnGroup, AnalyzeColumnsReq, AnalyzeColumnsResp, AnalyzeIndexReq, AnalyzeIndexResp,
     AnalyzeReq, AnalyzeType,
@@ -423,6 +424,78 @@ fn test_analyze_sampling_bernoulli() {
     assert_eq!(collector.get_count(), 9);
     assert_eq!(collector.get_samples().len(), 9);
     assert_eq!(collector.get_total_size(), vec![72, 56, 9, 56]);
+}
+
+#[test]
+fn test_analyze_sampling_blocks() {
+    let data = vec![
+        (1, Some("name:0"), 2),
+        (2, Some("name:4"), 3),
+        (4, Some("name:3"), 1),
+        (5, None, 4),
+        (6, Some("name:1"), 1),
+        (7, Some("name:1"), 1),
+        (8, Some("name:1"), 1),
+        (9, Some("name:2"), 1),
+        (10, Some("name:2"), 1),
+    ];
+
+    let product = ProductTable::new();
+    let mut cfg = Config::default();
+    cfg.end_point_enable_analyze_block_sampling = true;
+    let (_, endpoint, _) = init_data_with_details(
+        Context::default(),
+        TestEngineBuilder::new().build().unwrap(),
+        &product,
+        &data,
+        true,
+        &cfg,
+    );
+
+    // Returns the count and the NDV sample count of the response.
+    let analyze = |ndv_rate: f64, isolation_level: IsolationLevel, ranges: Vec<KeyRange>| {
+        let mut req = new_analyze_sampling_req(&product, 1, 0, 0.0);
+        let mut analyze_req: AnalyzeReq = protobuf::parse_from_bytes(req.get_data()).unwrap();
+        analyze_req.mut_col_req().set_ndv_rate(ndv_rate);
+        analyze_req.mut_col_req().set_sketch_size(1000);
+        req.set_data(analyze_req.write_to_bytes().unwrap());
+        req.set_ranges(ranges.into());
+        req.mut_context().set_isolation_level(isolation_level);
+        let resp = handle_request(&endpoint, req);
+        assert!(resp.get_other_error().is_empty(), "{:?}", resp);
+        let analyze_resp: AnalyzeColumnsResp = protobuf::parse_from_bytes(resp.get_data()).unwrap();
+        let collector = analyze_resp.get_row_collector();
+        let selected = collector.get_ndv_sample_count();
+        // The ids are distinct, so each selected row adds one hash.
+        assert_eq!(
+            collector.get_fm_sketch()[0].get_hashset().len(),
+            selected as usize
+        );
+        (collector.get_count(), selected)
+    };
+
+    // All rows are in the memtable, which keeps each row with probability
+    // 1 / spacing. The count of a block sample is the count of the kept rows
+    // times the spacing, so it is even at a spacing of 2. A scan counts all
+    // 9 rows.
+    let all = vec![product.get_record_range_all()];
+    let (count, selected) = analyze(0.5, IsolationLevel::Rc, all.clone());
+    assert_eq!(count, 2 * selected);
+    let ranges = vec![
+        product.get_record_range(1, 4),
+        product.get_record_range(5, 10),
+    ];
+    let (count, selected) = analyze(0.5, IsolationLevel::Rc, ranges);
+    assert_eq!(count, 2 * selected);
+    // The sample does not check locks, so a snapshot-isolation request scans.
+    assert_eq!(analyze(0.5, IsolationLevel::Si, all.clone()).0, 9);
+    // A spacing of 1 scans, and the scan selects all rows at this rate.
+    assert_eq!(
+        analyze(1.0 - f64::EPSILON, IsolationLevel::Rc, all.clone()),
+        (9, 9)
+    );
+    // The spacing saturates at u64::MAX, so no row is kept.
+    assert_eq!(analyze(f64::MIN_POSITIVE, IsolationLevel::Rc, all), (0, 0));
 }
 
 #[test]

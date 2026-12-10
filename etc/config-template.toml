@@ -325,6 +325,10 @@
 ## Leave unset (or set to 0) to share the ordinary coprocessor semaphore.
 # end-point-max-bg-concurrency = 0
 
+## Whether a full-sampling Analyze with an NDV rate below 1/2 in read-committed
+## isolation samples the data blocks of the write CF instead of a full scan.
+# end-point-enable-analyze-block-sampling = false
+
 ## Max bytes that snapshot can interact with disk in one second. It should be
 ## set based on your disk performance. Only write flow is considered, if
 ## partitioned-raft-kv is used, read flow is also considered and it will be estimated

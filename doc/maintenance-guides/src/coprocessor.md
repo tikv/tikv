@@ -167,10 +167,18 @@ collection and finalization are in `src/coprocessor/batch.rs`.
   Scan batches count skipped rows and remain bounded by visible rows.
   Sampled Analyze charges background read bandwidth for all scanned KV bytes,
   including rows not selected for NDV.
+- With `server.end-point-enable-analyze-block-sampling` on, a read-committed
+  full-sampling request with `ndv_rate` below 1/2 samples write CF data blocks
+  instead of a scan (`statistics/block_sample.rs`). Each block, and each
+  memtable row, is read with probability `1 / spacing`, where `spacing` is
+  `1 / ndv_rate` rounded down. Locks are not checked. The request scans if the
+  range holds range deletions or the engine cannot sample blocks. The sampled
+  rows stay in memory until the request ends, with no hard limit.
 - Sampled responses set `RowSampleCollector.ndv_sample_count`, including zero.
-  `count` counts all visible rows. TiKV scales NULL counts and sizes by the
-  actual visible-row / selected-row ratio when serializing the response, after
-  any batch merges. TiDB adds these population estimates as usual.
+  `count` counts all visible rows; after a block sample it is the
+  selected-row count times `spacing`, an estimate. TiKV scales NULL counts and
+  sizes by the `count` / selected-row ratio when serializing the response,
+  after any batch merges. TiDB adds these population estimates as usual.
   Each FMSketch keeps disjoint singleton and repeated hash sets under one mask
   and size limit. TiDB estimates NDV after merging the sketches. Missing
   `ndv_rate` or a rate of one keeps the full-input path and omits
