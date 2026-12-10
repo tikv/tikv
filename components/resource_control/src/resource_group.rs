@@ -921,11 +921,7 @@ impl ResourceGroupManager {
                 })
             };
             if let Some((queue, policy)) = target {
-                queue.charge_remote_penalty(
-                    &policy,
-                    ctx.override_priority as u32,
-                    Duration::from_micros(cost_us),
-                );
+                queue.charge_remote_penalty(&policy, Duration::from_micros(cost_us));
             }
         }
         // The one place that runs once per request, before admission control.

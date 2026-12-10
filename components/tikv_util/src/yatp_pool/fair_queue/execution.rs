@@ -16,8 +16,8 @@ use yatp::{
 };
 
 use super::{
-    GroupPolicy, Shared,
-    scheduler::{QueueKey, ScheduledTask, weighted_vt},
+    Shared,
+    scheduler::{GroupState, QueueKey, ScheduledTask, weighted_vt},
     task::TaskRecord,
 };
 use crate::{task_reschedule::PollRescheduleContextGuard, time::LazyInstant};
@@ -42,7 +42,7 @@ pub(super) fn with_active_for_test<R>(
 // Exposed fields support white-box scheduler tests. Production code accesses
 // dispatch state through this module's execution APIs.
 pub(super) struct Dispatch {
-    pub(super) policy: Arc<GroupPolicy>,
+    pub(super) group: Arc<GroupState>,
     pub(super) shared: Arc<Shared>,
     pub(super) record: Arc<TaskRecord>,
     pub(super) queue_key: QueueKey,
@@ -74,8 +74,8 @@ pub(super) fn prepare_dispatch(shared: &Arc<Shared>, scheduled: ScheduledTask) -
         );
         *p.borrow_mut() = Some(Dispatch {
             shared: shared.clone(),
+            group: scheduled.group,
             record: entry.record,
-            policy: scheduled.policy,
             queue_key: scheduled.queue_key,
             weight: scheduled.weight,
             reserved_vt: scheduled.reserved_vt,
@@ -116,8 +116,8 @@ impl Dispatch {
         self.shared
             .metrics
             .record_worker_poll(wall, self.cpu_charged);
-        self.shared.scheduler.settle(
-            self.queue_key,
+        self.shared.scheduler.settle_group(
+            &self.group,
             self.reserved_vt,
             weighted_vt(wall, self.weight),
         );
@@ -128,11 +128,9 @@ impl Dispatch {
         if !self.needs_settlement {
             // FutureRunner can repoll inline. Capture a new slice weight while
             // retaining the dispatch group queue, including after a metadata update.
-            self.weight = self.policy.weight();
+            self.weight = self.group.policy.weight();
             self.reserved_vt = weighted_vt(self.shared.config.slice_precharge, self.weight);
-            self.shared
-                .scheduler
-                .reserve(self.queue_key, self.reserved_vt);
+            self.group.clock.reserve(self.reserved_vt);
         }
         self.wall_start = Instant::now();
         self.cpu_start = ThreadTime::now();
@@ -144,10 +142,10 @@ impl Dispatch {
 impl Drop for Dispatch {
     fn drop(&mut self) {
         self.settle();
-        let release = self
-            .shared
-            .scheduler
-            .finish_dispatch(self.queue_key, &self.record);
+        let release =
+            self.shared
+                .scheduler
+                .finish_dispatch(&self.group, self.queue_key.0, &self.record);
         if release {
             self.record.release();
         }
@@ -254,12 +252,15 @@ pub async fn yield_if_fair_cpu_exhausted(now: &mut LazyInstant) -> bool {
 
 /// Resolve only the task being requeued by this pool's current runner.
 /// Release all TLS borrows before a caller drops a waker or consults history.
-pub(super) fn continuation_record(shared: &Arc<Shared>, id: u64) -> Option<Arc<TaskRecord>> {
+pub(super) fn continuation_record(
+    shared: &Arc<Shared>,
+    id: u64,
+) -> Option<(Arc<TaskRecord>, QueueKey)> {
     ACTIVE.with(|active| {
         let active = active.borrow();
         let dispatch = active.as_ref()?.borrow();
         (dispatch.record.id == id && Arc::ptr_eq(&dispatch.shared, shared))
-            .then(|| dispatch.record.clone())
+            .then(|| (dispatch.record.clone(), dispatch.queue_key))
     })
 }
 

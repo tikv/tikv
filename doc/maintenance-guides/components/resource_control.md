@@ -136,30 +136,24 @@ The provider returns an `Arc<GroupPolicy>` containing canonical name, identity,
 configured priority, positive weight, and retirement state. The fair queue
 owns scheduling VT and the pool-wide CPU gate.
 
-`State::groups` stores one `GroupState` per RG generation. All priorities in
-the group share its committed VT, outstanding reservations, active dispatch
-count, live admission count, and task history. A request priority override
-selects its queue while preserving the group's accumulated service.
-Each business priority has its own lazily allocated `TaskQueues`, a three-level
-MLFQ with FIFO ordering within each level. `QueueKey = (priority, group_id)`
-identifies this queue for task lookup and cancellation. `FairTaskCell` wraps
-the YATP task cell and its task record.
+The scheduler registry stores one shared group per RG generation. Priorities
+within a group share its ordering VT, live admission count and task history.
+A priority override selects the MLFQ for that priority. Each MLFQ has three
+concurrent skip lists keyed by enqueue sequence. A wake or yield gives the
+task a new sequence at the tail of its level.
 
 Read the implementation under `components/tikv_util/src/yatp_pool/fair_queue/`
 in this order:
 
 - `mod.rs`: public interfaces and the YATP push/pop adapter.
-- `scheduler.rs`: locked state transitions, VT, capacity and ready indexes.
-- `task_queues.rs`: `TaskQueues` orders tasks within one RG and business priority;
-  task history stays with the resource group's `TaskLevelManager`.
-- `task.rs`: TaskRecord, permit, future slot and cancellation ownership.
+- `scheduler.rs`: group registry, selection, admission and dispatch slots.
+- `service_clock.rs`: weighted service, outstanding reservations and placement on arrival.
+- `task_queues.rs`: FIFO within each MLFQ level, cancellation and tail eviction.
+- `task.rs`: task records, queue locations, permits and cancellation ownership.
 - `execution.rs`: TLS dispatch context, per-poll accounting and checkpoints.
 - `cpu_budget.rs`: the independently locked CPU bucket and retry decisions.
 
-`GroupState` and `State` are private to the scheduler. White-box
-scheduling and lifecycle regressions live in the inline `#[cfg(test)] mod tests`
-at the end of `scheduler.rs`. This child module can inspect the ledger without
-exposing fields to production callers.
+Scheduling and lifecycle regression tests live at the end of `scheduler.rs`.
 The adapter passes a scheduling result to `execution::prepare_dispatch`; only execution
 owns the prepared/active TLS and initializes dispatch clocks. CPU tests use
 test-only balance helpers rather than exposing a bucket mutex guard. Keep
@@ -167,9 +161,9 @@ the remaining `pub(super)` operations scoped to this fair-queue component;
 avoid adding field getters that merely duplicate shared internal records.
 
 Keep policy constants in their owning modules: priority bounds in `mod.rs`,
-VT/capacity in `scheduler.rs`, level thresholds/probabilities in `task_queues.rs`,
-CPU checkpoint timing in `execution.rs`, and refill/credit limits in
-`cpu_budget.rs`. Equal durations with different purposes remain independent.
+VT scale in `service_clock.rs`, capacity in `scheduler.rs`, level thresholds and
+probabilities in `task_queues.rs`, CPU checkpoints in `execution.rs`, and refill
+and credit limits in `cpu_budget.rs`. Equal durations with different purposes remain independent.
 Comments should state units, ownership and concurrency constraints.
 
 VT amounts use the `_vt` suffix.
@@ -193,7 +187,7 @@ Identity and update rules:
   rate in raw mode). Zero quota and default's unlimited sentinel use
   `min(10 * max(10000, largest normal quota), MAX_RU_QUOTA)` instead.
   Changing this reference weight updates only special handles; ordinary
-  groups keep their units and the queue retains committed progress.
+  groups keep their units and the queue retains charged service.
 - The registry serializes metadata publication. It never calls the scheduler
   or destroys tasks while holding its lock. Consumers must not call the
   provider while holding a scheduler lock that can be reentered.
@@ -213,13 +207,14 @@ Read admission and accounting:
   It uses the legacy conversion of whole CPU microseconds plus one microsecond
   per whole write byte. For example, 1.5 ms and 200 bytes give 1,700 µs of
   equivalent service. The fair queue applies the group's current weight to
-  this service and advances its shared committed VT. Subsequent yields,
+  this service and advances its shared ordering VT. Subsequent yields,
   wakeups and repolls account only for local service.
 - Clients normally send canonical RG names. The remote charge follows the
   legacy byte-exact lookup, falling back to default for an unknown name.
-  An idle group adds the weighted remote cost to its saved committed VT
-  before applying the placement rule below for the RPC's effective priority.
-  Charging a runnable group immediately updates its rank at every queued priority.
+  Each report advances the RG's committed VT, including while it is idle.
+  First placement adds all earlier reports to the starting position. On a
+  later return, reported service first closes any gap to the placement floor.
+  All priorities share this ledger. Local CPU tokens pay for local CPU only.
 - `resource-control.enable-read-pool-remote-penalty` defaults to `true`,
   preserving master's default treatment of remote service. An online change
   applies to future reports after the cached setting refreshes. Disabling it
@@ -235,7 +230,7 @@ Read admission and accounting:
   CPU-threshold and autoscaling behavior.
 - YATP prestarts surplus physical workers for online growth, and its Custom
   queue can be popped before those workers park. The fair queue therefore
-  bounds active dispatches under its existing scheduler lock. The bound is
+  reserves dispatch slots atomically. The bound is
   installed before workers start and updated by `scale_pool_size`. Only
   `Dispatch::drop` releases a slot; inline repolls and cancellation of a running
   task do not release it early. Lowering the bound lets current dispatches
@@ -243,45 +238,47 @@ Read admission and accounting:
   `Pending` with a 1ms retry, while `has_ready_task` still signals queued work
   to the current runner for preemption. Online growth retains YATP's wake
   behavior: new submissions or worker turnover activate the additional threads.
-- Dispatch picks the highest runnable business priority, then the group with
-  the lowest committed-plus-reserved VT at that priority. Each nonempty
-  `(priority, group_id)` has a ready-index entry. Selecting a task and reserving
-  its slice update every runnable priority of that group under one lock, so the
-  next worker sees the reservation even if it selects a different priority.
-  Lower-priority work remains visible to eviction when its group also has
-  queued higher-priority work.
-- Each priority advances its reference VT to the minimum committed VT among
-  groups with queued work or an outstanding dispatch at that priority.
-  A worker taking the last queued task keeps the group in that minimum until
-  its dispatch finishes. The reference never decreases and keeps its last
-  value while the priority has no work.
-  Before its first dispatch in this pool, an idle group starts at least at
-  the current reference. On later arrivals an idle group can retain up to
-  `readpool.unified.max-idle-service-lag` of equivalent service, converted to
-  VT at its current weight. The default is `1s`. Setting `0ms` brings the
-  group up to the reference after accounting for remote service.
-  The window is independent of the cooperative time slice and of how long the
-  group was idle. The group must have no queued work at any priority and no active
-  dispatch. Enqueue rechecks the reference after admission. Synchronous
-  continuations skip placement. Refundable precharges do not advance the reference.
+- Each worker scans the registered groups under a shared registry lock. It picks
+  the highest runnable business priority, then the smallest weighted rank at
+  that priority. The rank is committed VT plus outstanding reservations.
+  Each worker rotates exact ties independently. Concurrent workers can
+  select the same group before its reservation becomes visible. If a candidate
+  is no longer available, try other candidates at that priority before
+  descending or parking. Eviction uses the same rule in reverse order.
+- Each group has a short ledger lock. A poll settles its own reservation
+  and adds weighted wall time. Selection reads the published atomic ranks.
+- Place a group on its first enqueue. After that, an independent arrival or
+  I/O wake can trigger placement once all priority queues that received
+  independent demand have drained. A synchronous continuation alone leaves
+  the next independent arrival eligible for placement. This bounds how much
+  credit a group using a single worker can bring to a burst against a
+  backlogged peer. An independent arrival at HIGH preserves the shared VT
+  while NORMAL still has an outstanding backlog.
+- At placement, sample the least committed VT of other same-priority groups
+  with queued work, then of those still running if no peer is queued. With no
+  competitors use the pool-wide most recently settled VT. Reservations never
+  enter this reference. A new group starts at the reference plus any prior remote
+  charges. An existing group keeps at most `max-idle-service-lag` worth of
+  credit relative to that reference, converted at its current weight.
+  First arrivals are order-dependent when new groups already carry remote
+  service. For example, two new groups each reporting `D` in an empty pool
+  can start at `D` and `2D` when the second samples the first waiting group.
+  The default is `1s` of group service. Concurrent arrivals can observe
+  different peers; the credit limit does not bound a query's wall-clock wait.
 - The internal scheduler task ID identifies one live task for lookup and
   cancellation. The reusable MLFQ history task ID tracks accumulated task time
   across priorities of the same group.
 - CPU ratio, per-RG base capacity, precharge, and idle service lag are startup
   settings. Global capacity follows configured workers times tasks per worker, and
   online changes update the queue shared by existing handles.
-- The atomic queued-nonempty hint is only for YATP preemption. Publish its
-  final value under the scheduler lock after queue changes, without exposing
-  the temporary empty state of a retirement transfer. `pop` and parking
-  validation still inspect locked state; a false hint cannot justify Empty.
-  `has_ready_task` keeps its CPU-first check and ignores the dispatch limit.
-  Derive empty/nonempty transitions from locked task locations, without an
-  atomic read on each queue operation. The publication helpers assume one
-  successful insertion/removal; reconsider their conditions for batch changes.
-- A synchronous requeue may reuse its TaskRecord from ACTIVE only when both the
-  scheduler ID and pool identity match. Release TLS borrows before touching
-  wakers/history; the final locked enqueue still checks closed, cancelled and
-  released. External and asynchronous submissions retain the registry lookup.
+- The ready-work hint lets a running worker yield even when all dispatch slots
+  are occupied. Keep it consistent with enqueue, pop, cancellation, eviction
+  and retirement transfers. Publication must account for concurrent selection
+  and YATP parking.
+- A synchronous requeue may reuse its task record from ACTIVE only when the
+  scheduler ID and pool identity match. A task's location serializes its
+  publication and cancellation. Late wakes on closed or released tasks must
+  never recreate their admission or queue state.
 - CPU checkpoints combine consume and retry under one CPU lock, preserving
   both refill observations with fresh timestamps sampled inside that lock.
   Settlement samples poll wall time for VT and metrics before taking the CPU
@@ -296,11 +293,10 @@ references the task's `FutureSlot`. A slot owns a boxed pinned future behind a
 per-task mutex. Cancel uses `try_lock`, never waits for a running poll, and
 drops extracted futures outside locks to break IO-waker retention cycles.
 Do not replace this with a strong TaskRecord-to-future ownership cycle or run
-future destructors under the scheduler lock.
+future destructors while holding scheduler or task-location locks.
 
 YATP may call `FairQueue::pop` inside `park.validate` while holding a
-`parking_lot` bucket lock. Releasing the scheduler lock does not release that
-outer lock. `pop` must not invoke the provider, task-history helpers, cancellation,
+`parking_lot` bucket lock. The outer lock remains held across scheduling. `pop` must not invoke the provider, task-history helpers, cancellation,
 or task/waker destructors. Retired queued entries move directly to the cached
 default RG's queue at the effective priority, retaining their TaskRecord and
 original live-capacity ownership,
@@ -308,8 +304,8 @@ MLFQ level/history, and schedule time. They rejoin priority/VT selection before
 dispatch. A canceled entry is cleaned up by its cancellation owner or runner
 outside the parking callback.
 
-Implementation and validation details are in
-[`resource-control-read-pool.md`](../../design/resource-control-read-pool.md).
+The scheduling and concurrent lifecycle tests are in
+[`fair_queue/scheduler.rs`](../../../components/tikv_util/src/yatp_pool/fair_queue/scheduler.rs).
 
 ## Noisy-Group Selection
 

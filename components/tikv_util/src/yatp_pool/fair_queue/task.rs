@@ -25,6 +25,7 @@ use crate::resource_control::TaskMetadata;
 /// stay weak; cancellation must still drop IO futures to break waker cycles.
 pub(super) struct TaskRecord {
     pub(super) id: u64,
+    pub(super) position: Mutex<super::scheduler::TaskPosition>,
     pub(super) group: Arc<GroupPolicy>,
     pub(super) history: Arc<TaskLevelManager>,
     pub(super) override_priority: u32,
@@ -51,6 +52,7 @@ impl TaskRecord {
     ) -> Arc<Self> {
         Arc::new(Self {
             id,
+            position: Mutex::default(),
             group,
             history,
             override_priority,
@@ -181,7 +183,7 @@ impl FairCancellation {
         let entry = record
             .shared
             .upgrade()
-            .and_then(|shared| shared.scheduler.remove_queued(record.id));
+            .and_then(|shared| shared.scheduler.remove_queued(&record));
         record.cancel();
         drop(entry);
     }

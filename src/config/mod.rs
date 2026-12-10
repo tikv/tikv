@@ -2525,8 +2525,8 @@ pub struct UnifiedReadPoolConfig {
     /// settlement.
     #[online_config(skip)]
     pub slice_precharge: ReadableDuration,
-    /// Maximum equivalent service lag an idle resource group can retain after
-    /// its first dispatch. Zero brings it up to the current reference.
+    /// Maximum equivalent service credit when independent demand returns to
+    /// a group whose backlog has drained across priorities.
     #[online_config(skip)]
     pub max_idle_service_lag: ReadableDuration,
     /// Only applies without resource control. RC pools keep configured workers

@@ -6,8 +6,8 @@
 //! then the eligible group with the least committed + reserved VT. Every
 //! priority of a group shares that VT. The selected group's MLFQ for the
 //! chosen priority supplies the task.
-//! Selection and VT precharge share one scheduler lock so concurrent workers
-//! see each other's reservations. Poll completion replaces the reservation
+//! Workers can select concurrently. Each successful pop reserves its slice
+//! in the group's shared atomic rank. Poll completion replaces the reservation
 //! with weighted wall time; the separate CPU budget charges thread CPU time.
 //!
 //! Live admission permits also cover tasks suspended on IO. Queue length,
@@ -19,6 +19,7 @@
 mod cpu_budget;
 mod execution;
 mod scheduler;
+mod service_clock;
 mod task;
 mod task_queues;
 
@@ -124,7 +125,8 @@ pub struct FairQueueConfig {
     /// Wall time reserved in VT at selection, reconciled at poll completion.
     /// This reservation does not consume CPU tokens.
     pub slice_precharge: Duration,
-    /// Maximum service lag a previously dispatched group can retain on waking.
+    /// Service credit retained when independent demand returns after the
+    /// group's backlog drains across priorities.
     pub max_idle_service_lag: Duration,
 }
 
@@ -193,6 +195,7 @@ impl FairQueue {
         self.shared.scheduler.set_parallelism(limit);
     }
 
+    /// Counters are sampled independently while workers are running.
     pub fn snapshot(&self) -> FairQueueStats {
         self.shared.scheduler.snapshot()
     }
@@ -200,18 +203,10 @@ impl FairQueue {
     /// Account for service reported by another store at RPC arrival. Like
     /// local service it advances this RG's weighted VT across all priorities.
     /// Only local execution consumes read-pool CPU tokens.
-    pub fn charge_remote_penalty(
-        &self,
-        policy: &Arc<GroupPolicy>,
-        override_priority: u32,
-        cost: Duration,
-    ) {
-        self.shared.scheduler.charge_remote_penalty(
-            policy,
-            &self.shared.default_policy,
-            override_priority,
-            cost,
-        );
+    pub fn charge_remote_penalty(&self, policy: &Arc<GroupPolicy>, cost: Duration) {
+        self.shared
+            .scheduler
+            .charge_remote_penalty(policy, &self.shared.default_policy, cost);
     }
 
     /// The permit covers the entire future, including asynchronous waiting.
@@ -242,8 +237,10 @@ impl TaskQueue<TaskCell> for FairQueue {
         // A synchronous requeue already owns the same live TaskRecord. Pool
         // identity is essential: different pools can allocate the same task ID.
         let continuation = id.and_then(|id| execution::continuation_record(&self.shared, id));
-        let is_continuation = continuation.is_some();
-        let record = continuation.or_else(|| id.and_then(|id| self.shared.scheduler.record(id)));
+        let previous_queue = continuation.as_ref().map(|(_, key)| *key);
+        let record = continuation
+            .map(|(record, _)| record)
+            .or_else(|| id.and_then(|id| self.shared.scheduler.record(id)));
         let record = match record {
             Some(record) => record,
             None if id.is_some() => {
@@ -258,11 +255,14 @@ impl TaskQueue<TaskCell> for FairQueue {
                     .shared
                     .provider
                     .group(std::str::from_utf8(metadata.group_name()).unwrap_or("default"));
-                self.shared.scheduler.create_internal_record(
+                let Some(record) = self.shared.scheduler.create_internal_record(
                     &self.shared,
                     policy,
                     metadata.override_priority(),
-                )
+                ) else {
+                    return;
+                };
+                record
             }
         };
         // TLS borrows and scheduler guards have ended before any reentrant
@@ -282,7 +282,7 @@ impl TaskQueue<TaskCell> for FairQueue {
                 task_cell: task,
                 record,
             },
-            is_continuation,
+            previous_queue,
         ) {
             entry.record.cancel();
             drop(entry);
@@ -292,7 +292,7 @@ impl TaskQueue<TaskCell> for FairQueue {
     fn pop(&self) -> PopResult<TaskCell> {
         // May run inside YATP park.validate's parking_lot bucket lock. Do not
         // call the provider, history helpers, cancellation or task destructors,
-        // even after the scheduler mutex has been released.
+        // including after releasing the registry read guard.
         loop {
             let retry_at = self.shared.cpu_budget.retry_at();
             let scheduled = match self.shared.scheduler.pop(

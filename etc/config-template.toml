@@ -144,9 +144,9 @@
 ## consumed CPU. Set to "0us" to disable precharge; maximum is "10ms".
 # slice-precharge = "500us"
 
-## Maximum equivalent service time a previously dispatched resource group may
-## lag behind the reference when it becomes runnable again. Set to "0ms" to
-## bring it up to the reference after accounting for remote service.
+## Service credit retained by an existing RG when independent demand resumes
+## after its backlog drains across priorities. The reference is the settled VT of competing RGs.
+## Set to "0ms" to place returning work at least at that reference.
 # max-idle-service-lag = "1s"
 
 [readpool.storage]
