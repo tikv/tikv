@@ -197,22 +197,6 @@ impl SubscriptionTracer {
     ///    ^                                |                       |
     ///    +-------------[Stop]-------------+--------[Stop]---------+
     /// ```
-    ///
-    /// This state is a placeholder for those regions: once they failed in the
-    /// impure operations, this would be the evidence proofing they were here.
-    ///
-    /// So we can do better when we are doing refreshing, say:
-    /// ```no_run
-    /// match task {
-    ///     Task::RefreshObserve(r) if is_pending(r) => { /* Execute the refresh. */ }
-    ///     Task::RefreshObserve(r) if is_absent(r) => { /* Do nothing. Maybe stale. */ }
-    /// }
-    /// ```
-    ///
-    /// We should execute the refresh when it is pending, because the start may
-    /// fail and then a refresh fires.
-    /// We should skip when we are going to refresh absent regions because there
-    /// may be some stale commands.
     pub fn add_pending_region(&self, region: &Region) {
         match self.0.entry(region.get_id()) {
             Entry::Occupied(ent) => warn!(
@@ -361,7 +345,7 @@ impl SubscriptionTracer {
         let mut sub = match self.get_subscription_of(new_region.get_id()) {
             Some(sub) => sub,
             None => {
-                warn!("backup stream observer refreshing pending / absent subscription."; utils::slog_region(new_region));
+                debug!("backup stream observer refreshing pending / absent subscription."; utils::slog_region(new_region));
                 return false;
             }
         };
