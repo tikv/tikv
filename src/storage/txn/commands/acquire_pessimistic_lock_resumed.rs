@@ -20,7 +20,8 @@ use crate::storage::{
         Error as MvccError, ErrorInner as MvccErrorInner, MvccTxn, ReleasedLock, SnapshotReader,
     },
     txn::{
-        Error, Result, acquire_pessimistic_lock,
+        Error, Result,
+        actions::acquire_pessimistic_lock::acquire_pessimistic_lock,
         commands::{
             Command, CommandExt, ReleasedLocks, ResponsePolicy, TypedCommand, WriteCommand,
             WriteContext, WriteResult, WriteResultLockInfo,
@@ -154,10 +155,25 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLockR
                 params.lock_only_if_exists,
                 true,
                 false,
+                params.is_shared_lock_upgrade,
+                false,
             ) {
-                Ok((key_res, old_value)) => {
+                Ok((key_res, old_value, key_locked)) => {
+                    // When `lock_only_if_exists` succeeds on an absent, unlocked row
+                    // without acquiring a lock, no future unlock will wake the
+                    // remaining waiters on this key. Pass the wakeup along now without
+                    // firing on duplicate-X re-locks where the key remains locked.
+                    if !key_locked {
+                        released_locks.push(Some(ReleasedLock::new(
+                            TimeStamp::zero(),
+                            TimeStamp::zero(),
+                            key.clone(),
+                            true,
+                        )));
+                    } else {
+                        new_locked_keys.push((params.start_ts, key.clone()));
+                    }
                     res.push(key_res);
-                    new_locked_keys.push((params.start_ts, key.clone()));
 
                     insert_old_value_if_resolved(
                         &mut old_values,

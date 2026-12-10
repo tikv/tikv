@@ -1520,10 +1520,12 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                 || io_collection_config().detailed_io_collection_enabled();
             let res = if observe_perf_context {
                 unsafe {
-                    with_perf_context::<E, _, _>(tag, || task.process_write(snapshot, context))
+                    with_perf_context::<E, _, _>(tag, || {
+                        task.process_write(snapshot, context, &txn_scheduler.inner.lock_wait_queues)
+                    })
                 }
             } else {
-                task.process_write(snapshot, context)
+                task.process_write(snapshot, context, &txn_scheduler.inner.lock_wait_queues)
             };
             let cmd_process_duration = begin_instant.saturating_elapsed();
             sched_details.cmd_process_nanos = cmd_process_duration.as_nanos() as u64;
@@ -2647,6 +2649,7 @@ mod tests {
                 Some(WaitTimeout::Default),
                 false,
                 TimeStamp::default(),
+                false,
                 false,
                 false,
                 false,
