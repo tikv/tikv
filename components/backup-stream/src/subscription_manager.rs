@@ -406,7 +406,7 @@ where
             match op {
                 ObserveOp::Start { region } => {
                     fail::fail_point!("delay_on_start_observe");
-                    self.start_observe(region, ObserveHandle::new()).await;
+                    self.start_observe(&region).await;
                     metrics::INITIAL_SCAN_REASON
                         .with_label_values(&["leader-changed"])
                         .inc();
@@ -566,97 +566,95 @@ where
 
     #[instrument(skip_all, fields(id = region.id))]
     async fn refresh_resolver(&self, region: &Region) {
-        let need_refresh_all = !self.subs.try_update_region(region);
+        if self.subs.try_update_region(region) {
+            return;
+        }
 
-        if need_refresh_all {
-            let canceled = self.subs.deregister_region_if(region, |_, _| true);
-            let handle = ObserveHandle::new();
-            if canceled {
-                if let Some(for_task) = self.find_task_by_region(region) {
-                    metrics::INITIAL_SCAN_REASON
-                        .with_label_values(&["region-changed"])
-                        .inc();
-                    let r = async {
-                        self.subs.add_pending_region(region);
-                        self.observe_over_with_initial_data_from_checkpoint(
-                            region,
-                            self.get_last_checkpoint_of(&for_task, region).await?,
-                            handle.clone(),
-                        )
-                        .await;
-                        Result::Ok(())
-                    }
-                    .await;
-                    if let Err(e) = r {
-                        warn!("failed to refresh region: will retry."; "err" => %e, utils::slog_region(region));
-                        try_send!(
-                            self.scheduler,
-                            Task::ModifyObserve(ObserveOp::NotifyStartObserveResult {
-                                region: region.clone(),
-                                handle,
-                                err: Some(Box::new(e)),
-                            })
-                        );
-                    }
-                } else {
-                    warn!(
-                        "BUG: the region {:?} is register to no task but being observed",
-                        utils::debug_region(region)
-                    );
-                }
-            }
+        if !self.subs.deregister_region_if(region, |_, _| true) {
+            // A split during retry backoff can refresh a region whose
+            // subscription has already been removed.
+            self.start_observe(region).await;
+            return;
+        }
+
+        let Some(for_task) = self.find_task_by_region(region) else {
+            warn!(
+                "BUG: the region {:?} is register to no task but being observed",
+                utils::debug_region(region)
+            );
+            return;
+        };
+        metrics::INITIAL_SCAN_REASON
+            .with_label_values(&["region-changed"])
+            .inc();
+        let handle = ObserveHandle::new();
+        let result = async {
+            self.subs.add_pending_region(region);
+            self.observe_over_with_initial_data_from_checkpoint(
+                region,
+                self.get_last_checkpoint_of(&for_task, region).await?,
+                handle.clone(),
+            )
+            .await;
+            Result::Ok(())
+        }
+        .await;
+        if let Err(err) = result {
+            warn!("failed to refresh region: will retry."; "err" => %err, utils::slog_region(region));
+            try_send!(
+                self.scheduler,
+                Task::ModifyObserve(ObserveOp::NotifyStartObserveResult {
+                    region: region.clone(),
+                    handle,
+                    err: Some(Box::new(err)),
+                })
+            );
         }
     }
 
     #[instrument(skip_all)]
-    async fn try_start_observe(&self, region: &Region, handle: ObserveHandle) -> Result<()> {
-        match self.find_task_by_region(region) {
-            None => {
-                warn!(
-                    "the region is register to no task but being observed: maybe stale, skipping";
-                    utils::slog_region(region),
-                    "task_status" => ?self.range_router,
-                );
-            }
-
-            Some(for_task) => {
-                // the extra failpoint is used to pause the thread.
-                // once it triggered "pause" it cannot trigger early return then.
-                fail::fail_point!("try_start_observe0");
-                fail::fail_point!("try_start_observe", |_| {
-                    Err(Error::Other(box_err!("Nature is boring")))
-                });
-                let tso = self.get_last_checkpoint_of(&for_task, region).await?;
-                self.observe_over_with_initial_data_from_checkpoint(region, tso, handle.clone())
-                    .await;
-            }
-        }
+    async fn try_start_observe(
+        &self,
+        task: &str,
+        region: &Region,
+        handle: ObserveHandle,
+    ) -> Result<()> {
+        // the extra failpoint is used to pause the thread.
+        // once it triggered "pause" it cannot trigger early return then.
+        fail::fail_point!("try_start_observe0");
+        fail::fail_point!("try_start_observe", |_| {
+            Err(Error::Other(box_err!("Nature is boring")))
+        });
+        let tso = self.get_last_checkpoint_of(task, region).await?;
+        self.observe_over_with_initial_data_from_checkpoint(region, tso, handle)
+            .await;
         Ok(())
     }
 
-    async fn start_observe(&self, region: Region, handle: ObserveHandle) {
-        match self.is_available(&region, &handle).await {
+    async fn start_observe(&self, region: &Region) {
+        let Some(task) = self.find_task_by_region(region) else {
+            return;
+        };
+        let handle = ObserveHandle::new();
+        match self.is_available(region, &handle).await {
             Ok(false) => {
-                warn!("stale start observe command."; utils::slog_region(&region), "handle" => ?handle);
-                // Mark here we are anyway, or once there are region change in-flight, we
-                // may lose the message.
-                self.subs.add_pending_region(&region);
+                warn!("stale start observe command."; utils::slog_region(region), "handle" => ?handle);
                 return;
             }
             Err(err) => {
-                self.issue_fatal_of(&region, err.context("failed to check stale"));
+                self.issue_fatal_of(region, err.context("failed to check stale"));
                 return;
             }
             _ => {}
         }
-        self.subs.add_pending_region(&region);
-        let res = self.try_start_observe(&region, handle.clone()).await;
+        self.subs.add_pending_region(region);
+        let res = self.try_start_observe(&task, region, handle.clone()).await;
         if let Err(err) = res {
-            warn!("failed to start observe, would retry"; "err" => %err, utils::slog_region(&region));
+            warn!("failed to start observe, would retry"; "err" => %err, utils::slog_region(region));
             try_send!(
                 self.scheduler,
                 Task::ModifyObserve(ObserveOp::NotifyStartObserveResult {
-                    region,
+                    region: region.clone(),
                     handle,
                     err: Some(Box::new(err)),
                 })
@@ -1340,6 +1338,63 @@ mod test {
             &*suite.events.lock().unwrap(),
             &[Start(1), RefreshObs(1), StartResult(1, true)]
         );
+    }
+
+    #[test]
+    fn test_region_split_during_observe_retry_backoff() {
+        let mut suite = Suite::new(FuncInitialScan(|region, _, _| {
+            if region.get_region_epoch().version == 1 {
+                return Err(Error::Other(box_err!("transient scan failure")));
+            }
+            Ok(Statistics::default())
+        }));
+        suite.insert_and_start_region(suite.region(1, 1, 1, b"a", b"b"));
+        // The first barrier waits for the failed scan to send its result. The
+        // second waits for the manager to process that result and schedule the retry.
+        suite.sync();
+        suite.sync();
+        assert_eq!(
+            *suite.events.lock().unwrap(),
+            [ObserveEvent::Start(1), ObserveEvent::StartResult(1, false)]
+        );
+
+        let split_region = suite.region(1, 2, 1, b"a", b"az");
+        suite.insert_region(split_region.clone());
+        suite.run(ObserveOp::RefreshResolver {
+            region: split_region.clone(),
+        });
+        suite.sync();
+
+        suite.advance_ms(super::backoff_for_start_observe(1).as_millis() as u64 + 1);
+        suite.sync();
+
+        let min_ts = suite.task_start_ts.next();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        suite.run(ObserveOp::ResolveRegions {
+            min_ts,
+            callback: Box::new(move |resolved| tx.send(resolved).ok().unwrap()),
+        });
+        let resolved = suite.rt.block_on(rx).unwrap();
+        suite.wait_shutdown();
+        assert_eq!(
+            suite
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| **event == ObserveEvent::Start(1))
+                .count(),
+            2,
+            "the delayed Start must run after the split"
+        );
+        let [checkpoint] = resolved.resolve_results() else {
+            panic!(
+                "expected a checkpoint for the split region, got {:?}",
+                resolved.resolve_results()
+            );
+        };
+        assert_eq!(checkpoint.region, split_region);
+        assert_eq!(checkpoint.checkpoint, min_ts);
     }
 
     #[test]
