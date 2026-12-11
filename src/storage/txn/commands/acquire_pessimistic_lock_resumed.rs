@@ -208,22 +208,30 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLockR
                     encountered_locks.push(lock_info);
                 }
                 Err(e) => {
-                    // Failed without acquiring the lock, so no release will wake up the
-                    // remaining waiters. Report the key as released to wake up the next one.
-                    let (conflict_start_ts, conflict_commit_ts) = match &e {
-                        MvccError(box MvccErrorInner::WriteConflict {
+                    // Failed without acquiring the lock. Only pass the wakeup along
+                    // when the key is actually unlocked; if a lock already exists on
+                    // this key (for example, shared holders or an own exclusive lock),
+                    // its real unlock will wake remaining waiters.
+                    if !new_locked_keys
+                        .iter()
+                        .any(|(_, locked_key)| locked_key == &key)
+                        && matches!(reader.load_lock(&key), Ok(None))
+                    {
+                        let (conflict_start_ts, conflict_commit_ts) = match &e {
+                            MvccError(box MvccErrorInner::WriteConflict {
+                                conflict_start_ts,
+                                conflict_commit_ts,
+                                ..
+                            }) => (*conflict_start_ts, *conflict_commit_ts),
+                            _ => (TimeStamp::zero(), TimeStamp::zero()),
+                        };
+                        released_locks.push(Some(ReleasedLock::new(
                             conflict_start_ts,
                             conflict_commit_ts,
-                            ..
-                        }) => (*conflict_start_ts, *conflict_commit_ts),
-                        _ => (TimeStamp::zero(), TimeStamp::zero()),
-                    };
-                    released_locks.push(Some(ReleasedLock::new(
-                        conflict_start_ts,
-                        conflict_commit_ts,
-                        key,
-                        true,
-                    )));
+                            key,
+                            true,
+                        )));
+                    }
                     res.push(PessimisticLockKeyResult::Failed(
                         StorageError::from(Error::from(e)).into(),
                     ));
@@ -560,6 +568,77 @@ mod tests {
                 (b"k1".to_vec(), 10.into(), 20.into()),
                 (b"k2".to_vec(), TimeStamp::zero(), TimeStamp::zero()),
             ]
+        );
+    }
+
+    #[test]
+    fn test_acquire_pessimistic_lock_resumed_failed_while_locked_does_not_release_key() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let ctx = Context::default();
+
+        // Key with an existing shared lock held by txns 10 and 20.
+        let cm = ConcurrencyManager::new_for_test(TimeStamp::zero());
+        let mut mvcc_txn = MvccTxn::new(10.into(), cm);
+        let mut shared_locks = txn_types::SharedLocks::new();
+        for ts in [10u64, 20u64] {
+            shared_locks
+                .insert_lock(txn_types::Lock::new(
+                    txn_types::LockType::Pessimistic,
+                    b"k_shared".to_vec(),
+                    ts.into(),
+                    1000,
+                    None,
+                    ts.into(),
+                    0,
+                    TimeStamp::zero(),
+                    false,
+                ))
+                .unwrap();
+        }
+        mvcc_txn.put_shared_locks(Key::from_raw(b"k_shared"), &shared_locks, true);
+        write(&engine, &ctx, mvcc_txn.into_modifies());
+
+        // Key with an existing committed value and own pessimistic X lock (txn 10).
+        must_prewrite_put(&mut engine, b"k_excl", b"v1", b"k_excl", 5);
+        must_commit(&mut engine, b"k_excl", 5, 8);
+        let res = must_success(
+            &mut engine,
+            vec![make_lock_waiting(b"k_excl", 10, 10, false, false)],
+        );
+        res.0[0].assert_empty();
+
+        // Unlocked key with an existing committed value.
+        must_prewrite_put(&mut engine, b"k_unlocked", b"v2", b"k_unlocked", 5);
+        must_commit(&mut engine, b"k_unlocked", 5, 8);
+
+        let mut excl_entry = make_lock_waiting(b"k_excl", 10, 10, false, false);
+        excl_entry.should_not_exist = true;
+        let mut unlocked_entry = make_lock_waiting(b"k_unlocked", 15, 15, false, false);
+        unlocked_entry.should_not_exist = true;
+
+        let (res, released_locks) = must_success_with_released_locks(
+            &mut engine,
+            vec![
+                // Fails because txn 10 already holds a shared lock on k_shared.
+                make_lock_waiting(b"k_shared", 10, 10, false, false),
+                // Fails with AlreadyExist while txn 10 still holds its X lock on k_excl.
+                excl_entry,
+                // Fails with AlreadyExist on an unlocked key: must still emit release.
+                unlocked_entry,
+            ],
+        );
+        assert_eq!(res.0.len(), 3);
+        res.0[0].unwrap_err();
+        res.0[1].unwrap_err();
+        res.0[2].unwrap_err();
+
+        let released: Vec<_> = released_locks
+            .into_iter()
+            .map(|l| (l.key.into_raw().unwrap(), l.start_ts, l.commit_ts))
+            .collect();
+        assert_eq!(
+            released,
+            vec![(b"k_unlocked".to_vec(), TimeStamp::zero(), TimeStamp::zero())]
         );
     }
 }

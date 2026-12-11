@@ -12690,6 +12690,83 @@ mod tests {
     }
 
     #[test]
+    fn test_resumed_wait_error_preserves_pending_upgrader_and_blocked_readers() {
+        let wait_10s = Some(WaitTimeout::Millis(10_000));
+        let mut h = UpgradeTestHarness::new(Some(100));
+        let raw_k = b"upgrade-resumed-err-preserves-pending-upgrader";
+        let k = Key::from_raw(raw_k);
+
+        // Schedule a delayed resumable wakeup for txn 10 after txn 5 rolls back.
+        h.exec(UpgradeTestHarness::req(&[&k], None, 5, false, false))
+            .unwrap()
+            .unwrap();
+        let (_, w1_rx) = h.spawn_waiting(
+            UpgradeTestHarness::req(&[&k], None, 6, false, false).lock_wait_timeout(wait_10s),
+        );
+        let mut resumable =
+            UpgradeTestHarness::req(&[&k], None, 10, false, false).lock_wait_timeout(wait_10s);
+        let Command::AcquirePessimisticLock(cmd) = &mut resumable.cmd else {
+            unreachable!()
+        };
+        cmd.allow_lock_with_conflict = true;
+        let (_, w2_rx) = h.spawn_waiting(resumable);
+
+        h.rollback(&k, 5);
+        let _ = w1_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Before the delayed wakeup fires, txns 10 and 20 acquire shared locks,
+        // txn 20 queues an upgrade, and txn 30 blocks as an upgrader-blocked reader.
+        h.acquire_shared(&[&k], 10);
+        h.acquire_shared(&[&k], 20);
+        let (_, up_rx) = h.spawn_waiting(
+            UpgradeTestHarness::req(&[&k], None, 20, false, true).lock_wait_timeout(wait_10s),
+        );
+        let (_, r30_rx) = h.spawn_waiting(
+            UpgradeTestHarness::req(&[&k], None, 30, true, false).lock_wait_timeout(wait_10s),
+        );
+
+        // Delayed resumable txn 10 fails against its own shared lock and must NOT
+        // emit a synthetic release that pops pending_upgrader or wakes r30.
+        let resumed_res = w2_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            resumed_res.0.as_slice(),
+            [PessimisticLockKeyResult::Failed(_)]
+        ));
+
+        // Latch-serialized shared probe confirms pending_upgrader still blocks new
+        // readers, and neither up_rx nor r30_rx was spuriously woken.
+        UpgradeTestHarness::assert_locked(
+            h.exec(UpgradeTestHarness::req(&[&k], None, 40, true, false).lock_wait_timeout(None)),
+        );
+        up_rx.try_recv().unwrap_err();
+        r30_rx.try_recv().unwrap_err();
+
+        // Once txn 10 releases its shared lock, txn 20 wakes and completes the
+        // upgrade while r30 stays blocked until txn 20 unlocks.
+        h.rollback(&k, 10);
+        UpgradeTestHarness::assert_pessimistic_retry(
+            up_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        );
+        r30_rx.try_recv().unwrap_err();
+        h.exec(UpgradeTestHarness::req(&[&k], None, 20, false, true).lock_wait_timeout(wait_10s))
+            .unwrap()
+            .unwrap();
+        txn::tests::must_pessimistic_locked(&mut h.storage.engine, raw_k, 20, 20);
+
+        h.rollback(&k, 20);
+        UpgradeTestHarness::assert_pessimistic_retry(
+            r30_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        );
+        h.exec(UpgradeTestHarness::req(&[&k], None, 30, true, false).lock_wait_timeout(None))
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
     fn test_shared_and_upgrade_in_memory_pessimistic_locks() {
         let ext = Arc::new(TxnExt::default());
         let mut storage = TestStorageBuilderApiV1::new(MockLockManager::new())

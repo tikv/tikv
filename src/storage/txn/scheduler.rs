@@ -1287,7 +1287,14 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
     ) {
         for f in expiry_futures {
             self.get_sched_pool()
-                .spawn(request_source, metadata.clone(), CommandPri::High, f, 0)
+                .spawn_opt(
+                    request_source,
+                    metadata.clone(),
+                    CommandPri::High,
+                    f,
+                    0,
+                    true,
+                )
                 .unwrap();
         }
     }
