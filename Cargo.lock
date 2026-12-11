@@ -5968,7 +5968,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 [[package]]
 name = "raft"
 version = "0.7.0"
-source = "git+https://github.com/tikv/raft-rs?branch=master#ad13f3d90780f53aea2488c6a4b76c0d334bf136"
+source = "git+https://github.com/tikv/raft-rs?branch=master#975ce718a4116b43a9491d90292bb4183f1c65d4"
 dependencies = [
  "bytes",
  "fxhash",
@@ -6026,7 +6026,7 @@ dependencies = [
 [[package]]
 name = "raft-proto"
 version = "0.7.0"
-source = "git+https://github.com/tikv/raft-rs?branch=master#ad13f3d90780f53aea2488c6a4b76c0d334bf136"
+source = "git+https://github.com/tikv/raft-rs?branch=master#975ce718a4116b43a9491d90292bb4183f1c65d4"
 dependencies = [
  "bytes",
  "protobuf 2.8.0",

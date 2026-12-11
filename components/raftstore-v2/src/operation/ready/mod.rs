@@ -451,6 +451,18 @@ impl<EK: KvEngine, ER: RaftEngine> Peer<EK, ER> {
                 return;
             }
 
+            // A leader that has not committed in its term can't serve a read index
+            // request. Raft keeps a forwarded one until that commit, unless it
+            // already holds the same request or has no room left.
+            // A message of another term is not handled as a read index request:
+            // raft ignores it or steps down first.
+            let read_index_not_ready = msg_type == MessageType::MsgReadIndex
+                && (msg.get_message().get_term() == 0
+                    || msg.get_message().get_term() == self.term())
+                && self.is_leader()
+                && !self.raft_group().raft.commit_to_current_term();
+            let pre_postponed = read_index_not_ready
+                .then(|| self.raft_group().raft.pending_read_index_messages.len());
             if msg_type == MessageType::MsgReadIndex
                 && self.is_leader()
                 && self.on_step_read_index(ctx, msg.mut_message())
@@ -464,6 +476,12 @@ impl<EK: KvEngine, ER: RaftEngine> Peer<EK, ER> {
                     "message_type" => ?msg_type,
                     "err" => ?e);
             } else {
+                if pre_postponed.is_some_and(|pre| {
+                    self.is_leader()
+                        && self.raft_group().raft.pending_read_index_messages.len() == pre
+                }) {
+                    ctx.raft_metrics.message_dropped.read_index_not_ready.inc();
+                }
                 let committed_index = self.raft_group().raft.raft_log.committed;
                 self.report_commit_log_duration(ctx, pre_committed_index, committed_index);
             }
