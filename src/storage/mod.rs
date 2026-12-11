@@ -1038,7 +1038,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                     });
                                     record_network_out_bytes(value_size);
                                     update_background_egress(&egress_limiter, value_size, true);
-                                    record_logical_read_bytes(statistics.processed_size as u64);
+                                    record_logical_read_bytes(stat.processed_size as u64);
                                     consumer.consume(
                                         id,
                                         v.map_err(|e| Error::from(txn::Error::from(e)))
