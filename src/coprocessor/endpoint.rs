@@ -565,6 +565,9 @@ impl<E: Engine> Endpoint<E> {
         });
         // When this function is being executed, it may be queued for a long time, so
         // that deadline may exceed.
+        if let Some(sample) = &mut tracker.queue_sample {
+            sample.bind_running_task();
+        }
         tracker.on_scheduled();
         tracker.req_ctx.deadline.check()?;
 
@@ -597,9 +600,12 @@ impl<E: Engine> Endpoint<E> {
         tracker.buckets = latest_buckets;
         let buckets_version = tracker.buckets.as_ref().map_or(0, |b| b.version);
 
-        let mut handler = if tracker.req_ctx.cache_match_version.is_some()
-            && tracker.req_ctx.cache_match_version == snapshot.ext().get_data_version()
-        {
+        let cache_hit = tracker.req_ctx.cache_match_version.is_some()
+            && tracker.req_ctx.cache_match_version == snapshot.ext().get_data_version();
+        if let Some(sample) = &mut tracker.queue_sample {
+            sample.cache_hit = Some(cache_hit);
+        }
+        let mut handler = if cache_hit {
             // Build a cached request handler instead if cache version is matching.
             CachedRequestHandler::builder()(snapshot, &tracker.req_ctx)?
         } else {
@@ -648,6 +654,9 @@ impl<E: Engine> Endpoint<E> {
         let mut storage_stats = Statistics::default();
         handler.collect_scan_statistics(&mut storage_stats);
         tracker.collect_storage_statistics(storage_stats);
+        if let Some(sample) = &mut tracker.queue_sample {
+            sample.handler_ok = Some(result.is_ok());
+        }
         let mut resp: HandlerOutput = match result {
             Ok(output) => {
                 // On the merge path nothing is recorded here: even a ready
@@ -741,6 +750,19 @@ impl<E: Engine> Endpoint<E> {
             self.slow_log_threshold,
             resource_group,
         ));
+        if let ReadPoolHandle::Yatp {
+            fair_queue: Some(queue),
+            ..
+        } = &self.read_pool
+        {
+            let ctx = &tracker.req_ctx;
+            tracker.queue_sample = queue.sample_cop_queue(
+                ctx.context
+                    .get_resource_control_context()
+                    .get_resource_group_name(),
+                ctx.txn_start_ts.into_inner(),
+            );
+        }
         let suspend_trace = if self.read_pool.supports_task_wait_trace() {
             tracker.sample_unary_suspend()
         } else {

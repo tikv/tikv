@@ -21,6 +21,7 @@ use yatp::{queue::multilevel::TaskLevelManager, task::future::TaskCell};
 pub(super) use super::service_clock::weighted_vt;
 use super::{
     FairQueueConfig, FairQueueStats, GroupPolicy, MAX_PRIORITY, Shared, effective_priority,
+    probe::{Claim, QueueProbe},
     service_clock::{GroupClock, PlacementClock},
     task::{FairTaskPermit, TaskRecord},
     task_queues::{LEVEL_TIME_THRESHOLDS, TaskQueues},
@@ -48,6 +49,7 @@ struct PriorityQueue {
 pub(super) struct TaskPosition {
     queued: Option<(QueueKey, usize, u64)>,
     dispatches: usize,
+    ready_ns: u64,
 }
 
 pub(super) struct GroupState {
@@ -101,6 +103,7 @@ impl GroupState {
 
 pub(super) struct ScheduledTask {
     pub(super) entry: FairTaskCell,
+    pub(super) claim: Option<Claim>,
     pub(super) group: Arc<GroupState>,
     pub(super) queue_key: QueueKey,
     pub(super) weight: u64,
@@ -162,6 +165,7 @@ impl Default for WorkerState {
 }
 
 pub(super) struct Scheduler {
+    pub(super) probe: Option<Arc<QueueProbe>>,
     groups: RwLock<Groups>,
     records: [Mutex<HashMap<u64, Arc<TaskRecord>>>; RECORD_SHARDS],
     next_id: AtomicU64,
@@ -187,6 +191,7 @@ fn acquire_slot(counter: &AtomicUsize, limit: usize) -> bool {
 impl Scheduler {
     pub(super) fn new(default_policy: &Arc<GroupPolicy>, config: FairQueueConfig) -> Self {
         Self {
+            probe: QueueProbe::from_env(),
             groups: RwLock::new(HashMap::from([(
                 default_policy.id(),
                 Arc::new(GroupState::new(default_policy)),
@@ -450,6 +455,7 @@ impl Scheduler {
             )
         });
         self.queued[p as usize].fetch_add(1, Ordering::Release);
+        position.ready_ns = self.probe.as_ref().and_then(|p| p.stamp()).unwrap_or(0);
         q.tasks.push(level, seq, entry);
     }
     fn removed(&self, group: &GroupState, p: u32) {
@@ -527,15 +533,18 @@ impl Scheduler {
             .filter(|&p| self.queued[p].load(Ordering::Acquire) != 0)
             .find_map(|p| {
                 let last = worker.last_group[p].load(Ordering::Relaxed);
-                let (group, (level, entry)) = claim_ranked(
+                let (group, (level, entry, claim_ns)) = claim_ranked(
                     &groups,
                     p as u32,
                     |g| (g.clock.effective(), g.policy.id() <= last, g.policy.id()),
-                    TaskQueues::pop,
+                    |q| {
+                        let (level, entry) = q.pop()?;
+                        Some((level, entry, self.probe.as_ref().and_then(|p| p.stamp())))
+                    },
                 )?;
-                Some((p as u32, group, level, entry))
+                Some((p as u32, group, level, entry, claim_ns))
             });
-        let Some((priority, group, level, entry)) = claimed else {
+        let Some((priority, group, level, entry, claim_ns)) = claimed else {
             self.active_dispatches.fetch_sub(1, Ordering::Relaxed);
             return if self.has_queued_task() {
                 pending()
@@ -577,6 +586,12 @@ impl Scheduler {
         group.clock.dequeue(&q.queued, priority, reserved_vt);
         self.queued[priority as usize].fetch_sub(1, Ordering::Release);
         Selection::Ready(ScheduledTask {
+            claim: claim_ns.map(|ns| Claim {
+                ns,
+                ready_ns: position.ready_ns,
+                level,
+                kind: "unwrapped",
+            }),
             entry,
             group: group.clone(),
             queue_key,
@@ -672,7 +687,7 @@ impl Scheduler {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::{
         future::Future,
         pin::Pin,
@@ -699,7 +714,7 @@ mod tests {
                 .clone()
         }
     }
-    fn queue(weights: &[u64]) -> Arc<FairQueue> {
+    pub(in crate::yatp_pool::fair_queue) fn queue(weights: &[u64]) -> Arc<FairQueue> {
         queue_with_idle_lag(weights, DEFAULT_MAX_IDLE_SERVICE_LAG)
     }
     fn queue_with_idle_lag(weights: &[u64], max_idle_service_lag: Duration) -> Arc<FairQueue> {

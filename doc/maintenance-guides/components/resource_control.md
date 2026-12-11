@@ -645,3 +645,49 @@ Companion docs:
   helpers from `ResourceGroupManager`; its queue owns read fairness and CPU
   admission.
 - `components/batch-system` integrates with priority-aware execution.
+
+## Sampling Case 3 baseline SQL and fair-queue dispatches
+
+On every TiKV, set `TIKV_FAIR_QUEUE_TRACE_RG_PREFIX=rg_victim` in the
+server process environment before startup. The default denominator is 4096.
+Set `TIKV_FAIR_QUEUE_TRACE_ONE_IN=1024` for a denser first diagnostic run.
+All stores must use the same denominator and binary. Check for the INFO
+message `fair queue trace enabled` on every store. Without a prefix the
+probe is disabled. On each TiDB enable slow logging and set
+`tidb_slow_log_threshold=8` (milliseconds). Collect the original TiDB slow
+logs and the TiKV INFO logs, including rotations, before the testbed expires.
+Sampled runs include diagnostic overhead.
+
+Run the following with Python 3.11+ and absolute timestamps from the stable
+baseline of the run (including the UTC offset). Both ends of the SQL
+execution must fall inside that window. Specify each log or rotated log once.
+
+```sh
+python3 scripts/fair-queue-cop-trace.py \
+  --slow logs/tidb*/tidb-slow.log* --tikv logs/tikv*/tikv.log* \
+  --start "$BASELINE_START" --end "$BASELINE_END" > quiet-sql.jsonl
+```
+
+Each JSON line describes one Quiet SQL over 8 ms and its sampled unary Cops.
+For the autocommit reads in Case 3, match the SQL transaction TSO and RG to the
+Cop read TSO and RG, checking connection ID when supplied. Missing/sentinel
+read timestamps cannot be joined. Retries, transactions sharing timestamps,
+cached client-only reads and other RPC paths can limit attribution. Compare
+the TiDB-reported Cop count and store addresses with the observed Cops.
+`single_cop` requires one reported Cop and one successful observed Cop.
+With fan-out the list is sorted by TiKV lifetime. A client-side trace is
+needed to identify which parallel response actually delayed SQL completion.
+
+Within each Cop, every dispatch gives the time in the runnable queue from
+publication to claim, including re-enqueues. `earlier_dispatches` contains
+other records claimed in that interval by the same read pool, ordered by
+claim time. Each includes the RG, priority, MLFQ level, worker, and wall and
+thread CPU time of its first poll after claim. Inline repolls have no new
+claim; pre-existing running work, snapshot waits and IO-suspended time are
+outside this comparison. A peer can finish after the target is claimed.
+Concurrent worker durations must not be added as a measure of blocking.
+`cpu_gate` denotes a wrapper poll that returned before polling the business
+future; `unwrapped` denotes fallback accounting without a wrapped poll.
+A missing enqueue timestamp is unknown. A pool with a trace gap or missing
+rotations provides incomplete evidence. Compare repeated waits with and
+without long peer polls before drawing conclusions about VT ordering.

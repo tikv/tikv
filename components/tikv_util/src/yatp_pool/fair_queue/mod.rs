@@ -18,6 +18,7 @@
 
 mod cpu_budget;
 mod execution;
+mod probe;
 mod scheduler;
 mod service_clock;
 mod task;
@@ -35,6 +36,7 @@ use cpu_budget::CpuBudget;
 pub use cpu_budget::{CPU_BURST_WINDOW, DEFAULT_CPU_REFILL_INTERVAL};
 pub(super) use execution::DispatchGuard;
 pub use execution::{is_fair_cpu_dispatch_active, yield_if_fair_cpu_exhausted};
+pub use probe::{CopQueueSample, CopQueueSummary};
 use scheduler::{FairTaskCell, Scheduler, Selection};
 pub use task::{FairCancellation, FairTaskFuture, FairTaskPermit};
 use yatp::{
@@ -177,6 +179,11 @@ impl FairQueue {
                 metrics: super::metrics::FairQueueMetrics::default(),
             }),
         })
+    }
+
+    /// Select all unary Cops sharing the sampled read timestamp across stores.
+    pub fn sample_cop_queue(&self, rg: &str, read_ts: u64) -> Option<CopQueueSample> {
+        self.shared.scheduler.probe.as_ref()?.watch(rg, read_ts)
     }
 
     pub fn cpu_budget_cores(&self) -> f64 {

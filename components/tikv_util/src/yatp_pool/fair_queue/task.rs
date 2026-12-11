@@ -206,11 +206,12 @@ impl<F: Future<Output = ()> + Send + 'static> Future for FairTaskFuture<F> {
             record.cancel();
             return Poll::Ready(());
         }
-        let _account = PollChargeGuard::new(record.id);
+        let account = PollChargeGuard::new(record.id);
         // Inline repolls bypass queue.pop(). Force a real scheduler yield when
         // debt appears, including for short self-waking futures.
         let exhausted = execution::cpu_exhausted();
         if exhausted {
+            account.mark_cpu_gate();
             let mut yield_now = std::pin::pin!(yatp::task::future::yield_to_scheduler());
             let result = yield_now.as_mut().poll(cx);
             debug_assert!(result.is_pending());

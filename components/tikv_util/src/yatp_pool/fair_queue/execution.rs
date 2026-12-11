@@ -17,6 +17,7 @@ use yatp::{
 
 use super::{
     Shared,
+    probe::{Claim, QueueProbe},
     scheduler::{GroupState, QueueKey, ScheduledTask, weighted_vt},
     task::TaskRecord,
 };
@@ -51,6 +52,7 @@ pub(super) struct Dispatch {
     pub(super) weight: u64,
     pub(super) reserved_vt: u128,
     // Wall time charges group VT; thread CPU time charges the shared budget.
+    claim: Option<Claim>,
     wall_start: Instant,
     cpu_start: ThreadTime,
     // CPU already charged since cpu_start, excluding it from subsequent
@@ -79,6 +81,7 @@ pub(super) fn prepare_dispatch(shared: &Arc<Shared>, scheduled: ScheduledTask) -
             queue_key: scheduled.queue_key,
             weight: scheduled.weight,
             reserved_vt: scheduled.reserved_vt,
+            claim: scheduled.claim,
             // Account from pop when no PollChargeGuard starts: internal tasks or
             // early cancellation. begin_poll resets these fallback clocks at
             // the wrapped poll's accounting boundary.
@@ -123,6 +126,13 @@ impl Dispatch {
         );
         self.reserved_vt = 0;
         self.needs_settlement = false;
+        if let Some(claim) = self.claim.take() {
+            // A dispatch can poll inline again. Report only the first poll
+            // after the queue claim, even if the sample window has since closed.
+            if let Some(probe) = &self.shared.scheduler.probe {
+                probe.poll(claim, self, self.wall_start, wall, self.cpu_charged);
+            }
+        }
     }
     pub(super) fn begin_poll(&mut self) {
         if !self.needs_settlement {
@@ -131,6 +141,9 @@ impl Dispatch {
             self.weight = self.group.policy.weight();
             self.reserved_vt = weighted_vt(self.shared.config.slice_precharge, self.weight);
             self.group.clock.reserve(self.reserved_vt);
+        }
+        if let Some(claim) = &mut self.claim {
+            claim.kind = "task";
         }
         self.wall_start = Instant::now();
         self.cpu_start = ThreadTime::now();
@@ -210,6 +223,25 @@ impl PollChargeGuard {
             _slice: slice,
         }
     }
+}
+
+impl PollChargeGuard {
+    pub(super) fn mark_cpu_gate(&self) {
+        if let Some(d) = &self.dispatch {
+            if let Some(c) = &mut d.borrow_mut().claim {
+                c.kind = "cpu_gate";
+            }
+        }
+    }
+}
+
+pub(super) fn current_record(probe: &QueueProbe) -> Option<u64> {
+    ACTIVE.with(|a| {
+        let active = a.borrow();
+        let d = active.as_ref()?.borrow();
+        let current = d.shared.scheduler.probe.as_deref()?;
+        std::ptr::eq(current, probe).then_some(d.record.id)
+    })
 }
 
 impl Drop for PollChargeGuard {

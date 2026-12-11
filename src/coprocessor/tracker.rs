@@ -12,6 +12,7 @@ use tikv_kv::Engine;
 use tikv_util::{
     memory::HeapSize,
     time::{self, Duration, Instant},
+    yatp_pool::fair_queue::{CopQueueSample, CopQueueSummary},
 };
 use tipb::ResourceGroupTag;
 use txn_types::Key;
@@ -95,6 +96,7 @@ pub struct Tracker<E: Engine> {
     item_suspend_time: Duration,
     total_suspend_time: Duration,
     suspend_sample: Option<Box<SuspendSample>>,
+    pub(super) queue_sample: Option<CopQueueSample>,
 
     item_process_time: Duration,
     total_process_time: Duration,
@@ -139,6 +141,7 @@ impl<E: Engine> Tracker<E> {
             item_suspend_time: Duration::default(),
             total_suspend_time: Duration::default(),
             suspend_sample: None,
+            queue_sample: None,
             total_process_time: Duration::default(),
             total_storage_stats: Statistics::default(),
             scan_process_time_ns: 0,
@@ -362,6 +365,25 @@ impl<E: Engine> Tracker<E> {
         }
 
         let total_storage_stats = std::mem::take(&mut self.total_storage_stats);
+        if let Some(sample) = self.queue_sample.take() {
+            let ctx = &self.req_ctx.context;
+            let stmt = ctx.get_source_stmt();
+            sample.finish(CopQueueSummary {
+                read_ts: self.req_ctx.txn_start_ts.into_inner(),
+                source_ts: stmt.get_start_ts(),
+                connection: stmt.get_connection_id(),
+                statement: stmt.get_stmt_id(),
+                store: ctx.get_peer().get_store_id(),
+                region: ctx.get_region_id(),
+                rg: ctx
+                    .get_resource_control_context()
+                    .get_resource_group_name()
+                    .to_owned(),
+                lifetime: self.req_lifetime,
+                snapshot_wait: self.snapshot_wait_time,
+                process: self.total_process_time,
+            });
+        }
 
         if (self.total_process_time + self.total_suspend_time) > self.slow_log_threshold {
             let first_range = self.req_ctx.ranges.first();
