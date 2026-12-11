@@ -47,7 +47,6 @@ use tikv_util::{
     time::Instant,
 };
 use tipb::{AnalyzeReq, AnalyzeType, ChecksumRequest, ChecksumScanOn, DagRequest, ExecType};
-use tokio::sync::Semaphore;
 
 use super::config_manager::CopConfigManager;
 use crate::{
@@ -66,9 +65,9 @@ use crate::{
     tikv_util::time::InstantExt,
 };
 
-/// Requests that need time of less than `LIGHT_TASK_THRESHOLD` is considered as
-/// light ones, which means they don't need a permit from the semaphore before
-/// execution.
+/// Requests that need less than `LIGHT_TASK_THRESHOLD` are considered light
+/// tasks. They can execute without a semaphore permit while a bounded fast-path
+/// slot is available.
 const LIGHT_TASK_THRESHOLD: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Copy)]
@@ -84,10 +83,10 @@ pub struct Endpoint<E: Engine> {
     read_pool: ReadPoolHandle,
 
     /// Concurrency limiter shared by ordinary coprocessor requests.
-    shared_semaphore: Option<Arc<Semaphore>>,
+    shared_semaphore: Option<Arc<RequestSemaphore>>,
     /// Dedicated limiter for requests that intentionally use the background
     /// quota limiter.
-    background_limited_semaphore: Option<Arc<Semaphore>>,
+    background_limited_semaphore: Option<Arc<RequestSemaphore>>,
     /// The memory quota for coprocessor requests.
     memory_quota: Arc<MemoryQuota>,
 
@@ -156,15 +155,15 @@ impl<E: Engine> Endpoint<E> {
         read_pool: &ReadPoolHandle,
         max_concurrency: usize,
         max_bg_concurrency: Option<usize>,
-    ) -> (Option<Arc<Semaphore>>, Option<Arc<Semaphore>>) {
+    ) -> (Option<Arc<RequestSemaphore>>, Option<Arc<RequestSemaphore>>) {
         match read_pool {
             ReadPoolHandle::Yatp { .. } => {
                 // Keep the legacy shared behavior unless the operator explicitly
                 // enables a positive background-limited Analyze cap.
-                let shared = Arc::new(Semaphore::new(max_concurrency));
+                let shared = Arc::new(RequestSemaphore::new(max_concurrency));
                 let background = match max_bg_concurrency {
                     Some(max_bg_concurrency) if max_bg_concurrency > 0 => {
-                        Arc::new(Semaphore::new(max_bg_concurrency))
+                        Arc::new(RequestSemaphore::new(max_bg_concurrency))
                     }
                     _ => shared.clone(),
                 };
@@ -174,7 +173,7 @@ impl<E: Engine> Endpoint<E> {
         }
     }
 
-    fn request_semaphore(&self, group: SemaphoreGroup) -> Option<Arc<Semaphore>> {
+    fn request_semaphore(&self, group: SemaphoreGroup) -> Option<Arc<RequestSemaphore>> {
         match group {
             SemaphoreGroup::Shared => self.shared_semaphore.clone(),
             SemaphoreGroup::BackgroundLimited => self.background_limited_semaphore.clone(),
@@ -548,7 +547,7 @@ impl<E: Engine> Endpoint<E> {
     /// deadline, tracking, concurrency, and resource protections.
     /// `PreserveMergeable` defers serialization to the batch finalizer.
     async fn handle_unary_request_impl(
-        semaphore: Option<Arc<Semaphore>>,
+        semaphore: Option<Arc<RequestSemaphore>>,
         semaphore_group: SemaphoreGroup,
         mut tracker: Box<Tracker<E>>,
         handler_builder: RequestHandlerBuilder<E::IMSnap>,
@@ -561,6 +560,25 @@ impl<E: Engine> Endpoint<E> {
         // When this function is being executed, it may be queued for a long time, so
         // that deadline may exceed.
         tracker.on_scheduled();
+        tracker.req_ctx.deadline.check()?;
+
+        // Bound snapshot holders even when a burst arrives before any task has
+        // used up its light-task allowance. Congested requests wait without a snapshot.
+        let mut fast_path_guard = None;
+        let _pre_acquired_permit = if let Some(semaphore) = &semaphore {
+            fast_path_guard = semaphore.try_acquire_fast_path();
+            if fast_path_guard.is_none() {
+                Some(
+                    semaphore
+                        .acquire_permit_with_deadline(semaphore_group, tracker.req_ctx.deadline)
+                        .await?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         tracker.req_ctx.deadline.check()?;
 
         // Safety: spawning this function using a `FuturePool` ensures that a TLS engine
@@ -618,21 +636,32 @@ impl<E: Engine> Endpoint<E> {
                 UnaryOutputMode::PreserveMergeable => Ok(output),
             }
         };
-        let process_future = check_deadline(process_future, deadline);
         let process_future = track(process_future, tracker.as_mut());
-
-        let deadline_res = if let Some(semaphore) = &semaphore {
-            limit_concurrency(
+        let process_future = if let Some(semaphore) = semaphore
+            .as_ref()
+            .filter(|_| _pre_acquired_permit.is_none())
+        {
+            Either::Left(limit_concurrency(
                 process_future,
-                semaphore,
+                semaphore.semaphore(),
                 semaphore_group,
                 LIGHT_TASK_THRESHOLD,
-            )
-            .await
+                fast_path_guard,
+            ))
         } else {
-            process_future.await
+            Either::Right(process_future)
         };
-        let result = deadline_res.map_err(Error::from).and_then(|res| res);
+        // The deadline checker must surround the limiter, and a timer must wake
+        // requests parked on its semaphore even if no permits become available.
+        let result = match async_timeout(
+            check_deadline(process_future, deadline),
+            deadline.remaining_duration(),
+        )
+        .await
+        {
+            Ok(res) => res.map_err(Error::from).and_then(|res| res),
+            Err(_) => Err(Error::DeadlineExceeded),
+        };
 
         // There might be errors when handling requests. In this case, we still need its
         // execution metrics.
@@ -1106,14 +1135,14 @@ impl<E: Engine> Endpoint<E> {
     /// request interface of the `RequestHandler` multiple times to process the
     /// request and produce multiple results.
     fn handle_stream_request_impl(
-        semaphore: Option<Arc<Semaphore>>,
+        semaphore: Option<Arc<RequestSemaphore>>,
         mut tracker: Box<Tracker<E>>,
         handler_builder: RequestHandlerBuilder<E::IMSnap>,
         resource_limiter: Option<Arc<ResourceLimiter>>,
     ) -> impl futures::stream::Stream<Item = Result<coppb::Response>> {
         try_stream! {
             let _permit = if let Some(semaphore) = semaphore.as_ref() {
-                Some(semaphore.acquire().await.expect("the semaphore never be closed"))
+                Some(semaphore.semaphore().acquire().await.expect("the semaphore never be closed"))
             } else {
                 None
             };
@@ -1359,7 +1388,9 @@ impl<E: Engine> Endpoint<E> {
     ) -> BatchMergeFinalizer {
         BatchMergeFinalizer {
             read_pool: self.read_pool.clone(),
-            semaphore: self.request_semaphore(semaphore_group),
+            semaphore: self
+                .request_semaphore(semaphore_group)
+                .map(|s| s.semaphore_arc()),
             merge_execution_tag: self.resource_tag_factory.new_tag(&ctx),
             returned_response_tag: self.resource_tag_factory.new_tag(&ctx),
             resource_control_ctx: ctx.get_resource_control_context().clone(),
@@ -2352,8 +2383,8 @@ mod tests {
         let shared = copr.shared_semaphore.as_ref().unwrap();
         let background = copr.background_limited_semaphore.as_ref().unwrap();
         assert!(!Arc::ptr_eq(shared, background));
-        assert_eq!(shared.available_permits(), 8);
-        assert_eq!(background.available_permits(), 3);
+        assert_eq!(shared.semaphore().available_permits(), 8);
+        assert_eq!(background.semaphore().available_permits(), 3);
         assert!(Arc::ptr_eq(
             shared,
             copr.request_semaphore(SemaphoreGroup::Shared)
@@ -2380,8 +2411,8 @@ mod tests {
         let shared = copr.shared_semaphore.as_ref().unwrap();
         let background = copr.background_limited_semaphore.as_ref().unwrap();
         assert!(!Arc::ptr_eq(shared, background));
-        assert_eq!(shared.available_permits(), 1);
-        assert_eq!(background.available_permits(), 7);
+        assert_eq!(shared.semaphore().available_permits(), 1);
+        assert_eq!(background.semaphore().available_permits(), 7);
     }
 
     #[test]
@@ -2462,7 +2493,7 @@ mod tests {
         };
         let (copr, _read_pool) = build_yatp_copr(config);
         let shared = copr.shared_semaphore.as_ref().unwrap().clone();
-        let shared_permit = block_on(shared.acquire_owned()).unwrap();
+        let shared_permit = block_on(shared.semaphore_arc().acquire_owned()).unwrap();
 
         let mut req = coppb::Request::default();
         req.set_tp(REQ_TYPE_ANALYZE);
@@ -2495,8 +2526,8 @@ mod tests {
         let shared = copr.shared_semaphore.as_ref().unwrap().clone();
         let shared_permits = block_on(
             shared
-                .clone()
-                .acquire_many_owned(shared.available_permits() as u32),
+                .semaphore()
+                .acquire_many(shared.semaphore().available_permits() as u32),
         )
         .unwrap();
         let background_semaphore = copr

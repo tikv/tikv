@@ -4,6 +4,6 @@ mod concurrency_limiter;
 mod deadline;
 
 pub use self::{
-    concurrency_limiter::{SemaphoreGroup, limit_concurrency},
+    concurrency_limiter::{RequestSemaphore, SemaphoreGroup, limit_concurrency},
     deadline::check_deadline,
 };
