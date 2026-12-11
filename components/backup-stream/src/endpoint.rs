@@ -18,7 +18,7 @@ use error_code::ErrorCodeExt;
 use futures::{FutureExt, TryFutureExt, stream::AbortHandle};
 use kvproto::{
     brpb::{StreamBackupError, StreamBackupTaskInfo},
-    metapb::{Region, RegionEpoch},
+    metapb::Region,
 };
 use pd_client::PdClient;
 use raft::StateRole;
@@ -199,8 +199,11 @@ where
         let initial_scan_throughput_quota = Limiter::new(limit);
         info!("the endpoint of stream backup started"; "path" => %config.temp_path);
         let subs = SubscriptionTracer(Arc::new(DashMap::new()), txn_status_cache.clone());
+        observer.set_subscriptions(subs.clone());
 
         let initial_scan_semaphore = Arc::new(Semaphore::new(config.initial_scan_concurrency));
+        let mut checkpoint_mgr = CheckpointManager::default();
+        pool.spawn(root!(checkpoint_mgr.spawn_subscription_mgr()));
         let (region_operator, op_loop) = RegionSubscriptionManager::start(
             InitialDataLoader::new(
                 range_router.clone(),
@@ -219,10 +222,9 @@ where
             (config.num_threads.div_ceil(2)).max(1),
             resolver,
             resolved_ts_config.advance_ts_interval.0,
+            Arc::clone(&checkpoint_mgr.resolved_ts),
         );
         pool.spawn(root!(op_loop));
-        let mut checkpoint_mgr = CheckpointManager::default();
-        pool.spawn(root!(checkpoint_mgr.spawn_subscription_mgr()));
         let ep = Endpoint {
             initial_scan_semaphore,
             meta_client,
@@ -328,7 +330,7 @@ where
         tracing_active_tree::frame!("on_fatal_error_of_task"; f; %err, %task)
     }
 
-    fn on_fatal_error(&self, select: TaskSelector, err: Box<Error>) {
+    fn on_fatal_error(&mut self, select: TaskSelector, err: Box<Error>) {
         err.report_fatal();
         let tasks = self.range_router.select_task(select.reference());
         warn!("fatal error reporting"; "selector" => ?select, "selected" => ?tasks, "err" => %err);
@@ -517,10 +519,11 @@ where
         let mut resolver = match subs.get_subscription_of(region_id) {
             Some(rts) => rts,
             None => {
-                debug!("the region isn't registered (no resolver found) but sent to backup_batch, maybe stale."; "region_id" => %region_id);
-                // Sadly, we know nothing about the epoch in this context. Thankfully this is a
-                // local error and won't be sent to outside.
-                return Err(Error::ObserveCanceled(region_id, RegionEpoch::new()));
+                debug!("the region isn't registered (no resolver found) but sent to backup_batch, recording data without tracking locks."; "region_id" => %region_id);
+                // There is no resolver to track locks in, but the data is committed and
+                // may not be re-captured by a later scan (which may start from an
+                // inherited resolved ts), so keep it.
+                return ApplyEvents::from_cmd_batch(batch, None);
             }
         };
         // Stale data is acceptable, while stale locks may block the checkpoint
@@ -535,13 +538,18 @@ where
         //              ...then the lock would get an eternal life in the resolver :|
         //                 (Before we refreshing the resolver for this region again)
         // ```
+        //
+        // A batch of a superseded handle can only be dropped if the new scan
+        // re-captures its data, and the scan starts after the resolved ts it
+        // inherited, which may be above the batch's commits. So its data is
+        // still recorded; only its locks are not tracked. The overlap with the
+        // scan is harmless: the duplicated events are identical.
         if batch.pitr_id != resolver.value().handle.id {
-            debug!("stale command"; "region_id" => %region_id, "now" => ?resolver.value().handle.id, "remote" => ?batch.pitr_id);
-            return Err(Error::ObserveCanceled(region_id, RegionEpoch::new()));
+            debug!("stale command, recording data without tracking locks"; "region_id" => %region_id, "now" => ?resolver.value().handle.id, "remote" => ?batch.pitr_id);
+            return ApplyEvents::from_cmd_batch(batch, None);
         }
 
-        let kvs = ApplyEvents::from_cmd_batch(batch, resolver.value_mut().resolver())?;
-        Ok(kvs)
+        ApplyEvents::from_cmd_batch(batch, Some(resolver.value_mut().resolver()))
     }
 
     fn backup_batch(&self, batch: CmdBatch, work: Work) {
@@ -609,7 +617,7 @@ where
         }; from_idx, to_idx, region, current_term = term));
     }
 
-    pub fn handle_watch_task(&self, op: TaskOp) {
+    pub fn handle_watch_task(&mut self, op: TaskOp) {
         match op {
             TaskOp::AddTask(task) => {
                 self.on_register(task);
@@ -806,7 +814,7 @@ where
         ReadableDuration::hours(CHECKPOINT_SAFEPOINT_TTL_IF_ERROR).0
     }
 
-    pub fn on_pause(&self, task: &str) {
+    pub fn on_pause(&mut self, task: &str) {
         self.unload_task(task);
 
         metrics::update_task_status(TaskStatus::Paused, task);
@@ -832,7 +840,7 @@ where
         }
     }
 
-    pub fn on_unregister(&self, task_name: &str) -> Option<StreamBackupTaskInfo> {
+    pub fn on_unregister(&mut self, task_name: &str) -> Option<StreamBackupTaskInfo> {
         let info = self.unload_task(task_name);
         self.clean_pause_guard_id_for_task(task_name);
         self.pool.block_on(remove_flush_safe_point(
@@ -858,14 +866,24 @@ where
 
     /// unload a task from memory: this would stop observe the changes required
     /// by the task temporarily.
-    fn unload_task(&self, task: &str) -> Option<StreamBackupTaskInfo> {
+    fn unload_task(&mut self, task: &str) -> Option<StreamBackupTaskInfo> {
         let router = self.range_router.clone();
+
+        // The resolved ts corresponds to the temp files dropped below, so we need to clear it to
+        // avoid inheritance from it when the backup task resumes.
+        self.checkpoint_mgr.reset_for_unload();
 
         // for now, we support one concurrent task only.
         // so simply clear all info would be fine.
         self.observer.ranges.wl().clear();
+        // Unregister the task before clearing `subs`. The subscription manager
+        // registers a subscription and then checks the task is still
+        // registered, dropping the subscription if not. This order guarantees
+        // that one of the two sees the other: either `subs.clear()` removes the
+        // new subscription, or the manager sees the task is gone.
+        let info = router.unregister_task(task);
         self.subs.clear();
-        router.unregister_task(task)
+        info
     }
 
     /// Obtain the current `min_ts` and `pd_tso` from PD.
@@ -1272,8 +1290,10 @@ where
             RegionCheckpointOperation::Resolved {
                 checkpoints,
                 start_time,
+                generation,
             } => {
-                self.checkpoint_mgr.resolve_regions(checkpoints);
+                self.checkpoint_mgr
+                    .resolve_regions_of_generation(generation, checkpoints);
                 metrics::MIN_TS_RESOLVE_DURATION.observe(start_time.saturating_elapsed_secs());
             }
             RegionCheckpointOperation::FlushWith(checkpoints) => {
@@ -1339,6 +1359,7 @@ where
                     }
                 };
                 let start_time = Instant::now();
+                let generation = self.checkpoint_mgr.generation;
                 // We need to reschedule the `Resolve` task to queue, because the subscription
                 // is asynchronous -- there may be transactions committed before
                 // the min_ts we prepared but haven't been observed yet.
@@ -1346,12 +1367,17 @@ where
                     self.scheduler,
                     Task::RegionCheckpointsOp(RegionCheckpointOperation::Resolve {
                         min_ts,
-                        start_time
+                        start_time,
+                        generation,
                     })
                 );
             }
             #[allow(clippy::blocks_in_conditions)]
-            RegionCheckpointOperation::Resolve { min_ts, start_time } => {
+            RegionCheckpointOperation::Resolve {
+                min_ts,
+                start_time,
+                generation,
+            } => {
                 let sched = self.scheduler.clone();
                 try_send!(
                     self.scheduler,
@@ -1361,6 +1387,7 @@ where
                                 Task::RegionCheckpointsOp(RegionCheckpointOperation::Resolved {
                                     checkpoints: resolved.take_resolve_result(),
                                     start_time,
+                                    generation,
                                 });
                             try_send!(sched, t);
                         }),
@@ -1445,10 +1472,15 @@ pub enum RegionCheckpointOperation {
     Resolve {
         min_ts: TimeStamp,
         start_time: Instant,
+        /// The `CheckpointManager` generation when this resolve was prepared.
+        generation: u64,
     },
     Resolved {
         checkpoints: Vec<ResolveResult>,
         start_time: Instant,
+        /// Results of an older generation are dropped: the task was unloaded
+        /// while they were in flight.
+        generation: u64,
     },
     Get(RegionSet, Box<dyn FnOnce(Vec<GetCheckpointResult>) + Send>),
     Subscribe(Subscription),
@@ -1694,5 +1726,128 @@ where
 
     fn run(&mut self, task: Task) {
         self.run_task(task)
+    }
+}
+
+#[cfg(test)]
+mod record_batch_tests {
+    use dashmap::DashMap;
+    use kvproto::raft_cmdpb::{CmdType, PutRequest, RaftCmdRequest, RaftCmdResponse, Request};
+    use raftstore::coprocessor::{Cmd, CmdObserveInfo, RegionInfoAccessor};
+    use tikv::storage::txn::txn_status_cache::TxnStatusCache;
+    use txn_types::{Lock, LockType};
+
+    use super::*;
+    use crate::metadata::store::SlashEtcStore;
+
+    const REGION_ID: u64 = 1;
+    const LOCK_START_TS: u64 = 10;
+
+    type TestEndpoint = Endpoint<
+        SlashEtcStore,
+        RegionInfoAccessor,
+        engine_test::kv::KvTestEngine,
+        test_pd_client::TestPdClient,
+    >;
+
+    fn tracer() -> SubscriptionTracer {
+        SubscriptionTracer(
+            Arc::new(DashMap::new()),
+            Arc::new(TxnStatusCache::new_for_test()),
+        )
+    }
+
+    fn register(subs: &SubscriptionTracer, handle: &ObserveHandle) {
+        let mut region = Region::default();
+        region.set_id(REGION_ID);
+        subs.register_region(&region, handle.clone(), None);
+    }
+
+    fn put(cf: &str, key: &[u8], value: Vec<u8>) -> Request {
+        let mut put = PutRequest::default();
+        put.set_cf(cf.to_owned());
+        put.set_key(key.to_vec());
+        put.set_value(value);
+        let mut req = Request::default();
+        req.set_cmd_type(CmdType::Put);
+        req.set_put(put);
+        req
+    }
+
+    /// A batch tagged with `handle` holding one data write and one lock.
+    fn batch_of(handle: &ObserveHandle) -> CmdBatch {
+        let lock = Lock::new(
+            LockType::Put,
+            b"pk".to_vec(),
+            TimeStamp::new(LOCK_START_TS),
+            100,
+            None,
+            TimeStamp::zero(),
+            1,
+            TimeStamp::zero(),
+            false,
+        );
+        let mut request = RaftCmdRequest::default();
+        request.set_requests(
+            vec![
+                put("default", b"k", b"v".to_vec()),
+                put("lock", b"k", lock.to_bytes()),
+            ]
+            .into(),
+        );
+        let info =
+            CmdObserveInfo::from_handle(ObserveHandle::new(), ObserveHandle::new(), handle.clone());
+        let mut batch = CmdBatch::new(&info, REGION_ID);
+        batch.push(
+            &info,
+            REGION_ID,
+            Cmd::new(1, 1, request, RaftCmdResponse::default()),
+        );
+        batch
+    }
+
+    fn tracked_lock(subs: &SubscriptionTracer) -> Option<TimeStamp> {
+        let mut sub = subs.get_subscription_of(REGION_ID).unwrap();
+        sub.value_mut()
+            .resolver()
+            .sample_far_lock()
+            .map(|(ts, _)| ts)
+    }
+
+    #[test]
+    fn test_matching_handle_records_data_and_tracks_locks() {
+        let subs = tracer();
+        let handle = ObserveHandle::new();
+        register(&subs, &handle);
+
+        let events = TestEndpoint::record_batch(subs.clone(), batch_of(&handle)).unwrap();
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(tracked_lock(&subs), Some(TimeStamp::new(LOCK_START_TS)));
+    }
+
+    /// Dropping a batch of a superseded handle would lose data the new scan
+    /// may not re-capture (it can start above the batch's commits), but its
+    /// locks must not reach the new resolver.
+    #[test]
+    fn test_stale_handle_records_data_without_tracking_locks() {
+        let subs = tracer();
+        let old = ObserveHandle::new();
+        let current = ObserveHandle::new();
+        register(&subs, &current);
+
+        let events = TestEndpoint::record_batch(subs.clone(), batch_of(&old)).unwrap();
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(tracked_lock(&subs), None);
+    }
+
+    #[test]
+    fn test_unregistered_region_records_data() {
+        let subs = tracer();
+
+        let events = TestEndpoint::record_batch(subs, batch_of(&ObserveHandle::new())).unwrap();
+
+        assert_eq!(events.len(), 1);
     }
 }
