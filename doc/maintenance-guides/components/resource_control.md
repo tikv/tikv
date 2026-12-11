@@ -121,6 +121,9 @@ Hot contracts to review carefully:
   bug here silently skews both.
 - `config.rs` defines dynamic policy knobs such as fair scheduling and
   admission-control thresholds.
+- `enable-read-pool-remote-penalty` controls whether incoming RPCs charge
+  client-reported remote CPU time and write bytes to the unified read pool's
+  group VT. The manager refreshes this setting on the quota adjustment tick.
 - Background quota limiting is independent of priority-queue selection. A
   background limiter can throttle a task in place even when the transaction
   scheduler uses its vanilla queue.
