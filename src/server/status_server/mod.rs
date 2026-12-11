@@ -14,16 +14,16 @@ use std::{
     str::{self, FromStr},
     sync::Arc,
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
-use async_stream::stream;
 use collections::HashMap;
 use flate2::{Compression, write::GzEncoder};
 use futures::{
     compat::Compat01As03,
-    future::{ok, poll_fn},
+    future::{BoxFuture, ok},
     prelude::*,
+    stream::FuturesUnordered,
 };
 use http::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, HeaderValue};
 use hyper::{
@@ -44,7 +44,6 @@ use openssl::{
     ssl::{Ssl, SslAcceptor, SslContext, SslFiletype, SslMethod, SslVerifyMode},
     x509::X509,
 };
-use pin_project::pin_project;
 use profile::*;
 use prometheus::TEXT_FORMAT;
 use raftstore::store::ForcePartitionRangeManager;
@@ -77,6 +76,8 @@ use crate::{
 };
 
 static TIMER_CANCELED: &str = "tokio timer canceled";
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_PENDING_TLS_HANDSHAKES: usize = 128;
 
 #[cfg(feature = "failpoints")]
 static MISSING_NAME: &[u8] = b"Missing param name";
@@ -1174,17 +1175,41 @@ fn tls_acceptor(security_config: &SecurityConfig) -> Result<SslAcceptor> {
     Ok(acceptor.build())
 }
 
-fn tls_incoming(
+enum TlsHandshakeError {
+    Handshake,
+    Timeout,
+}
+
+type TlsHandshake =
+    BoxFuture<'static, std::result::Result<SslStream<AddrStream>, TlsHandshakeError>>;
+
+struct TlsIncoming {
+    incoming: AddrIncoming,
     security_config: Arc<SecurityConfig>,
-    mut incoming: AddrIncoming,
-) -> Result<impl Accept<Conn = SslStream<AddrStream>, Error = std::io::Error>> {
-    let mut context = tls_acceptor(&security_config)?.into_context();
-    let mut cert_last_modified_time = None;
-    let mut handle_ssl_error = move |context: &mut SslContext| {
-        match security_config.is_modified(&mut cert_last_modified_time) {
-            Ok(true) => match tls_acceptor(&security_config) {
+    context: SslContext,
+    cert_last_modified_time: Option<SystemTime>,
+    handshakes: FuturesUnordered<TlsHandshake>,
+}
+
+impl TlsIncoming {
+    fn new(security_config: Arc<SecurityConfig>, incoming: AddrIncoming) -> Result<Self> {
+        Ok(Self {
+            incoming,
+            context: tls_acceptor(&security_config)?.into_context(),
+            security_config,
+            cert_last_modified_time: None,
+            handshakes: FuturesUnordered::new(),
+        })
+    }
+
+    fn handle_ssl_error(&mut self) {
+        match self
+            .security_config
+            .is_modified(&mut self.cert_last_modified_time)
+        {
+            Ok(true) => match tls_acceptor(&self.security_config) {
                 Ok(acceptor) => {
-                    *context = acceptor.into_context();
+                    self.context = acceptor.into_context();
                 }
                 Err(e) => {
                     error!("Failed to reload TLS certificate: {}", e);
@@ -1197,54 +1222,46 @@ fn tls_incoming(
                 error!("Failed to load certificate file metadata: {}", e);
             }
         }
-    };
-    let s = stream! {
-        loop {
-            let stream = match poll_fn(|cx| Pin::new(&mut incoming).poll_accept(cx)).await {
-                Some(Ok(stream)) => stream,
-                Some(Err(e)) => {
-                    yield Err(e);
-                    continue;
-                }
-                None => break,
-            };
-            let ssl = match Ssl::new(&context) {
-                Ok(ssl) => ssl,
-                Err(err) => {
-                    error!("Status server error: {}", err);
-                    handle_ssl_error(&mut context);
-                    continue;
-                }
-            };
-            match tokio_openssl::SslStream::new(ssl, stream) {
-                Ok(mut ssl_stream) => match Pin::new(&mut ssl_stream).accept().await {
-                    Err(_) => {
-                        error!("Status server error: TLS handshake error");
-                        handle_ssl_error(&mut context);
-                        continue;
-                    },
-                    Ok(()) => {
-                        yield Ok(ssl_stream);
-                    },
-                }
-                Err(err) => {
-                    error!("Status server error: {}", err);
-                    handle_ssl_error(&mut context);
-                    continue;
-                }
-            };
+    }
+
+    fn start_handshake(&mut self, stream: AddrStream) {
+        if self.handshakes.len() >= MAX_PENDING_TLS_HANDSHAKES {
+            warn!("too many pending TLS handshakes, closing connection"; "limit" => MAX_PENDING_TLS_HANDSHAKES);
+            return;
         }
-    };
-    Ok(TlsIncoming(s))
+        let ssl = match Ssl::new(&self.context) {
+            Ok(ssl) => ssl,
+            Err(err) => {
+                error!("Status server error: {}", err);
+                self.handle_ssl_error();
+                return;
+            }
+        };
+        match tokio_openssl::SslStream::new(ssl, stream) {
+            Ok(mut ssl_stream) => {
+                let handshake = async move {
+                    let result = tokio::time::timeout(
+                        TLS_HANDSHAKE_TIMEOUT,
+                        Pin::new(&mut ssl_stream).accept(),
+                    )
+                    .await;
+                    match result {
+                        Ok(Ok(())) => Ok(ssl_stream),
+                        Ok(Err(_)) => Err(TlsHandshakeError::Handshake),
+                        Err(_) => Err(TlsHandshakeError::Timeout),
+                    }
+                };
+                self.handshakes.push(Box::pin(handshake));
+            }
+            Err(err) => {
+                error!("Status server error: {}", err);
+                self.handle_ssl_error();
+            }
+        }
+    }
 }
 
-#[pin_project]
-struct TlsIncoming<S>(#[pin] S);
-
-impl<S> Accept for TlsIncoming<S>
-where
-    S: Stream<Item = std::io::Result<SslStream<AddrStream>>>,
-{
+impl Accept for TlsIncoming {
     type Conn = SslStream<AddrStream>;
     type Error = std::io::Error;
 
@@ -1252,8 +1269,42 @@ where
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<std::io::Result<Self::Conn>>> {
-        self.project().0.poll_next(cx)
+        let this = self.get_mut();
+        loop {
+            if let Poll::Ready(Some(handshake)) = this.handshakes.poll_next_unpin(cx) {
+                match handshake {
+                    Ok(stream) => return Poll::Ready(Some(Ok(stream))),
+                    Err(TlsHandshakeError::Handshake) => {
+                        error!("Status server error: TLS handshake error");
+                        this.handle_ssl_error();
+                        continue;
+                    }
+                    Err(TlsHandshakeError::Timeout) => {
+                        error!("Status server error: TLS handshake timeout");
+                        this.handle_ssl_error();
+                        continue;
+                    }
+                }
+            }
+
+            match Pin::new(&mut this.incoming).poll_accept(cx) {
+                Poll::Ready(Some(Ok(stream))) => {
+                    this.start_handshake(stream);
+                    continue;
+                }
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
     }
+}
+
+fn tls_incoming(
+    security_config: Arc<SecurityConfig>,
+    incoming: AddrIncoming,
+) -> Result<impl Accept<Conn = SslStream<AddrStream>, Error = std::io::Error>> {
+    TlsIncoming::new(security_config, incoming)
 }
 
 // For handling fail points related requests
@@ -1390,8 +1441,10 @@ mod tests {
     use std::{
         env,
         io::Read,
+        net::TcpStream,
         path::PathBuf,
         sync::{Arc, atomic::Ordering},
+        time::Duration,
     };
 
     use collections::HashSet;
@@ -1497,6 +1550,52 @@ mod tests {
         let mut allowed_san = HashSet::default();
         allowed_san.insert("invaild-san".to_owned());
         do_test_security_status_service(HashSet::default(), allowed_san, false);
+    }
+
+    #[test]
+    fn test_half_open_tls_handshake_does_not_block_accept() {
+        let mut status_server = StatusServer::new(
+            1,
+            ConfigController::default(),
+            Arc::new(new_security_cfg(None, None)),
+            MockRouter,
+            None,
+            GrpcServiceManager::dummy(),
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        status_server.start("127.0.0.1:0".to_owned()).unwrap();
+        let _half_open = TcpStream::connect(status_server.listening_addr()).unwrap();
+
+        let mut connector = HttpConnector::new();
+        connector.enforce_http(false);
+        let mut ssl = SslConnector::builder(SslMethod::tls()).unwrap();
+        ssl.set_ca_file(format!(
+            "{}",
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("components/test_util/data/ca.pem")
+                .display()
+        ))
+        .unwrap();
+        let ssl = HttpsConnector::with_connector(connector, ssl).unwrap();
+        let client = Client::builder().build::<_, Body>(ssl);
+        let uri = Uri::builder()
+            .scheme("https")
+            .authority(status_server.listening_addr().to_string().as_str())
+            .path_and_query("/metrics")
+            .build()
+            .unwrap();
+
+        let handle = status_server.thread_pool.spawn(async move {
+            let res = tokio::time::timeout(Duration::from_secs(3), client.get(uri))
+                .await
+                .expect("status request timed out behind a half-open TLS handshake")
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+        });
+        block_on(handle).unwrap();
+        status_server.stop();
     }
 
     #[test]
