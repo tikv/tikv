@@ -79,3 +79,102 @@ fn test_consistency_after_lease_pass() {
 
     assert_eq!(b"value1", receiver.receive_sync().unwrap().1.get_value());
 }
+
+#[test]
+fn test_ptp_lease_quorum_fallback_and_recovery() {
+    use std::{collections::HashSet, time::Instant};
+
+    use test_raftstore::{
+        CloneFilterFactory, LeaseReadFilter, configure_for_lease_read, must_get_value, new_get_cmd,
+        new_node_cluster, new_request,
+    };
+
+    let point = "mock_ptp_offset_ns";
+    fail::cfg(point, "return(0)").unwrap();
+    let mut cluster = new_node_cluster(0, 3);
+    cluster.cfg.raft_store.enable_ptp_lease_fence = true;
+    configure_for_lease_read(&mut cluster.cfg, Some(100), Some(50));
+    cluster.cfg.raft_store.raft_store_max_leader_lease =
+        tikv_util::config::ReadableDuration::secs(1);
+    cluster.run();
+    cluster.must_put(b"k", b"v");
+    let region = cluster.get_region(b"k");
+    let peer = cluster.leader_of_region(region.id).unwrap();
+    let detector = LeaseReadFilter::default();
+    cluster.add_send_filter(CloneFilterFactory(detector.clone()));
+
+    let batch = tikv_util::time::ThreadReadId::new();
+    let mut request = new_request(
+        region.id,
+        region.get_region_epoch().clone(),
+        vec![new_get_cmd(b"k")],
+        false,
+    );
+    request.mut_header().set_peer(peer);
+    let check_read = |cluster: &test_raftstore::Cluster<_>, id, expected: &[u8]| {
+        detector.ctx.wl().clear();
+        let response = cluster
+            .read(id, request.clone(), Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(must_get_value(&response), expected);
+        !detector.ctx.rl().is_empty()
+    };
+    let wait_route = |cluster: &test_raftstore::Cluster<_>, expected: &[u8], quorum| {
+        test_util::eventually(Duration::from_millis(10), Duration::from_secs(5), || {
+            check_read(cluster, None, expected) == quorum
+        });
+    };
+    wait_route(&cluster, b"v", false);
+    assert!(!check_read(&cluster, Some(batch.clone()), b"v"));
+
+    let store_count = cluster.get_node_ids().len();
+    let wait_for_samplers = |rx: &crossbeam::channel::Receiver<thread::ThreadId>| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut samplers = HashSet::new();
+        while samplers.len() < store_count {
+            samplers.insert(
+                rx.recv_deadline(deadline)
+                    .expect("timed out waiting for PTP samplers"),
+            );
+        }
+    };
+    let (tx, rx) = crossbeam::channel::unbounded();
+    fail::cfg_callback("delay_mock_ptp_read", move || {
+        let _ = tx.send(thread::current().id());
+        thread::sleep(Duration::from_millis(100));
+    })
+    .unwrap();
+    wait_for_samplers(&rx);
+    // On its next read each sampler has already processed its first slow sample.
+    wait_for_samplers(&rx);
+    assert!(!check_read(&cluster, None, b"v"));
+    fail::remove("delay_mock_ptp_read");
+
+    let inject_read_error = || {
+        let handled = "after_ptp_read_error";
+        let (tx, rx) = crossbeam::channel::unbounded();
+        fail::cfg_callback(handled, move || {
+            let _ = tx.send(thread::current().id());
+        })
+        .unwrap();
+        fail::cfg(point, "return(error)").unwrap();
+        wait_for_samplers(&rx);
+        fail::remove(handled);
+    };
+    inject_read_error();
+    assert!(!check_read(&cluster, None, b"v"));
+    thread::sleep(Duration::from_secs(1)); // Renew beyond the original Raft lease.
+    cluster.must_put(b"k", b"v");
+    assert!(!check_read(&cluster, None, b"v"));
+
+    fail::cfg(point, "return(stalled)").unwrap();
+    wait_route(&cluster, b"v", true);
+    inject_read_error();
+    cluster.must_put(b"k", b"new");
+    assert!(check_read(&cluster, None, b"new"));
+    fail::cfg(point, "return(0)").unwrap();
+    wait_route(&cluster, b"new", false);
+    // Reuse the batch that cached the old value before the fence.
+    check_read(&cluster, Some(batch), b"new");
+    fail::remove(point);
+}

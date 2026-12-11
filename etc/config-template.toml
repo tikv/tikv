@@ -474,6 +474,13 @@
 # retry-max-count = -1
 
 [raftstore]
+## Compare /dev/ptp_hyperv with the guest monotonic clock on Azure Linux.
+## The local read lease is capped at the election timeout minus one Raft tick
+## and a clock-error margin (50 ms by default).
+## Device I/O errors alone leave Raft leases available. After a clock anomaly,
+## lease reads resume once sampling stabilizes and the Region renews its lease.
+# enable-ptp-lease-fence = false
+
 ## Whether to enable Raft prevote.
 ## Prevote minimizes disruption when a partitioned node rejoins the cluster by using a two phase
 ## election.

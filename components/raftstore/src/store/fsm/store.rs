@@ -110,6 +110,7 @@ use crate::{
         memory::*,
         metrics::*,
         peer_storage,
+        ptp::PtpClock,
         transport::Transport,
         util,
         util::{RegionReadProgressRegistry, is_initial_msg},
@@ -694,6 +695,7 @@ where
     ER: RaftEngine,
 {
     pub cfg: Config,
+    pub(in crate::store) ptp_clock: Option<Arc<PtpClock>>,
     pub store: metapb::Store,
     pub pd_scheduler: Scheduler<PdTask<EK>>,
     pub consistency_check_scheduler: Scheduler<ConsistencyCheckTask<EK::Snapshot>>,
@@ -1495,6 +1497,7 @@ impl<EK: KvEngine, ER: RaftEngine, T: Transport> PollHandler<PeerFsm<EK, ER>, St
 
 pub struct RaftPollerBuilder<EK: KvEngine, ER: RaftEngine, T> {
     pub cfg: Arc<VersionTrack<Config>>,
+    ptp_clock: Option<Arc<PtpClock>>,
     pub store: metapb::Store,
     pd_scheduler: Scheduler<PdTask<EK>>,
     consistency_check_scheduler: Scheduler<ConsistencyCheckTask<EK::Snapshot>>,
@@ -1746,6 +1749,7 @@ where
         let unsafe_vote_deadline =
             Some(self.node_start_time + time::Duration::try_from(election_timeout).unwrap());
         let mut ctx = PollContext {
+            ptp_clock: self.ptp_clock.clone(),
             cfg: self.cfg.value().clone(),
             store: self.store.clone(),
             pd_scheduler: self.pd_scheduler.clone(),
@@ -1824,6 +1828,7 @@ where
 {
     fn clone(&self) -> Self {
         RaftPollerBuilder {
+            ptp_clock: self.ptp_clock.clone(),
             cfg: self.cfg.clone(),
             store: self.store.clone(),
             pd_scheduler: self.pd_scheduler.clone(),
@@ -2109,7 +2114,9 @@ impl<EK: KvEngine, ER: RaftEngine> RaftBatchSystem<EK, ER> {
             last_kv_sync_success_at_millis.clone(),
         )?;
 
+        let ptp_clock = PtpClock::start(&cfg.value(), &mut workers.on_stop_hooks)?;
         let mut builder = RaftPollerBuilder {
+            ptp_clock,
             cfg,
             store: meta,
             engines,
