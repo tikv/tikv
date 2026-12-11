@@ -557,6 +557,16 @@ pub fn flush_engine_ticker_metrics(t: TickerType, value: u64, name: &str) {
                 .bytes_written
                 .inc_by(value);
         }
+        TickerType::TitanBlobRawSizeBackfillReads => {
+            TITAN_BLOB_RAW_SIZE_BACKFILL_READS
+                .with_label_values(&[name])
+                .inc_by(value);
+        }
+        TickerType::TitanBlobRawSizeBackfillReadFailures => {
+            TITAN_BLOB_RAW_SIZE_BACKFILL_READ_FAILURES
+                .with_label_values(&[name])
+                .inc_by(value);
+        }
         TickerType::TitanGcBytesRead => {
             STORE_ENGINE_BLOB_GC_FLOW
                 .get(name_enum)
@@ -1529,6 +1539,26 @@ lazy_static! {
     ).unwrap();
     pub static ref STORE_ENGINE_BLOB_LOCATE: EngineTickerMetrics =
         auto_flush_from!(STORE_ENGINE_BLOB_LOCATE_VEC, EngineTickerMetrics);
+
+    // SST construction activity, not an inventory of live BlobIndices.
+    pub static ref TITAN_BLOB_RAW_SIZE_ENTRIES: IntCounterVec = register_int_counter_vec!(
+        "tikv_engine_titan_blob_raw_size_entries_total",
+        "Blob entries with known or unknown raw size observed while building SST range properties",
+        &["state"]
+    ).unwrap();
+
+    // Titan tickers count raw-size backfill reads during normal flush/compaction.
+    // Metadata/cache hits, ordinary reads and GC relocation reads are excluded.
+    pub static ref TITAN_BLOB_RAW_SIZE_BACKFILL_READS: IntCounterVec = register_int_counter_vec!(
+        "tikv_engine_titan_blob_raw_size_backfill_reads_total",
+        "Blob read attempts to backfill raw size while building SSTs",
+        &["db"]
+    ).unwrap();
+    pub static ref TITAN_BLOB_RAW_SIZE_BACKFILL_READ_FAILURES: IntCounterVec = register_int_counter_vec!(
+        "tikv_engine_titan_blob_raw_size_backfill_read_failures_total",
+        "Failed raw size backfill reads, including missing blobs, IO errors and corruption",
+        &["db"]
+    ).unwrap();
 
     pub static ref STORE_ENGINE_BLOB_FLOW_VEC: IntCounterVec = register_int_counter_vec!(
         "tikv_engine_blob_flow_bytes",

@@ -137,6 +137,9 @@ fn bloom_filter_ratio(et: EngineType) -> f64 {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct TitanCfConfig {
+    /// Persist per-blob raw sizes in SST properties. Requires restart.
+    #[online_config(skip)]
+    pub enable_blob_raw_size_properties: bool,
     pub min_blob_size: Option<ReadableSize>,
     pub blob_file_compression: CompressionType,
     #[online_config(skip)]
@@ -177,6 +180,7 @@ impl Default for TitanCfConfig {
     #[allow(deprecated)]
     fn default() -> Self {
         Self {
+            enable_blob_raw_size_properties: false,
             min_blob_size: None, /* 32KB for newly created instances, and keep config value from
                                   * old installation.
                                   * The logic is in `optional_default_cfg_adjust_with` */
@@ -208,6 +212,7 @@ impl TitanCfConfig {
 
     fn build_opts(&self, cache: &Cache) -> RocksTitanDbOptions {
         let mut opts = RocksTitanDbOptions::new();
+        opts.set_blob_raw_size_properties(self.enable_blob_raw_size_properties);
         opts.set_min_blob_size(self.min_blob_size.unwrap_or(DEFAULT_MIN_BLOB_SIZE).0);
         opts.set_blob_file_compression(self.blob_file_compression.into());
         // To try zstd dict compression, set dict size to 4k, sample size to 100X dict
