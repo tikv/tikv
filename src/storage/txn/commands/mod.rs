@@ -511,8 +511,6 @@ pub struct WriteResultLockInfo {
     pub is_shared_lock_request: bool,
     /// A pending upgrader blocked this shared reader at the MVCC check.
     pub blocked_by_upgrader: bool,
-    /// The exclusive waiter actually holds a shared member while waiting.
-    pub is_lock_upgrade: bool,
     /// If a request is woken up after waiting for some lock, and it encounters
     /// another lock again after resuming, this field will carry the token
     /// that was already allocated before.
@@ -534,12 +532,6 @@ impl WriteResultLockInfo {
             ts: lock_info_pb.get_lock_version().into(),
             hash: key.gen_hash(),
         };
-        let is_lock_upgrade = parameters.is_shared_lock_upgrade
-            && !is_shared_lock_request
-            && lock_info_pb
-                .get_shared_lock_infos()
-                .iter()
-                .any(|holder| holder.lock_version == parameters.start_ts.into_inner());
         let hash_for_latch = latch::Lock::hash(&key);
         Self {
             lock_digest: lock,
@@ -550,7 +542,6 @@ impl WriteResultLockInfo {
             hash_for_latch,
             is_shared_lock_request,
             blocked_by_upgrader: false,
-            is_lock_upgrade,
             lock_wait_token: LockWaitToken(None),
             req_states: None,
         }

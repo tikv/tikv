@@ -131,6 +131,20 @@ impl MvccTxn {
         self.changed_shared_holders.insert(key, shared);
     }
 
+    pub(crate) fn finish_shared_locks(
+        &mut self,
+        key: Key,
+        shared: SharedLocks,
+        commit_ts: TimeStamp,
+    ) -> Option<ReleasedLock> {
+        if shared.is_empty() {
+            self.unlock_key(key, true, commit_ts)
+        } else {
+            self.put_remaining_shared_locks(key, shared);
+            None
+        }
+    }
+
     pub fn write_size(&self) -> usize {
         self.write_size
     }

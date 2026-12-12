@@ -106,12 +106,7 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for PessimisticRollback {
                             shared_locks
                                 .remove_lock(&self.start_ts)
                                 .map_err(MvccError::from)?;
-                            if shared_locks.is_empty() {
-                                Ok(txn.unlock_key(key, true, TimeStamp::zero()))
-                            } else {
-                                txn.put_remaining_shared_locks(key, shared_locks);
-                                Ok(None)
-                            }
+                            Ok(txn.finish_shared_locks(key, shared_locks, TimeStamp::zero()))
                         } else {
                             Ok(None)
                         }

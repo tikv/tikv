@@ -140,57 +140,45 @@ pub fn prewrite_with_generation<S: Snapshot>(
             }
             Either::Right(mut shared_locks) => {
                 // Check if our transaction has a lock in the shared locks
-                if shared_locks.contains_start_ts(reader.start_ts) {
-                    // Our transaction has a lock in the shared locks
-                    if !mutation.is_shared_lock {
-                        // Wrong mutation type for shared lock prewrite
-                        return Err(ErrorInner::Other(box_err!(
-                            "use Op::SharedLock to prewrite on a shared lock"
-                        ))
-                        .into());
-                    }
-                    // Remove our lock and proceed
-                    match shared_locks.get_lock(&reader.start_ts)? {
-                        Some(lock) => {
-                            if lock.primary != txn_props.primary
-                                || (!lock.is_pessimistic_lock() && lock.lock_type != LockType::Lock)
-                            {
-                                return Err(ErrorInner::PessimisticLockNotFound {
-                                    start_ts: reader.start_ts,
-                                    key: mutation.key.to_raw()?,
-                                    reason: PessimisticLockNotFoundReason::LockTsMismatch,
-                                }
-                                .into());
-                            }
-                            let lock_status = mutation.check_lock(
-                                lock.clone(),
-                                pessimistic_action,
-                                expected_for_update_ts,
-                                generation,
-                            )?;
-                            (Some(shared_locks), lock_status)
+                match shared_locks.get_lock(&reader.start_ts)? {
+                    Some(lock) => {
+                        if !mutation.is_shared_lock {
+                            // Wrong mutation type for shared lock prewrite
+                            return Err(ErrorInner::Other(box_err!(
+                                "use Op::SharedLock to prewrite on a shared lock"
+                            ))
+                            .into());
                         }
-                        None => {
-                            // Should not happen since we checked contains_start_ts
+                        if lock.primary != txn_props.primary
+                            || (!lock.is_pessimistic_lock() && lock.lock_type != LockType::Lock)
+                        {
                             return Err(ErrorInner::PessimisticLockNotFound {
                                 start_ts: reader.start_ts,
-                                key: mutation.key.into_raw()?,
+                                key: mutation.key.to_raw()?,
+                                reason: PessimisticLockNotFoundReason::LockTsMismatch,
+                            }
+                            .into());
+                        }
+                        let lock_status = mutation.check_lock(
+                            lock.clone(),
+                            pessimistic_action,
+                            expected_for_update_ts,
+                            generation,
+                        )?;
+                        (Some(shared_locks), lock_status)
+                    }
+                    None => {
+                        if mutation.is_shared_lock {
+                            return Err(ErrorInner::PessimisticLockNotFound {
+                                start_ts: reader.start_ts,
+                                key: mutation.key.to_raw()?,
                                 reason: PessimisticLockNotFoundReason::LockMissingAmendFail,
                             }
                             .into());
                         }
+                        let lock_info = shared_locks.into_lock_info(mutation.key.to_raw()?);
+                        return Err(ErrorInner::KeyIsLocked(lock_info).into());
                     }
-                } else {
-                    if mutation.is_shared_lock {
-                        return Err(ErrorInner::PessimisticLockNotFound {
-                            start_ts: reader.start_ts,
-                            key: mutation.key.to_raw()?,
-                            reason: PessimisticLockNotFoundReason::LockMissingAmendFail,
-                        }
-                        .into());
-                    }
-                    let lock_info = shared_locks.into_lock_info(mutation.key.to_raw()?);
-                    return Err(ErrorInner::KeyIsLocked(lock_info).into());
                 }
             }
         },

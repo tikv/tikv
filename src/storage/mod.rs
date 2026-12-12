@@ -12219,15 +12219,11 @@ mod tests {
     }
 
     impl UpgradeTestHarness {
-        fn new(wake_up_delay_ms: Option<u64>) -> Self {
+        fn new() -> Self {
             let lock_mgr = MockLockManager::new();
-            let mut builder = TestStorageBuilderApiV1::new(lock_mgr.clone());
-            if let Some(delay) = wake_up_delay_ms {
-                builder = builder.wake_up_delay_duration(delay);
-            }
             Self {
-                lock_mgr,
-                storage: builder.build().unwrap(),
+                lock_mgr: lock_mgr.clone(),
+                storage: TestStorageBuilderApiV1::new(lock_mgr).build().unwrap(),
             }
         }
 
@@ -12337,11 +12333,20 @@ mod tests {
             };
             assert!(extract_key_error(&err).has_locked());
         }
+
+        fn assert_still_waiting(
+            rx: &std::sync::mpsc::Receiver<Result<Result<PessimisticLockResults>>>,
+        ) {
+            assert!(matches!(
+                rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ));
+        }
     }
 
     #[test]
     fn test_upgrade_completes_without_reader_overtaking_during_retry() {
-        let mut h = UpgradeTestHarness::new(None);
+        let mut h = UpgradeTestHarness::new();
         let raw_key = b"upgrade-reservation-handoff";
         let key = Key::from_raw(raw_key);
         let wait_10s = Some(WaitTimeout::Millis(10_000));
@@ -12397,7 +12402,7 @@ mod tests {
 
         // 1. Upgrader timing out while waiting reopens shared admission and wakes
         //    blocked readers.
-        let h = UpgradeTestHarness::new(None);
+        let h = UpgradeTestHarness::new();
         let k1 = Key::from_raw(b"upgrade-timeout");
         h.acquire_shared(&[&k1], 10);
         h.acquire_shared(&[&k1], 20);
@@ -12448,7 +12453,7 @@ mod tests {
             crate::storage::lock_manager::lock_waiting_queue::LOCK_UPGRADE_CONFLICT_METRIC_TEST_MUTEX
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let h = UpgradeTestHarness::new(None);
+        let h = UpgradeTestHarness::new();
         let key_a = Key::from_raw(b"upgrade-sync-a");
         let key_b = Key::from_raw(b"upgrade-sync-b");
         let pk = Some(b"upgrade-sync-a".as_slice());
@@ -12471,6 +12476,7 @@ mod tests {
                 .get_reason(),
             kvrpcpb::LockUpgradeConflictReason::DuplicateInFlight
         );
+        assert_eq!(h.lock_mgr.get_all_tokens().len(), 1);
         let second_err = h
             .exec(
                 UpgradeTestHarness::req(&[&key_b], pk, 20, false, true).lock_wait_timeout(wait_10s),
@@ -12482,6 +12488,7 @@ mod tests {
                 .get_reason(),
             kvrpcpb::LockUpgradeConflictReason::SecondUpgrader
         );
+        assert_eq!(h.lock_mgr.get_all_tokens().len(), 1);
         h.lock_mgr.simulate_timeout(up_b_token);
         UpgradeTestHarness::assert_locked(up_b_rx.recv_timeout(Duration::from_secs(2)).unwrap());
 
@@ -12515,7 +12522,7 @@ mod tests {
     #[test]
     fn test_upgrade_only_if_exists_miss_and_resumed_wait_interactions() {
         let wait_10s = Some(WaitTimeout::Millis(10_000));
-        let h = UpgradeTestHarness::new(Some(10));
+        let h = UpgradeTestHarness::new();
 
         // 1. Non-writing upgrade (`lock_only_if_exists` on absent row) releases its
         //    reservation.
@@ -12600,24 +12607,21 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        // 3. Delayed resumable `lock_only_if_exists` hitting its own existing X lock on
-        //    an absent row must NOT spuriously wake the next waiter.
+        // 3. Resumed `lock_only_if_exists` hitting its own existing X lock on an absent
+        //    row must NOT spuriously wake the next waiter.
         let k3 = Key::from_raw(b"resumed-dup-x-absent");
         h.exec(UpgradeTestHarness::req(&[&k3], None, 5, false, false))
             .unwrap()
             .unwrap();
-        let (_, w1_rx) = h.spawn_waiting(
-            UpgradeTestHarness::req(&[&k3], None, 6, false, false).lock_wait_timeout(wait_10s),
-        );
-        let (_, w2_rx) = h.spawn_waiting(
+        let (w2_token, w2_rx) = h.spawn_waiting(
             UpgradeTestHarness::only_if_exists(
                 UpgradeTestHarness::req(&[&k3], None, 10, false, false),
                 true,
             )
             .lock_wait_timeout(wait_10s),
         );
+        let w2 = h.storage.sched.take_waiter_for_test(&k3, w2_token);
         h.rollback(&k3, 5);
-        let _ = w1_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
         h.exec(UpgradeTestHarness::req(&[&k3], None, 10, false, false))
             .unwrap()
@@ -12625,6 +12629,7 @@ mod tests {
         let (_, w3_rx) = h.spawn_waiting(
             UpgradeTestHarness::req(&[&k3], None, 30, false, false).lock_wait_timeout(wait_10s),
         );
+        h.storage.sched.resume_waiter_for_test(w2);
         let res = w2_rx
             .recv_timeout(Duration::from_secs(2))
             .unwrap()
@@ -12638,35 +12643,44 @@ mod tests {
         UpgradeTestHarness::assert_locked(
             h.exec(UpgradeTestHarness::req(&[&k3], None, 40, false, false).lock_wait_timeout(None)),
         );
-        w3_rx.try_recv().unwrap_err();
+        UpgradeTestHarness::assert_still_waiting(&w3_rx);
+        h.rollback(&k3, 10);
+        let retry_err = w3_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap_err();
+        let key_err = extract_key_error(&retry_err);
+        let conflict = key_err.get_conflict();
+        assert_eq!(
+            conflict.get_reason(),
+            kvrpcpb::WriteConflictReason::PessimisticRetry
+        );
+        assert_eq!(conflict.get_conflict_ts(), 10);
     }
 
     #[test]
     fn test_resumed_wait_error_preserves_pending_upgrader_and_blocked_readers() {
         let wait_10s = Some(WaitTimeout::Millis(10_000));
-        let mut h = UpgradeTestHarness::new(Some(100));
+        let mut h = UpgradeTestHarness::new();
         let raw_k = b"upgrade-resumed-err-preserves-pending-upgrader";
         let k = Key::from_raw(raw_k);
 
-        // Schedule a delayed resumable wakeup for txn 10 after txn 5 rolls back.
+        // Prepare a resumable waiter for txn 10 and detach it before resetting
+        // the key so we can trigger its resume deterministically.
         h.exec(UpgradeTestHarness::req(&[&k], None, 5, false, false))
             .unwrap()
             .unwrap();
-        let (_, w1_rx) = h.spawn_waiting(
-            UpgradeTestHarness::req(&[&k], None, 6, false, false).lock_wait_timeout(wait_10s),
-        );
         let mut resumable =
             UpgradeTestHarness::req(&[&k], None, 10, false, false).lock_wait_timeout(wait_10s);
         let Command::AcquirePessimisticLock(cmd) = &mut resumable.cmd else {
             unreachable!()
         };
         cmd.allow_lock_with_conflict = true;
-        let (_, w2_rx) = h.spawn_waiting(resumable);
-
+        let (w2_token, w2_rx) = h.spawn_waiting(resumable);
+        let w2 = h.storage.sched.take_waiter_for_test(&k, w2_token);
         h.rollback(&k, 5);
-        let _ = w1_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-        // Before the delayed wakeup fires, txns 10 and 20 acquire shared locks,
+        // Before resuming txn 10, txns 10 and 20 acquire shared locks,
         // txn 20 queues an upgrade, and txn 30 blocks as an upgrader-blocked reader.
         h.acquire_shared(&[&k], 10);
         h.acquire_shared(&[&k], 20);
@@ -12677,8 +12691,9 @@ mod tests {
             UpgradeTestHarness::req(&[&k], None, 30, true, false).lock_wait_timeout(wait_10s),
         );
 
-        // Delayed resumable txn 10 fails against its own shared lock and must NOT
+        // Resumed txn 10 fails against its own shared lock and must NOT
         // emit a synthetic release that pops pending_upgrader or wakes r30.
+        h.storage.sched.resume_waiter_for_test(w2);
         let resumed_res = w2_rx
             .recv_timeout(Duration::from_secs(2))
             .unwrap()
@@ -12694,8 +12709,8 @@ mod tests {
         UpgradeTestHarness::assert_locked(
             h.exec(UpgradeTestHarness::req(&[&k], None, 40, true, false).lock_wait_timeout(None)),
         );
-        up_rx.try_recv().unwrap_err();
-        r30_rx.try_recv().unwrap_err();
+        UpgradeTestHarness::assert_still_waiting(&up_rx);
+        UpgradeTestHarness::assert_still_waiting(&r30_rx);
 
         // Once txn 10 releases its shared lock, txn 20 wakes and completes the
         // upgrade while r30 stays blocked until txn 20 unlocks.
@@ -12703,7 +12718,7 @@ mod tests {
         UpgradeTestHarness::assert_pessimistic_retry(
             up_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
         );
-        r30_rx.try_recv().unwrap_err();
+        UpgradeTestHarness::assert_still_waiting(&r30_rx);
         h.exec(UpgradeTestHarness::req(&[&k], None, 20, false, true).lock_wait_timeout(wait_10s))
             .unwrap()
             .unwrap();

@@ -809,6 +809,23 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         );
     }
 
+    #[cfg(test)]
+    pub(crate) fn take_waiter_for_test(
+        &self,
+        key: &Key,
+        token: LockWaitToken,
+    ) -> Box<LockWaitEntry> {
+        self.inner
+            .lock_wait_queues
+            .remove_by_token(key, token)
+            .expect("expected waiting entry for test resume")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resume_waiter_for_test(&self, entry: Box<LockWaitEntry>) {
+        self.schedule_awakened_pessimistic_locks(None, None, smallvec![entry]);
+    }
+
     // pub for test
     pub fn get_sched_pool(&self) -> &SchedPool {
         &self.inner.sched_worker_pool
@@ -2305,7 +2322,6 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         let task_ctx = slot.get_mut(&cid).unwrap();
         let cb = task_ctx.cb.take().unwrap();
         let is_shared_lock = lock_info.is_shared_lock_request;
-        let is_lock_upgrade = lock_info.is_lock_upgrade;
 
         let ctx = LockWaitContext::new(
             lock_info.key.clone(),
@@ -2326,7 +2342,6 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             parameters: lock_info.parameters,
             should_not_exist: lock_info.should_not_exist,
             is_shared_lock,
-            is_lock_upgrade,
             lock_wait_token,
             req_states: ctx.get_shared_states().clone(),
             legacy_wake_up_index: None,
@@ -2351,7 +2366,6 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             parameters: lock_info.parameters,
             should_not_exist: lock_info.should_not_exist,
             is_shared_lock: false,
-            is_lock_upgrade: false,
             lock_wait_token: lock_info.lock_wait_token,
             // This must be called after an execution of AcquirePessimisticLockResumed, in which
             // case there must be a valid req_state.

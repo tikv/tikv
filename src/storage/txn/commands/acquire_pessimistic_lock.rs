@@ -713,6 +713,106 @@ mod tests {
         must_unlocked(&mut engine, key_b);
     }
 
+    #[test]
+    fn test_sync_upgrade_reservation_release_without_expiry_timer() {
+        use crate::storage::lock_manager::lock_waiting_queue::tests::{
+            expect_write_conflict, install_upgrade_reservation,
+        };
+
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut statistics = Statistics::default();
+        let ctx = kvrpcpb::Context::default();
+        let pk = b"upgrade-sync-pk";
+        let key = b"upgrade-sync-k";
+
+        let res = must_process_acquire_pessimistic_cmd(
+            &mut engine,
+            &mut statistics,
+            ctx.clone(),
+            10,
+            10,
+            pk,
+            key,
+            true,
+        );
+        engine.write(&ctx, res.to_be_write).unwrap();
+
+        let queues = LockWaitQueues::new(MockLockManager::new());
+
+        // Both synchronous SharedLockLost (wrong primary) and non-writing
+        // `lock_only_if_exists` miss must release the reservation and wake the
+        // blocked reader immediately even with the expiry future unpolled.
+        for (primary, lock_only_if_exists) in
+            [(b"wrong-pk".as_slice(), false), (pk.as_slice(), true)]
+        {
+            let (reader, expiries) = install_upgrade_reservation(&queues, key, 10, 20, Some(30));
+            assert_eq!(expiries.len(), 1);
+            assert!(queues.has_reservations());
+
+            let typed = AcquirePessimisticLock::new(
+                vec![(Key::from_raw(key), false, false)],
+                primary.to_vec(),
+                10.into(),
+                3000,
+                false,
+                10.into(),
+                Some(WaitTimeout::Millis(10_000)),
+                lock_only_if_exists,
+                TimeStamp::zero(),
+                false,
+                lock_only_if_exists,
+                false,
+                true,
+                ctx.clone(),
+            );
+            let Command::AcquirePessimisticLock(cmd) = typed.cmd else {
+                unreachable!()
+            };
+            let result = cmd.process_write_with_queues(
+                engine.snapshot(Default::default()).unwrap(),
+                WriteContext {
+                    lock_mgr: &MockLockManager::new(),
+                    concurrency_manager: ConcurrencyManager::new_for_test(10.into()),
+                    extra_op: ExtraOp::Noop,
+                    statistics: &mut statistics,
+                    async_apply_prewrite: false,
+                    raw_ext: None,
+                    txn_status_cache: Arc::new(TxnStatusCache::new_for_test()),
+                },
+                Some(&queues),
+            );
+            if lock_only_if_exists {
+                let write_res = result.unwrap();
+                assert!(write_res.to_be_write.modifies.is_empty());
+                match write_res.pr {
+                    ProcessResult::PessimisticLockRes { res } => {
+                        assert!(matches!(
+                            res.unwrap().0.as_slice(),
+                            [PessimisticLockKeyResult::Value(None)]
+                        ));
+                    }
+                    other => panic!("unexpected process result: {:?}", other),
+                }
+            } else {
+                match result {
+                    Err(Error(box ErrorInner::Mvcc(MvccError(
+                        box MvccErrorInner::SharedLockLost { .. },
+                    )))) => {}
+                    Err(err) => panic!("expected SharedLockLost, got {:?}", err),
+                    Ok(_) => panic!("expected SharedLockLost, got Ok"),
+                }
+            }
+            assert!(!queues.has_reservations());
+            let wakeup = reader
+                .unwrap()
+                .wake_up_rx
+                .try_recv()
+                .expect("blocked reader must wake synchronously without polling expiry timer");
+            expect_write_conflict(&wakeup.unwrap_err().0, 0, 0);
+            drop(expiries);
+        }
+    }
+
     fn must_process_acquire_pessimistic_cmd<E: Engine>(
         engine: &mut E,
         statistics: &mut Statistics,

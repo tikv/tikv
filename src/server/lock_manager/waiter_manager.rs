@@ -671,6 +671,7 @@ impl WaiterManager {
             if let Some((previous_wait_info, _diag_ctx)) = previous_wait_info {
                 if previous_wait_info.lock_info.is_shared_lock()
                     || event.wait_info.lock_info.is_shared_lock()
+                    || previous_wait_info.allow_lock_with_conflict
                 {
                     if let Some(reg_edge) = wait_table.take_registered_edge(event.token) {
                         let (removed, surviving) =
@@ -685,16 +686,6 @@ impl WaiterManager {
                         } else if previous_wait_info.allow_lock_with_conflict {
                             TASK_COUNTER_METRICS.drop_registered_edge.inc();
                         }
-                    }
-                } else if previous_wait_info.allow_lock_with_conflict {
-                    // First owner change: clean up the registered edge and do
-                    // not Detect the new owner. Later changes are no-ops.
-                    // A cycle that needs the new edge is invisible until this
-                    // wait ends (capped by wait-for-lock-timeout) and retries.
-                    if let Some(edge) = wait_table.take_registered_edge(event.token) {
-                        self.detector_scheduler
-                            .clean_up_wait_for(event.start_ts, edge);
-                        TASK_COUNTER_METRICS.drop_registered_edge.inc();
                     }
                 }
             }

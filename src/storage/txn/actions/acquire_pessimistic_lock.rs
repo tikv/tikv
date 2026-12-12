@@ -113,11 +113,12 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
                     && lock.for_update_ts == for_update_ts
                     && !lock.is_pessimistic_lock_with_conflict()
             }
-            Some(Either::Right(holders)) if holders.contains_start_ts(reader.start_ts) => {
-                let holder = holders.get_lock(&reader.start_ts)?.unwrap();
-                holder.is_pessimistic_lock()
-                    && holder.primary == primary
-                    && holder.for_update_ts <= for_update_ts
+            Some(Either::Right(holders)) => {
+                holders.get_lock(&reader.start_ts)?.is_some_and(|holder| {
+                    holder.is_pessimistic_lock()
+                        && holder.primary == primary
+                        && holder.for_update_ts <= for_update_ts
+                })
             }
             _ => false,
         };
@@ -185,31 +186,34 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
             }
             Either::Right(mut shared_locks) => {
                 if !is_shared_lock_req {
-                    if shared_locks.contains_start_ts(reader.start_ts) && !is_shared_lock_upgrade {
-                        return Err(box_err!(
-                            "exclusive pessimistic lock on own shared lock requires is_shared_lock_upgrade"
-                        ));
-                    }
-                    if shared_locks.len() == 1 && shared_locks.contains_start_ts(reader.start_ts) {
-                        let member = shared_locks.get_lock(&reader.start_ts)?.unwrap().clone();
-                        return handle_existing_exclusive_lock(
-                            txn,
-                            reader,
-                            key,
-                            primary,
-                            should_not_exist,
-                            lock_ttl,
-                            for_update_ts,
-                            need_value,
-                            need_check_existence,
-                            min_commit_ts,
-                            need_old_value,
-                            allow_lock_with_conflict,
-                            member,
-                            ExistingLockRequest::Upgrade {
-                                only_if_exists: lock_only_if_exists,
-                            },
-                        );
+                    let is_sole_holder = shared_locks.len() == 1;
+                    if let Some(member) = shared_locks.get_lock(&reader.start_ts)? {
+                        if !is_shared_lock_upgrade {
+                            return Err(box_err!(
+                                "exclusive pessimistic lock on own shared lock requires is_shared_lock_upgrade"
+                            ));
+                        }
+                        if is_sole_holder {
+                            let member = member.clone();
+                            return handle_existing_exclusive_lock(
+                                txn,
+                                reader,
+                                key,
+                                primary,
+                                should_not_exist,
+                                lock_ttl,
+                                for_update_ts,
+                                need_value,
+                                need_check_existence,
+                                min_commit_ts,
+                                need_old_value,
+                                allow_lock_with_conflict,
+                                member,
+                                ExistingLockRequest::Upgrade {
+                                    only_if_exists: lock_only_if_exists,
+                                },
+                            );
+                        }
                     }
                     if !is_shared_lock_upgrade && !shared_locks.is_shrink_only() {
                         return Err(ErrorInner::NotInShrinkMode(shared_locks).into());
