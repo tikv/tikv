@@ -171,7 +171,7 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLockR
                             true,
                         )));
                     } else {
-                        new_locked_keys.push((params.start_ts, key.clone()));
+                        new_locked_keys.push(key.clone());
                     }
                     res.push(key_res);
 
@@ -212,10 +212,7 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLockR
                     // when the key is actually unlocked; if a lock already exists on
                     // this key (for example, shared holders or an own exclusive lock),
                     // its real unlock will wake remaining waiters.
-                    if !new_locked_keys
-                        .iter()
-                        .any(|(_, locked_key)| locked_key == &key)
-                        && matches!(reader.load_lock(&key), Ok(None))
+                    if !new_locked_keys.contains(&key) && matches!(reader.load_lock(&key), Ok(None))
                     {
                         let (conflict_start_ts, conflict_commit_ts) = match &e {
                             MvccError(box MvccErrorInner::WriteConflict {
@@ -308,7 +305,10 @@ mod tests {
         mvcc::tests::{must_locked, write},
         txn::{
             commands::pessimistic_rollback::tests::must_success as must_pessimistic_rollback,
-            tests::{must_commit, must_pessimistic_locked, must_prewrite_put, must_rollback},
+            tests::{
+                must_acquire_shared_pessimistic_lock, must_commit, must_pessimistic_locked,
+                must_prewrite_put, must_rollback,
+            },
             txn_status_cache::TxnStatusCache,
         },
     };
@@ -574,29 +574,10 @@ mod tests {
     #[test]
     fn test_acquire_pessimistic_lock_resumed_failed_while_locked_does_not_release_key() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
-        let ctx = Context::default();
 
         // Key with an existing shared lock held by txns 10 and 20.
-        let cm = ConcurrencyManager::new_for_test(TimeStamp::zero());
-        let mut mvcc_txn = MvccTxn::new(10.into(), cm);
-        let mut shared_locks = txn_types::SharedLocks::new();
-        for ts in [10u64, 20u64] {
-            shared_locks
-                .insert_lock(txn_types::Lock::new(
-                    txn_types::LockType::Pessimistic,
-                    b"k_shared".to_vec(),
-                    ts.into(),
-                    1000,
-                    None,
-                    ts.into(),
-                    0,
-                    TimeStamp::zero(),
-                    false,
-                ))
-                .unwrap();
-        }
-        mvcc_txn.put_shared_locks(Key::from_raw(b"k_shared"), &shared_locks, true);
-        write(&engine, &ctx, mvcc_txn.into_modifies());
+        must_acquire_shared_pessimistic_lock(&mut engine, b"k_shared", b"k_shared", 10, 10, 1000);
+        must_acquire_shared_pessimistic_lock(&mut engine, b"k_shared", b"k_shared", 20, 20, 1000);
 
         // Key with an existing committed value and own pessimistic X lock (txn 10).
         must_prewrite_put(&mut engine, b"k_excl", b"v1", b"k_excl", 5);

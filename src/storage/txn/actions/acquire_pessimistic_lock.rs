@@ -79,6 +79,14 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
         }
         .into());
     }
+    if is_shared_lock_upgrade && (is_shared_lock_req || allow_lock_with_conflict) {
+        return Err(box_err!(
+            "shared lock upgrade requires exclusive PessimisticLock mutations and normal wake-up mode"
+        ));
+    }
+    if is_shared_lock_req && allow_lock_with_conflict {
+        return Err(box_err!("shared locking reads require normal wake-up mode"));
+    }
     // If any of `should_not_exist`, `need_value`, `need_check_existence` is set,
     // it infers a read to the value, in which case max_ts need to be updated to
     // guarantee the linearizability and snapshot isolation.
@@ -93,15 +101,6 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
     // the value even if `need_value` is false, so that it avoids
     // `load_old_value` doing repeated work.
     let mut need_load_value = need_value || (need_check_existence && need_old_value);
-
-    if is_shared_lock_upgrade && (is_shared_lock_req || allow_lock_with_conflict) {
-        return Err(box_err!(
-            "shared lock upgrade requires exclusive PessimisticLock mutations and normal wake-up mode"
-        ));
-    }
-    if is_shared_lock_req && allow_lock_with_conflict {
-        return Err(box_err!("shared locking reads require normal wake-up mode"));
-    }
     let mut val = None;
     let mut current_lock = reader.load_lock(&key)?;
     if is_shared_lock_upgrade {
@@ -123,12 +122,23 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
             _ => false,
         };
         if !valid {
-            check_shared_request_outcome(reader, &key)?;
-            return Err(ErrorInner::SharedLockLost {
-                start_ts: reader.start_ts,
-                key: key.to_raw()?,
-            }
-            .into());
+            return match reader.get_txn_commit_record(&key)? {
+                TxnCommitRecord::SingleRecord { commit_ts, write }
+                    if write.write_type != WriteType::Rollback =>
+                {
+                    Err(ErrorInner::Committed {
+                        start_ts: reader.start_ts,
+                        commit_ts,
+                        key: key.to_raw()?,
+                    }
+                    .into())
+                }
+                _ => Err(ErrorInner::SharedLockLost {
+                    start_ts: reader.start_ts,
+                    key: key.to_raw()?,
+                }
+                .into()),
+            };
         }
     }
     let mut current_shared_locks: Option<SharedLocks> = None;
@@ -420,32 +430,6 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
         old_value,
         key_locked,
     ))
-}
-
-fn check_shared_request_outcome<S: Snapshot>(
-    reader: &mut SnapshotReader<S>,
-    key: &Key,
-) -> MvccResult<()> {
-    match reader.get_txn_commit_record(key)? {
-        TxnCommitRecord::SingleRecord { commit_ts, write }
-            if write.write_type != WriteType::Rollback =>
-        {
-            Err(ErrorInner::Committed {
-                start_ts: reader.start_ts,
-                commit_ts,
-                key: key.to_raw()?,
-            }
-            .into())
-        }
-        TxnCommitRecord::SingleRecord { .. } | TxnCommitRecord::OverlappedRollback { .. } => {
-            Err(ErrorInner::SharedLockLost {
-                start_ts: reader.start_ts,
-                key: key.to_raw()?,
-            }
-            .into())
-        }
-        TxnCommitRecord::None { .. } => Ok(()),
-    }
 }
 
 fn load_old_value<S: Snapshot>(

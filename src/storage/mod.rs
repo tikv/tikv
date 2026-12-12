@@ -12515,7 +12515,7 @@ mod tests {
     #[test]
     fn test_upgrade_only_if_exists_miss_and_resumed_wait_interactions() {
         let wait_10s = Some(WaitTimeout::Millis(10_000));
-        let mut h = UpgradeTestHarness::new(Some(10));
+        let h = UpgradeTestHarness::new(Some(10));
 
         // 1. Non-writing upgrade (`lock_only_if_exists` on absent row) releases its
         //    reservation.
@@ -12639,54 +12639,6 @@ mod tests {
             h.exec(UpgradeTestHarness::req(&[&k3], None, 40, false, false).lock_wait_timeout(None)),
         );
         w3_rx.try_recv().unwrap_err();
-
-        // 4. Delayed resumable wait failing with a synthetic ReleasedLock must NOT
-        //    clear an active upgrade reservation.
-        let raw_k4 = b"upgrade-resumed-err-synthetic-release";
-        let k4 = Key::from_raw(raw_k4);
-        h.exec(UpgradeTestHarness::req(&[&k4], None, 5, false, false))
-            .unwrap()
-            .unwrap();
-        let (_, w1_rx) = h.spawn_waiting(
-            UpgradeTestHarness::req(&[&k4], None, 6, false, false).lock_wait_timeout(wait_10s),
-        );
-        let mut resumable =
-            UpgradeTestHarness::req(&[&k4], None, 10, false, false).lock_wait_timeout(wait_10s);
-        let Command::AcquirePessimisticLock(cmd) = &mut resumable.cmd else {
-            unreachable!()
-        };
-        cmd.allow_lock_with_conflict = true;
-        let (_, w2_rx) = h.spawn_waiting(resumable);
-
-        h.rollback(&k4, 5);
-        let _ = w1_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-
-        h.acquire_shared(&[&k4], 10);
-        h.acquire_shared(&[&k4], 20);
-        let (_, up_rx) = h.spawn_waiting(
-            UpgradeTestHarness::req(&[&k4], None, 10, false, true).lock_wait_timeout(wait_10s),
-        );
-        h.rollback(&k4, 20);
-        UpgradeTestHarness::assert_pessimistic_retry(
-            up_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-        );
-
-        let resumed_res = w2_rx
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            resumed_res.0.as_slice(),
-            [PessimisticLockKeyResult::Failed(_)]
-        ));
-        UpgradeTestHarness::assert_locked(
-            h.exec(UpgradeTestHarness::req(&[&k4], None, 40, true, false).lock_wait_timeout(None)),
-        );
-        h.exec(UpgradeTestHarness::req(&[&k4], None, 10, false, true).lock_wait_timeout(wait_10s))
-            .unwrap()
-            .unwrap();
-        txn::tests::must_pessimistic_locked(&mut h.storage.engine, raw_k4, 10, 10);
     }
 
     #[test]

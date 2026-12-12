@@ -75,10 +75,7 @@ use crate::{
         lock_manager::{
             self, DiagnosticContext, LockManager, LockWaitToken,
             lock_wait_context::{LockWaitContext, PessimisticLockKeyCallback},
-            lock_waiting_queue::{
-                DelayedNotifyAllFuture, LockWaitEntry, LockWaitQueues,
-                UpgradeReservationExpiryFuture,
-            },
+            lock_waiting_queue::{DelayedNotifyAllFuture, LockWaitEntry, LockWaitQueues},
         },
         metrics::*,
         mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, ReleasedLock},
@@ -1274,17 +1271,6 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             .inner
             .lock_wait_queues
             .update_lock_wait(new_acquired_locks);
-        if !expiry_futures.is_empty() {
-            self.spawn_upgrade_reservation_expiries(request_source, metadata, expiry_futures);
-        }
-    }
-
-    fn spawn_upgrade_reservation_expiries(
-        &self,
-        request_source: &str,
-        metadata: TaskMetadata<'_>,
-        expiry_futures: Vec<UpgradeReservationExpiryFuture>,
-    ) {
         for f in expiry_futures {
             self.get_sched_pool()
                 .spawn_opt(
@@ -3088,10 +3074,6 @@ mod tests {
         )
         .expect("shared lock update should be persisted");
 
-        assert!(matches!(
-            result.0.response_policy,
-            ResponsePolicy::OnApplied
-        ));
         assert!(txn_ext.pessimistic_locks.read().is_empty());
         engine
             .write(&Context::default(), result.0.to_be_write)
