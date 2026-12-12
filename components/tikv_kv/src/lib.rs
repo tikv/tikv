@@ -37,7 +37,7 @@ use std::{
 use collections::HashMap;
 use engine_traits::{
     CF_DEFAULT, CF_LOCK, CfName, IterOptions, KvEngine as LocalEngine, MetricsExt, Mutable,
-    MvccProperties, ReadOptions, TabletRegistry, WriteBatch,
+    MvccProperties, MvccSampleStats, ReadOptions, TabletRegistry, WriteBatch,
 };
 use error_code::{self, ErrorCode, ErrorCodeExt};
 use futures::{future::BoxFuture, prelude::*};
@@ -524,6 +524,31 @@ pub trait Snapshot: Sync + Send + Clone {
     fn get_cf_opt(&self, opts: ReadOptions, cf: CfName, key: &Key) -> Result<Option<Value>>;
 
     fn iter(&self, cf: CfName, iter_opt: IterOptions) -> Result<Self::Iter>;
+
+    /// Samples the rows in `[start, end)` that are visible at `read_ts` from a
+    /// fraction of the write CF blocks; see
+    /// [`engine_traits::Snapshot::sample_mvcc_rows`]. The keys that go in and
+    /// out are encoded keys without a timestamp. Returns `None` if the
+    /// snapshot cannot sample blocks.
+    fn sample_mvcc_rows(
+        &self,
+        _start: &Key,
+        _end: &Key,
+        _read_ts: TimeStamp,
+        _spacing: u64,
+        _seed: u64,
+        _f: &mut dyn FnMut(&[u8], Option<&[u8]>, u64, Option<&[u8]>),
+    ) -> Result<Option<MvccSampleStats>> {
+        Ok(None)
+    }
+
+    /// Returns the largest average count of rows per write CF data block in
+    /// `[start, end)`, or 0 if it is not known; see
+    /// [`engine_traits::Snapshot::write_cf_rows_per_block`]. The keys are
+    /// encoded keys without a timestamp.
+    fn write_cf_rows_per_block(&self, _start: &Key, _end: &Key) -> Result<f64> {
+        Ok(0.0)
+    }
 
     // The minimum key this snapshot can retrieve.
     #[inline]

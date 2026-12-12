@@ -54,6 +54,7 @@ pub struct AnalyzeContext<S: Snapshot, F: KvFormat> {
     quota_limiter: Arc<QuotaLimiter>,
     // is_auto_analyze is used to indicate whether the analyze request is sent by TiDB itself.
     is_auto_analyze: bool,
+    enable_block_sampling: bool,
     _phantom: PhantomData<F>,
 }
 
@@ -65,6 +66,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         snap: S,
         req_ctx: &ReqContext,
         quota_limiter: Arc<QuotaLimiter>,
+        enable_block_sampling: bool,
     ) -> Result<Self> {
         let store = SnapshotStore::new(
             snap,
@@ -84,6 +86,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             storage_stats: Statistics::default(),
             quota_limiter,
             is_auto_analyze,
+            enable_block_sampling,
             _phantom: PhantomData,
         })
     }
@@ -284,7 +287,9 @@ impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
                     ranges,
                     self.quota_limiter.clone(),
                     self.is_auto_analyze,
-                )?;
+                    self.enable_block_sampling,
+                )
+                .await?;
 
                 let res = AnalyzeContext::handle_full_sampling(&mut builder).await;
                 builder.merge_storage_stats_into(&mut self.storage_stats);

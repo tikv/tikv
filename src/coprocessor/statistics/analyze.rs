@@ -21,18 +21,26 @@ use tidb_query_expr::BATCH_MAX_SIZE;
 use tikv_alloc::trace::TraceEvent;
 use tikv_util::{
     metrics::{NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC, ThrottleType},
-    quota_limiter::QuotaLimiter,
+    quota_limiter::{QuotaLimiter, Sample},
 };
 use tipb::{self, AnalyzeColumnsReq};
 
-use super::{cmsketch::CmSketch, fmsketch::FmSketch, histogram::Histogram};
+use super::{
+    block_sample::{AnalyzeStorage, max_stratum_rows, sample_blocks},
+    cmsketch::CmSketch,
+    fmsketch::FmSketch,
+    histogram::Histogram,
+};
 use crate::{
     coprocessor::{MEMTRACE_ANALYZE, dag::TikvStorage, metrics, *},
     storage::{Snapshot, SnapshotStore, Statistics},
 };
 
 pub(crate) struct RowSampleBuilder<S: Snapshot, F: KvFormat> {
-    pub(crate) data: BatchTableScanExecutor<TikvStorage<SnapshotStore<S>>, F>,
+    pub(crate) data: BatchTableScanExecutor<AnalyzeStorage<S>, F>,
+    /// Set if the rows come from a block sample, which read each visible row
+    /// with probability `1 / spacing`.
+    block_spacing: Option<u64>,
     /// Accumulated storage statistics for this request. Filled per batch so
     /// that collect_scan_statistics can report request-scoped stats (see
     /// merge_storage_stats_into).
@@ -40,7 +48,9 @@ pub(crate) struct RowSampleBuilder<S: Snapshot, F: KvFormat> {
 
     max_sample_size: usize,
     max_fm_sketch_size: usize,
-    sample_rate: f64,
+    histogram_rate: f64,
+    /// Set for a block sample, see `AnalyzeStorage::histogram_flags`.
+    histogram_flags: Option<Vec<bool>>,
     ndv_rate: Option<f64>,
     columns_info: Vec<tipb::ColumnInfo>,
     column_groups: Vec<tipb::AnalyzeColumnGroup>,
@@ -50,12 +60,13 @@ pub(crate) struct RowSampleBuilder<S: Snapshot, F: KvFormat> {
 }
 
 impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
-    pub(crate) fn new(
+    pub(crate) async fn new(
         mut req: AnalyzeColumnsReq,
         storage: TikvStorage<SnapshotStore<S>>,
         ranges: Vec<KeyRange>,
         quota_limiter: Arc<QuotaLimiter>,
         is_auto_analyze: bool,
+        enable_block_sampling: bool,
     ) -> Result<Self> {
         let columns_info: Vec<_> = req.take_columns_info().into();
         if columns_info.is_empty() {
@@ -72,6 +83,53 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
         } else {
             None
         };
+        let mut accumulated_storage_stats = Statistics::default();
+        // A request with a sample size (`WITH n SAMPLES`) is scanned. Its
+        // reservoir keeps each row that it reads at `n * spacing / rows`, so a
+        // sampled block of `b` rows holds `n * spacing * b / rows` samples on
+        // average. TiKV cannot lower the spacing for it, because it does not
+        // know the rows of the table, so values that follow the key order
+        // would give false TopN values, see `max_stratum_rows`.
+        let sampled = match ndv_rate {
+            Some(rate) if enable_block_sampling && req.get_sample_size() == 0 => {
+                let mut sample = quota_limiter.new_sample(false);
+                let sampled = {
+                    let _guard = sample.observe_cpu();
+                    let max_rows = max_stratum_rows(&req);
+                    sample_blocks(
+                        &storage,
+                        &ranges,
+                        rate,
+                        max_rows,
+                        &mut accumulated_storage_stats,
+                    )?
+                };
+                sample.add_iops(report_storage_reads(&accumulated_storage_stats));
+                sample.add_read_bytes(accumulated_storage_stats.processed_size);
+                consume_quota(&quota_limiter, sample).await;
+                sampled
+            }
+            _ => None,
+        };
+        // The rows of a block sample are already selected for NDV.
+        let (storage, row_rate, block_spacing) = match sampled {
+            Some(rows) => {
+                let spacing = rows.spacing;
+                (AnalyzeStorage::Sampled(rows), None, Some(spacing))
+            }
+            None => (AnalyzeStorage::Scan(storage), ndv_rate, None),
+        };
+        let ndv_rate = block_spacing.map(|s| 1.0 / s as f64).or(ndv_rate);
+        // The histogram is sampled from the rows kept for NDV, so the total
+        // chance of a row is the product of the two rates:
+        //     ndv_rate * (sample_rate / ndv_rate) = sample_rate
+        // TiDB sends `sample_rate <= ndv_rate`.
+        let histogram_rate = req.get_sample_rate() / ndv_rate.unwrap_or(1.0);
+        let max_sample_size = req.get_sample_size() as usize;
+        // A block sample has no sample size, so its collector is the Bernoulli
+        // one, see `new_collector`. The flags are drawn before the executor
+        // takes the storage, while no row is served yet.
+        let histogram_flags = storage.histogram_flags(histogram_rate);
         let mut table_scanner = BatchTableScanExecutor::new(
             storage,
             Arc::new(EvalConfig::default()),
@@ -82,15 +140,17 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
             false, // Streaming mode is not supported in Analyze request, always false here
             req.take_primary_prefix_column_ids(),
         )?;
-        if let Some(rate) = ndv_rate {
+        if let Some(rate) = row_rate {
             table_scanner.sample_rows(rate);
         }
         Ok(Self {
             data: table_scanner,
-            accumulated_storage_stats: Statistics::default(),
-            max_sample_size: req.get_sample_size() as usize,
+            block_spacing,
+            accumulated_storage_stats,
+            max_sample_size,
             max_fm_sketch_size: req.get_sketch_size() as usize,
-            sample_rate: req.get_sample_rate(),
+            histogram_rate,
+            histogram_flags,
             ndv_rate,
             columns_info,
             column_groups: req.take_column_groups().into(),
@@ -108,16 +168,13 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
                 target_count,
             ))
         } else {
-            // The histogram is sampled from the rows kept for NDV, so the
-            // total chance of a row is the product of the two rates:
-            //     ndv_rate * (sample_rate / ndv_rate) = sample_rate
-            // TiDB sends `sample_rate <= ndv_rate`.
-            let histogram_rate = self.sample_rate / self.ndv_rate.unwrap_or(1.0);
-            Box::new(BernoulliRowSampleCollector::new(
-                histogram_rate,
+            let mut bernoulli = BernoulliRowSampleCollector::new(
+                self.histogram_rate,
                 self.max_fm_sketch_size,
                 target_count,
-            ))
+            );
+            bernoulli.keep_flags = self.histogram_flags.take().map(Vec::into_iter);
+            Box::new(bernoulli)
         };
         if self.ndv_rate.is_some() {
             let base = collector.mut_base();
@@ -169,25 +226,9 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
                 // thread and pollute it, so we use the Scanner's statistics instead.
                 let mut batch_stats = Statistics::default();
                 self.data.collect_storage_stats(&mut batch_stats);
-                let batch_iops = batch_stats.data.block_read_count
-                    + batch_stats.lock.block_read_count
-                    + batch_stats.write.block_read_count;
-                let batch_total_ops = batch_stats.data.total_op_count()
-                    + batch_stats.lock.total_op_count()
-                    + batch_stats.write.total_op_count();
-                sample.add_iops(batch_iops);
+                sample.add_iops(report_storage_reads(&batch_stats));
                 self.accumulated_storage_stats.add(&batch_stats);
 
-                metrics::ANALYZE_METRICS_STATIC
-                    .get(metrics::AnalyzeMetricKind::read_iops)
-                    .inc_by(batch_iops as u64);
-                metrics::ANALYZE_METRICS_STATIC
-                    .get(metrics::AnalyzeMetricKind::read_total_op_count)
-                    .inc_by(batch_total_ops as u64);
-                if batch_total_ops > 0 {
-                    metrics::ANALYZE_IOPS_PER_TOTAL_OP_HISTOGRAM
-                        .observe(batch_iops as f64 / batch_total_ops as f64);
-                }
                 metrics::ANALYZE_METRICS_STATIC
                     .get(metrics::AnalyzeMetricKind::next_batch_count)
                     .inc();
@@ -250,25 +291,32 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
                 }
             }
 
-            if self.ndv_rate.is_some() {
+            if self.block_spacing.is_some() {
+                // The block sample charged its reads when it ran.
+                read_size = 0;
+            } else if self.ndv_rate.is_some() {
                 // A skipped row fills no columns, but storage still reads it.
                 read_size = self.data.peek_scanned_bytes_sum() - scanned_bytes_before;
             }
             sample.add_read_bytes(read_size);
-            // Don't let analyze bandwidth limit the quota limiter, this is already limited
-            // in rate limiter.
-            let quota_delay = {
-                // Use background limiters for both manual and auto analyze so that iops_limiter
-                // applies to manual analyze as well.
-                self.quota_limiter.consume_sample(sample, false).await
-            };
-
-            if !quota_delay.is_zero() {
-                NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
-                    .get(ThrottleType::analyze_full_sampling)
-                    .inc_by(quota_delay.as_micros() as u64);
-            }
+            consume_quota(&self.quota_limiter, sample).await;
         }
+        // Each collected row takes one flag. A flag left over means that a
+        // sampled row was not collected, so the rows after it took the flags
+        // of other rows.
+        debug_assert!(
+            (&*collector as &dyn Any)
+                .downcast_ref::<BernoulliRowSampleCollector>()
+                .and_then(|c| c.keep_flags.as_ref())
+                .is_none_or(|flags| flags.as_slice().is_empty())
+        );
+        if let Some(spacing) = self.block_spacing {
+            // The rows of a block sample are 1 / spacing of the visible rows
+            // on average.
+            let base = collector.mut_base();
+            base.count = base.count.saturating_mul(spacing);
+        }
+        collector.mut_base().scale_to_count();
         for i in 0..self.column_groups.len() {
             let offsets = self.column_groups[i].get_column_offsets();
             if offsets.len() != 1 {
@@ -288,6 +336,38 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
                 collector.mut_base().total_sizes[col_pos];
         }
         Ok(AnalyzeSamplingResult::new(collector))
+    }
+}
+
+/// Reports the storage reads in `stats` to the ANALYZE metrics. Returns the
+/// RocksDB block reads, which approximate the disk IOPS.
+fn report_storage_reads(stats: &Statistics) -> usize {
+    let iops =
+        stats.data.block_read_count + stats.lock.block_read_count + stats.write.block_read_count;
+    let total_ops =
+        stats.data.total_op_count() + stats.lock.total_op_count() + stats.write.total_op_count();
+    metrics::ANALYZE_METRICS_STATIC
+        .get(metrics::AnalyzeMetricKind::read_iops)
+        .inc_by(iops as u64);
+    metrics::ANALYZE_METRICS_STATIC
+        .get(metrics::AnalyzeMetricKind::read_total_op_count)
+        .inc_by(total_ops as u64);
+    if total_ops > 0 {
+        metrics::ANALYZE_IOPS_PER_TOTAL_OP_HISTOGRAM.observe(iops as f64 / total_ops as f64);
+    }
+    iops
+}
+
+async fn consume_quota(quota_limiter: &QuotaLimiter, sample: Sample) {
+    // Don't let analyze bandwidth limit the quota limiter, this is already
+    // limited in rate limiter.
+    // Use background limiters for both manual and auto analyze so that
+    // iops_limiter applies to manual analyze as well.
+    let quota_delay = quota_limiter.consume_sample(sample, false).await;
+    if !quota_delay.is_zero() {
+        NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
+            .get(ThrottleType::analyze_full_sampling)
+            .inc_by(quota_delay.as_micros() as u64);
     }
 }
 
@@ -365,6 +445,25 @@ impl BaseRowSampleCollector {
             memory_usage: 0,
             reported_memory_usage: 0,
         }
+    }
+
+    /// Scales the NULL counts and the sizes, which come from the rows selected
+    /// for NDV only, to all visible rows of the task:
+    ///     estimate = value * (visible rows / selected rows)
+    /// Each task scales its own values before a batch merges the tasks,
+    /// because the tasks of one batch can select rows at different rates: a
+    /// block sample of another spacing, or a scan. Without selected rows the
+    /// values are 0. The product is widened so that it cannot overflow.
+    fn scale_to_count(&mut self) {
+        let Some(samples) = self.ndv_sample_count.filter(|&samples| samples > 0) else {
+            return;
+        };
+        let (count, samples) = (self.count as u128, samples as u128);
+        let scale = |value: &mut i64| {
+            *value = ((*value as u128 * count + samples / 2) / samples) as i64;
+        };
+        self.null_count.iter_mut().for_each(scale);
+        self.total_sizes.iter_mut().for_each(scale);
     }
 
     fn merge_from(&mut self, other: &mut BaseRowSampleCollector) {
@@ -451,20 +550,9 @@ impl BaseRowSampleCollector {
         if let Some(count) = self.ndv_sample_count {
             proto_collector.set_ndv_sample_count(count as i64);
         }
-        // Scale only the response, after any TiKV batch merge. TiDB can keep
-        // adding these population estimates through its existing merge path.
-        //     estimate = value * (visible rows / selected rows)
-        // Without selected rows the values are 0. The product is widened so
-        // that it cannot overflow.
-        let scale = |value: i64| match self.ndv_sample_count {
-            Some(samples) if samples > 0 => {
-                ((value as u128 * self.count as u128 + samples as u128 / 2) / samples as u128)
-                    as i64
-            }
-            _ => value,
-        };
-        proto_collector.set_null_counts(self.null_count.iter().copied().map(scale).collect());
-        proto_collector.set_total_size(self.total_sizes.iter().copied().map(scale).collect());
+        // Population estimates already, see `scale_to_count`.
+        proto_collector.set_null_counts(self.null_count.clone());
+        proto_collector.set_total_size(self.total_sizes.clone());
         let pb_fm_sketches = mem::take(&mut self.fm_sketches)
             .into_iter()
             .map(|fm_sketch| fm_sketch.into())
@@ -496,6 +584,9 @@ struct BernoulliRowSampleCollector {
     base: BaseRowSampleCollector,
     samples: Vec<Vec<Vec<u8>>>,
     sample_rate: f64,
+    /// One flag per row to collect, which decides the row instead of a coin,
+    /// see `AnalyzeStorage::histogram_flags`.
+    keep_flags: Option<std::vec::IntoIter<bool>>,
 }
 
 impl BernoulliRowSampleCollector {
@@ -508,6 +599,7 @@ impl BernoulliRowSampleCollector {
             base: BaseRowSampleCollector::new(max_fm_sketch_size, col_and_group_len),
             samples: Vec::new(),
             sample_rate,
+            keep_flags: None,
         }
     }
 
@@ -525,6 +617,7 @@ impl Default for BernoulliRowSampleCollector {
             base: Default::default(),
             samples: Vec::new(),
             sample_rate: 0.0,
+            keep_flags: None,
         }
     }
 }
@@ -573,8 +666,11 @@ impl RowSampleCollector for BernoulliRowSampleCollector {
         self.sampling(columns_val);
     }
     fn sampling(&mut self, data: &[Vec<u8>]) {
-        let cur_rng = self.base.rng.gen_range(0.0, 1.0);
-        if cur_rng >= self.sample_rate {
+        let keep = match &mut self.keep_flags {
+            Some(flags) => flags.next().unwrap_or(false),
+            None => self.base.rng.gen_range(0.0, 1.0) < self.sample_rate,
+        };
+        if !keep {
             return;
         }
         let sample = data.to_vec();
@@ -1339,6 +1435,8 @@ mod tests {
             collector.samples.push(vec![vec![*sample]]);
             collector.base.memory_usage += 1;
         }
+        // As `collect_column_stats` does at the end of a task.
+        collector.base.scale_to_count();
         AnalyzeSamplingResult::new(Box::new(collector))
     }
 
@@ -1392,12 +1490,13 @@ mod tests {
         // separately.
         assert_eq!(collector.get_count(), 40);
         assert_eq!(collector.get_ndv_sample_count(), 7);
-        // The 7 selected rows have 3 NULLs and 32 bytes. The response scales
-        // both to the 40 visible rows: 120 / 7 rounds to 17, and 1280 / 7
-        // rounds to 183. A truncating division gives 182, so the size also
-        // checks the rounding.
+        // Each task scales its NULLs and bytes to its own 20 visible rows: the
+        // first selected 3 rows, the second 4. NULLs: 1 * 20 / 3 rounds to 7,
+        // and 2 * 20 / 4 = 10. A truncating division gives 6, so the NULLs
+        // also check the rounding. Bytes: 12 * 20 / 3 = 80, and 20 * 20 / 4 =
+        // 100. One scale for the merged tasks, 40 / 7, would give 183 bytes.
         assert_eq!(collector.get_null_counts(), &[17]);
-        assert_eq!(collector.get_total_size(), &[183]);
+        assert_eq!(collector.get_total_size(), &[180]);
         let sketch = &collector.get_fm_sketch()[0];
         // Each input has the hash 10 one time, so the merge moves it to
         // `multi_hashset`.

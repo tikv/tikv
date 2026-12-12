@@ -113,6 +113,8 @@ pub struct Endpoint<E: Engine> {
     quota_limiter: Arc<QuotaLimiter>,
     resource_ctl: Option<Arc<ResourceGroupManager>>,
 
+    enable_analyze_block_sampling: bool,
+
     _phantom: PhantomData<E>,
 }
 
@@ -212,6 +214,7 @@ impl<E: Engine> Endpoint<E> {
             slow_log_threshold: cfg.end_point_slow_log_threshold.0,
             quota_limiter,
             resource_ctl,
+            enable_analyze_block_sampling: cfg.end_point_enable_analyze_block_sampling,
             _phantom: Default::default(),
         }
     }
@@ -402,6 +405,7 @@ impl<E: Engine> Endpoint<E> {
                 self.check_memory_locks(&req_ctx)?;
 
                 let quota_limiter = self.quota_limiter.clone();
+                let enable_block_sampling = self.enable_analyze_block_sampling;
 
                 handler_builder = Box::new(move |snap, req_ctx| {
                     AnalyzeContext::<_, F>::new(
@@ -411,6 +415,7 @@ impl<E: Engine> Endpoint<E> {
                         snap,
                         req_ctx,
                         quota_limiter,
+                        enable_block_sampling,
                     )
                     .map(|h| h.into_boxed())
                 });
