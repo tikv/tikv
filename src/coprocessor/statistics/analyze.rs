@@ -316,6 +316,7 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
             let base = collector.mut_base();
             base.count = base.count.saturating_mul(spacing);
         }
+        collector.mut_base().scale_to_count();
         for i in 0..self.column_groups.len() {
             let offsets = self.column_groups[i].get_column_offsets();
             if offsets.len() != 1 {
@@ -446,6 +447,25 @@ impl BaseRowSampleCollector {
         }
     }
 
+    /// Scales the NULL counts and the sizes, which come from the rows selected
+    /// for NDV only, to all visible rows of the task:
+    ///     estimate = value * (visible rows / selected rows)
+    /// Each task scales its own values before a batch merges the tasks,
+    /// because the tasks of one batch can select rows at different rates: a
+    /// block sample of another spacing, or a scan. Without selected rows the
+    /// values are 0. The product is widened so that it cannot overflow.
+    fn scale_to_count(&mut self) {
+        let Some(samples) = self.ndv_sample_count.filter(|&samples| samples > 0) else {
+            return;
+        };
+        let (count, samples) = (self.count as u128, samples as u128);
+        let scale = |value: &mut i64| {
+            *value = ((*value as u128 * count + samples / 2) / samples) as i64;
+        };
+        self.null_count.iter_mut().for_each(scale);
+        self.total_sizes.iter_mut().for_each(scale);
+    }
+
     fn merge_from(&mut self, other: &mut BaseRowSampleCollector) {
         // Collectors of one request share the layout derived from the shared
         // request; a mismatch would silently truncate the zips below.
@@ -530,20 +550,9 @@ impl BaseRowSampleCollector {
         if let Some(count) = self.ndv_sample_count {
             proto_collector.set_ndv_sample_count(count as i64);
         }
-        // Scale only the response, after any TiKV batch merge. TiDB can keep
-        // adding these population estimates through its existing merge path.
-        //     estimate = value * (visible rows / selected rows)
-        // Without selected rows the values are 0. The product is widened so
-        // that it cannot overflow.
-        let scale = |value: i64| match self.ndv_sample_count {
-            Some(samples) if samples > 0 => {
-                ((value as u128 * self.count as u128 + samples as u128 / 2) / samples as u128)
-                    as i64
-            }
-            _ => value,
-        };
-        proto_collector.set_null_counts(self.null_count.iter().copied().map(scale).collect());
-        proto_collector.set_total_size(self.total_sizes.iter().copied().map(scale).collect());
+        // Population estimates already, see `scale_to_count`.
+        proto_collector.set_null_counts(self.null_count.clone());
+        proto_collector.set_total_size(self.total_sizes.clone());
         let pb_fm_sketches = mem::take(&mut self.fm_sketches)
             .into_iter()
             .map(|fm_sketch| fm_sketch.into())
@@ -1426,6 +1435,8 @@ mod tests {
             collector.samples.push(vec![vec![*sample]]);
             collector.base.memory_usage += 1;
         }
+        // As `collect_column_stats` does at the end of a task.
+        collector.base.scale_to_count();
         AnalyzeSamplingResult::new(Box::new(collector))
     }
 
@@ -1479,12 +1490,13 @@ mod tests {
         // separately.
         assert_eq!(collector.get_count(), 40);
         assert_eq!(collector.get_ndv_sample_count(), 7);
-        // The 7 selected rows have 3 NULLs and 32 bytes. The response scales
-        // both to the 40 visible rows: 120 / 7 rounds to 17, and 1280 / 7
-        // rounds to 183. A truncating division gives 182, so the size also
-        // checks the rounding.
+        // Each task scales its NULLs and bytes to its own 20 visible rows: the
+        // first selected 3 rows, the second 4. NULLs: 1 * 20 / 3 rounds to 7,
+        // and 2 * 20 / 4 = 10. A truncating division gives 6, so the NULLs
+        // also check the rounding. Bytes: 12 * 20 / 3 = 80, and 20 * 20 / 4 =
+        // 100. One scale for the merged tasks, 40 / 7, would give 183 bytes.
         assert_eq!(collector.get_null_counts(), &[17]);
-        assert_eq!(collector.get_total_size(), &[183]);
+        assert_eq!(collector.get_total_size(), &[180]);
         let sketch = &collector.get_fm_sketch()[0];
         // Each input has the hash 10 one time, so the merge moves it to
         // `multi_hashset`.
