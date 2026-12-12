@@ -203,14 +203,7 @@ pub fn commit<S: Snapshot>(
         // resolve-lock in this case.
         assert!(lock.is_pessimistic_lock());
         return match shared_locks {
-            Some(shared_locks) => {
-                if shared_locks.is_empty() {
-                    Ok(txn.unlock_key(key, true, TimeStamp::zero()))
-                } else {
-                    txn.put_shared_locks(key, &shared_locks, false);
-                    Ok(None)
-                }
-            }
+            Some(shared_locks) => Ok(txn.finish_shared_locks(key, shared_locks, TimeStamp::zero())),
             None => Ok(txn.unlock_key(key, lock.is_pessimistic_txn(), TimeStamp::zero())),
         };
     }
@@ -232,14 +225,7 @@ pub fn commit<S: Snapshot>(
 
     txn.put_write(key.clone(), commit_ts, write.as_ref().to_bytes());
     match shared_locks {
-        Some(shared_locks) => {
-            if shared_locks.is_empty() {
-                Ok(txn.unlock_key(key, true, commit_ts))
-            } else {
-                txn.put_shared_locks(key, &shared_locks, false);
-                Ok(None)
-            }
-        }
+        Some(shared_locks) => Ok(txn.finish_shared_locks(key, shared_locks, commit_ts)),
         None => Ok(txn.unlock_key(key, lock.is_pessimistic_txn(), commit_ts)),
     }
 }

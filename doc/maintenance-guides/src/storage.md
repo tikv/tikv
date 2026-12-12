@@ -205,6 +205,31 @@ High-risk contracts:
   A partial batch persists remaining holders and resumes at the same key.
   Its write budget includes the surviving wrapper and rollback records. An
   indivisible member and its remaining wrapper can exceed the batch target.
+- A shared read on its own exclusive pessimistic lock persists that lock in
+  CF_LOCK and waits for apply to remove any in-memory copy. Shared-lock
+  prewrite accepts either the transaction's shared member or its retained
+  exclusive lock (and still rejects 1PC, async commit, and non-zero
+  generation). An explicit upgrade writes a standard exclusive pessimistic lock
+  without extra CF_LOCK tags; idempotent retries require an existing exclusive
+  pessimistic lock matching `primary`, exact `for_update_ts`, and
+  `!is_locked_with_conflict`, returning `SharedLockLost` otherwise (including
+  after prewrite or with a different `for_update_ts`).
+- While an explicit upgrader is queued, its slot closes admission to new
+  shared holders. Removing the upgrader wakes registered shared readers for a
+  client retry. Partial resolutions publish the final holder set under the key
+  latch after apply.
+- At the sole-holder boundary, the wait queue holds a bounded single-key
+  `UpgradeReservation` grace window (default 200ms) so concurrent readers do
+  not overtake the upgrader's retry; duplicate or competing upgrade waits fail
+  fast and increment `tikv_lock_upgrade_conflict_total`.
+- Shared pessimistic locks, upgrades, and transitions of a shared wrapper
+  to shrink-only take effect on Raft apply. Requests that change this state
+  bypass in-memory pessimistic locking and pipelined responses.
+- New shared members are admitted up to 1,024 per physical key and a 1 MiB
+  encoded Lock CF value. Existing members can renew, prepare and drain even
+  at capacity. Waiter admission and blocker refresh enforce the same
+  16,384-edge budget per key. A refresh keeps the oldest registrations
+  and completes excess waiters with the queue-capacity error.
 - Region bounds, snapshot context, and flashback/max-ts safety must remain
   enforced.
 - Max-ts relational validation must use the same whole-millisecond precision as
@@ -309,6 +334,15 @@ Start triage with:
 - dynamic config updated in memory but not applied to runtime objects
 - lock wait wake-up logic causing starvation or missed wake-ups
 - stale memtable/L0 history or starved periodic ticks leaving flow control stuck
+
+Shared lock upgrades keep the requesting transaction's member while waiting.
+There is one pending upgrader per key. Removing another member can make that
+upgrader the sole holder without unlocking the key. After the write succeeds,
+the scheduler notifies the matching wait token while it still owns the key
+latch. The client retries acquire and rechecks the holder state. When
+admitting a shared read, upgrade, or wait on a shared wrapper, each key has a budget of
+1,024 waiting requests and 16,384 waiter/holder pairs. Exceeding either
+returns ServerIsBusy before a new wait or upgrade slot is registered.
 
 ## Reading Map And Companion Docs
 

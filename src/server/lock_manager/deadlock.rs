@@ -36,7 +36,7 @@ use tikv_util::{
     worker::{FutureRunnable, FutureScheduler, Stopped},
 };
 use tokio::task::spawn_local;
-use txn_types::{LockInfoExt, TimeStamp};
+use txn_types::TimeStamp;
 
 use super::{
     Error, Result,
@@ -53,10 +53,10 @@ use crate::{
 /// `Locks` is a set of locks belonging to one transaction.
 struct Locks {
     ts: TimeStamp,
-    // (hash, key)
+    // (hash, key, requested mode)
     // The `key` is recorded as diagnostic information. There may be multiple keys with the same
     // hash, but it should be enough if we record only one of them.
-    keys: Vec<(u64, Vec<u8>)>,
+    keys: Vec<(u64, Vec<u8>, RequestedLockMode)>,
     resource_group_tag: Vec<u8>,
     last_detect_time: Instant,
 }
@@ -69,26 +69,29 @@ impl Locks {
         key: Vec<u8>,
         resource_group_tag: Vec<u8>,
         last_detect_time: Instant,
+        mode: RequestedLockMode,
     ) -> Self {
         Self {
             ts,
-            keys: vec![(hash, key)],
+            keys: vec![(hash, key, mode)],
             resource_group_tag,
             last_detect_time,
         }
     }
 
     /// Pushes the `hash` if not exist and updates `last_detect_time`.
-    fn push(&mut self, lock_hash: u64, key: Vec<u8>, now: Instant) {
-        if !self.keys.iter().any(|(hash, _)| *hash == lock_hash) {
-            self.keys.push((lock_hash, key))
+    fn push(&mut self, lock_hash: u64, key: Vec<u8>, now: Instant, mode: RequestedLockMode) {
+        if let Some(entry) = self.keys.iter_mut().find(|(hash, ..)| *hash == lock_hash) {
+            entry.2 = mode;
+        } else {
+            self.keys.push((lock_hash, key, mode));
         }
         self.last_detect_time = now
     }
 
     /// Removes the `lock_hash` and returns true if the `Locks` is empty.
     fn remove(&mut self, lock_hash: u64) -> bool {
-        if let Some(idx) = self.keys.iter().position(|(hash, _)| *hash == lock_hash) {
+        if let Some(idx) = self.keys.iter().position(|(hash, ..)| *hash == lock_hash) {
             self.keys.remove(idx);
         }
         self.keys.is_empty()
@@ -106,6 +109,7 @@ impl Locks {
         entry.set_wait_for_txn(self.ts.into_inner());
         entry.set_key_hash(self.keys[0].0);
         entry.set_key(self.keys[0].1.clone());
+        entry.set_requested_lock_mode(self.keys[0].2);
         entry.set_resource_group_tag(self.resource_group_tag.clone());
         entry
     }
@@ -155,6 +159,25 @@ impl DetectTable {
         lock_key: &[u8],
         resource_group_tag: &[u8],
     ) -> Option<(u64, Vec<WaitForEntry>)> {
+        self.detect_with_mode(
+            txn_ts,
+            lock_ts,
+            lock_hash,
+            lock_key,
+            resource_group_tag,
+            RequestedLockMode::Unknown,
+        )
+    }
+
+    fn detect_with_mode(
+        &mut self,
+        txn_ts: TimeStamp,
+        lock_ts: TimeStamp,
+        lock_hash: u64,
+        lock_key: &[u8],
+        resource_group_tag: &[u8],
+        mode: RequestedLockMode,
+    ) -> Option<(u64, Vec<WaitForEntry>)> {
         let _timer = DETECT_DURATION_HISTOGRAM.start_coarse_timer();
         TASK_COUNTER_METRICS.detect.inc();
 
@@ -163,7 +186,14 @@ impl DetectTable {
 
         // If `txn_ts` is waiting for `lock_ts`, it won't cause deadlock.
         // The `resource_group_tag` will be consumed if it's successfully registered.
-        if self.register_if_existed(txn_ts, lock_ts, lock_hash, lock_key, resource_group_tag) {
+        if self.register_if_existed(
+            txn_ts,
+            lock_ts,
+            lock_hash,
+            lock_key,
+            resource_group_tag,
+            mode,
+        ) {
             return None;
         }
 
@@ -171,7 +201,14 @@ impl DetectTable {
             ERROR_COUNTER_METRICS.deadlock.inc();
             return Some((deadlock_key_hash, wait_chain));
         }
-        self.register(txn_ts, lock_ts, lock_hash, lock_key, resource_group_tag);
+        self.register(
+            txn_ts,
+            lock_ts,
+            lock_hash,
+            lock_key,
+            resource_group_tag,
+            mode,
+        );
         None
     }
 
@@ -275,10 +312,11 @@ impl DetectTable {
         lock_hash: u64,
         key: &[u8],
         resource_group_tag: &[u8],
+        mode: RequestedLockMode,
     ) -> bool {
         if let Some(wait_for) = self.wait_for_map.get_mut(&txn_ts) {
             if let Some(locks) = wait_for.get_mut(&lock_ts) {
-                locks.push(lock_hash, key.to_vec(), self.now);
+                locks.push(lock_hash, key.to_vec(), self.now, mode);
                 locks.resource_group_tag = resource_group_tag.to_vec();
                 return true;
             }
@@ -295,6 +333,7 @@ impl DetectTable {
         lock_hash: u64,
         key: &[u8],
         resource_group_tag: &[u8],
+        mode: RequestedLockMode,
     ) {
         let wait_for = self.wait_for_map.entry(txn_ts).or_default();
         assert!(!wait_for.contains_key(&lock_ts));
@@ -304,6 +343,7 @@ impl DetectTable {
             key.to_vec(),
             resource_group_tag.to_vec(),
             self.now,
+            mode,
         );
         wait_for.insert(locks.ts, locks);
     }
@@ -831,12 +871,13 @@ where
                 DetectType::CleanUp => DeadlockRequestType::CleanUp,
             };
             let entries = if let Some(wait_info) = wait_info.as_ref() {
-                Either::Left(wait_info.lock_info.iter_locks().map(|l| {
+                Either::Left(wait_info.blocking_txns(txn_ts).map(|blocker| {
                     let mut entry = WaitForEntry::default();
                     entry.set_txn(txn_ts.into_inner());
                     entry.set_key(diag_ctx.key.clone());
+                    entry.set_requested_lock_mode(diag_ctx.requested_lock_mode);
                     entry.set_resource_group_tag(diag_ctx.resource_group_tag.clone());
-                    entry.set_wait_for_txn(l.lock_version);
+                    entry.set_wait_for_txn(blocker.into_inner());
                     entry.set_key_hash(wait_info.lock_digest.hash);
                     entry
                 }))
@@ -873,23 +914,27 @@ where
         match tp {
             DetectType::Detect => {
                 let wait_info = wait_info.unwrap();
-                for lock_info in wait_info.lock_info.iter_locks() {
-                    if let Some((deadlock_key_hash, mut wait_chain)) = detect_table.detect(
-                        txn_ts,
-                        lock_info.lock_version.into(),
-                        wait_info.lock_digest.hash,
-                        &diag_ctx.key,
-                        &diag_ctx.resource_group_tag,
-                    ) {
+                for blocker in wait_info.blocking_txns(txn_ts) {
+                    if let Some((deadlock_key_hash, mut wait_chain)) = detect_table
+                        .detect_with_mode(
+                            txn_ts,
+                            blocker,
+                            wait_info.lock_digest.hash,
+                            &diag_ctx.key,
+                            &diag_ctx.resource_group_tag,
+                            diag_ctx.requested_lock_mode,
+                        )
+                    {
                         let mut last_entry = WaitForEntry::default();
                         last_entry.set_txn(txn_ts.into_inner());
-                        last_entry.set_wait_for_txn(lock_info.lock_version);
+                        last_entry.set_wait_for_txn(blocker.into_inner());
                         last_entry.set_key_hash(wait_info.lock_digest.hash);
                         last_entry.set_key(diag_ctx.key.clone());
-                        last_entry.set_resource_group_tag(diag_ctx.resource_group_tag);
+                        last_entry.set_requested_lock_mode(diag_ctx.requested_lock_mode);
+                        last_entry.set_resource_group_tag(diag_ctx.resource_group_tag.clone());
                         wait_chain.push(last_entry);
                         let lock = LockDigest {
-                            ts: lock_info.lock_version.into(),
+                            ts: blocker,
                             hash: wait_info.lock_digest.hash,
                         };
                         self.waiter_mgr_scheduler.deadlock(
@@ -899,17 +944,16 @@ where
                             deadlock_key_hash,
                             wait_chain,
                         );
-                        break;
                     }
                 }
             }
             DetectType::CleanUpWaitFor => {
                 let wait_info = wait_info.unwrap();
-                for lock_info in wait_info.lock_info.iter_locks() {
+                for blocker in wait_info.blocking_txns(txn_ts) {
                     detect_table.clean_up_wait_for(
                         txn_ts,
                         LockDigest {
-                            ts: lock_info.lock_version.into(),
+                            ts: blocker,
                             hash: wait_info.lock_digest.hash,
                         },
                     );
@@ -989,12 +1033,13 @@ where
             let detect_table = &mut inner.detect_table;
             let res = match req.get_tp() {
                 DeadlockRequestType::Detect => {
-                    if let Some((deadlock_key_hash, wait_chain)) = detect_table.detect(
+                    if let Some((deadlock_key_hash, wait_chain)) = detect_table.detect_with_mode(
                         txn.into(),
                         wait_for_txn.into(),
                         *key_hash,
                         key,
                         resource_group_tag,
+                        req.get_entry().get_requested_lock_mode(),
                     ) {
                         let mut resp = DeadlockResponse::default();
                         resp.set_entry(req.take_entry());
@@ -1371,6 +1416,39 @@ pub mod tests {
     }
 
     #[test]
+    fn test_deadlock_chain_retains_requested_upgrade_mode() {
+        let mut table = DetectTable::new(Duration::from_secs(10));
+        assert!(
+            table
+                .detect_with_mode(
+                    10.into(),
+                    20.into(),
+                    4,
+                    b"a",
+                    &[],
+                    RequestedLockMode::Upgrade
+                )
+                .is_none()
+        );
+        let (_, chain) = table
+            .detect_with_mode(
+                20.into(),
+                10.into(),
+                5,
+                b"b",
+                &[],
+                RequestedLockMode::Shared,
+            )
+            .unwrap();
+        assert_eq!(chain.len(), 1);
+        assert_eq!(
+            chain[0].get_requested_lock_mode(),
+            RequestedLockMode::Upgrade
+        );
+        assert_eq!(chain[0].get_key(), b"a");
+    }
+
+    #[test]
     fn test_deadlock_generating_wait_chain() {
         #[derive(Clone, Copy, Debug, PartialEq)]
         struct Edge<'a> {
@@ -1607,5 +1685,315 @@ pub mod tests {
         }
 
         worker.stop();
+    }
+
+    fn make_excl_wait_info(key: &txn_types::Key, lock_ts: u64) -> KeyLockWaitInfo {
+        let mut lock_info = kvproto::kvrpcpb::LockInfo::default();
+        lock_info.set_key(key.to_raw().unwrap());
+        lock_info.set_lock_version(lock_ts);
+        KeyLockWaitInfo {
+            key: key.clone(),
+            lock_digest: LockDigest {
+                ts: lock_ts.into(),
+                hash: key.gen_hash(),
+            },
+            lock_info,
+            allow_lock_with_conflict: false,
+        }
+    }
+
+    fn make_shared_wait_info(key: &txn_types::Key, holders: &[u64]) -> KeyLockWaitInfo {
+        let mut lock_info = kvproto::kvrpcpb::LockInfo::default();
+        lock_info.set_key(key.to_raw().unwrap());
+        lock_info.set_lock_type(kvproto::kvrpcpb::Op::SharedLock);
+        for &ts in holders {
+            let mut m = kvproto::kvrpcpb::LockInfo::default();
+            m.set_lock_version(ts);
+            lock_info.mut_shared_lock_infos().push(m);
+        }
+        KeyLockWaitInfo {
+            key: key.clone(),
+            lock_digest: LockDigest {
+                ts: 0.into(),
+                hash: key.gen_hash(),
+            },
+            lock_info,
+            allow_lock_with_conflict: false,
+        }
+    }
+
+    fn make_diag_ctx(key: &txn_types::Key, tag: &[u8]) -> DiagnosticContext {
+        DiagnosticContext {
+            key: key.to_raw().unwrap(),
+            resource_group_tag: tag.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    fn drain_detector_cleanups(
+        detector: &mut Detector<resolve::MockStoreAddrResolver, MockPdClient>,
+        rx: &mut futures::channel::mpsc::UnboundedReceiver<Option<Task>>,
+    ) -> Vec<(TimeStamp, Vec<TimeStamp>)> {
+        let mut cleanups = Vec::new();
+        while let Ok(Some(task)) = rx.try_recv() {
+            match &task {
+                Task::Detect {
+                    tp: DetectType::CleanUpWaitFor,
+                    txn_ts,
+                    wait_info: Some(wait_info),
+                    ..
+                } => {
+                    let blockers = wait_info.blocking_txns(*txn_ts).collect();
+                    cleanups.push((*txn_ts, blockers));
+                }
+                Task::Detect { tp, .. } => {
+                    panic!("unexpected detector task type: {:?}", tp);
+                }
+                _ => {}
+            }
+            FutureRunnable::run(detector, task);
+        }
+        cleanups
+    }
+
+    fn run_local_detector_waiter_test<F>(f: F)
+    where
+        F: FnOnce(
+            &mut Detector<resolve::MockStoreAddrResolver, MockPdClient>,
+            &mut crate::server::lock_manager::waiter_manager::WaiterManager,
+            &mut futures::channel::mpsc::UnboundedReceiver<
+                Option<crate::server::lock_manager::waiter_manager::Task>,
+            >,
+            &mut futures::channel::mpsc::UnboundedReceiver<Option<Task>>,
+        ),
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use futures::channel::mpsc::unbounded;
+        use tikv_util::config::ReadableDuration;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async move {
+            let cfg = Config {
+                wait_for_lock_timeout: ReadableDuration::millis(10_000),
+                ..Default::default()
+            };
+            let (waiter_tx, mut waiter_rx) = unbounded();
+            let (detector_tx, mut detector_rx) = unbounded();
+            let waiter_mgr_scheduler =
+                WaiterMgrScheduler::new(FutureScheduler::new("test-waiter-mgr", waiter_tx));
+            let detector_scheduler =
+                Scheduler::new(FutureScheduler::new("test-detector", detector_tx));
+
+            let mut detector = Detector::new(
+                1,
+                Arc::new(MockPdClient {}),
+                resolve::MockStoreAddrResolver::default(),
+                Arc::new(SecurityManager::new(&SecurityConfig::default()).unwrap()),
+                waiter_mgr_scheduler,
+                &cfg,
+            );
+            detector.change_role(Role::Leader);
+            let waiter_count = Arc::new(AtomicUsize::new(1));
+            let mut waiter_mgr = crate::server::lock_manager::waiter_manager::WaiterManager::new(
+                waiter_count.clone(),
+                detector_scheduler,
+                &cfg,
+            );
+            f(
+                &mut detector,
+                &mut waiter_mgr,
+                &mut waiter_rx,
+                &mut detector_rx,
+            );
+            assert_eq!(waiter_count.load(Ordering::SeqCst), 0);
+        }));
+    }
+
+    #[test]
+    fn test_local_detect_shared_fanout_survives_stale_first_blocker() {
+        use kvproto::metapb::RegionEpoch;
+        use txn_types::Key;
+
+        use crate::{
+            server::lock_manager::waiter_manager::{Task as WaiterTask, tests::expect_deadlock},
+            storage::lock_manager::{LockWaitToken, UpdateWaitForEvent, WaitTimeout},
+        };
+
+        for seed_c_before_detect in [true, false] {
+            run_local_detector_waiter_test(|detector, waiter_mgr, waiter_rx, detector_rx| {
+                let (txn_a, txn_b, txn_c) = (10u64, 20u64, 30u64);
+                let key_k = Key::from_raw(b"k");
+                let key_b = Key::from_raw(b"kb");
+                let key_c = Key::from_raw(b"kc");
+
+                // Seed B -> A (and optionally C -> A before local detect).
+                detector.handle_detect_locally(
+                    DetectType::Detect,
+                    txn_b.into(),
+                    Some(make_excl_wait_info(&key_b, txn_a)),
+                    make_diag_ctx(&key_b, b"tag_b"),
+                );
+                if seed_c_before_detect {
+                    detector.handle_detect_locally(
+                        DetectType::Detect,
+                        txn_c.into(),
+                        Some(make_excl_wait_info(&key_c, txn_a)),
+                        make_diag_ctx(&key_c, b"tag_c"),
+                    );
+                }
+                waiter_rx.try_recv().unwrap_err();
+
+                // Register A upgrading S([A, B, C]) in WaiterManager.
+                let initial_wait = make_shared_wait_info(&key_k, &[txn_a, txn_b, txn_c]);
+                let completions = Arc::new(Mutex::new(Vec::new()));
+                let completions_cb = completions.clone();
+                FutureRunnable::run(
+                    waiter_mgr,
+                    WaiterTask::WaitFor {
+                        token: LockWaitToken(Some(1)),
+                        region_id: 1,
+                        region_epoch: RegionEpoch::default(),
+                        term: 1,
+                        start_ts: txn_a.into(),
+                        wait_info: initial_wait.clone(),
+                        timeout: WaitTimeout::Millis(10_000),
+                        cancel_callback: Box::new(move |err| {
+                            completions_cb.lock().unwrap().push(err);
+                        }),
+                        diag_ctx: make_diag_ctx(&key_k, b"tag_a"),
+                        start_waiting_time: std::time::Instant::now(),
+                        is_first_lock: false,
+                    },
+                );
+
+                // Submit local Detect for A upgrading S([A, B, C]) with B before C.
+                detector.handle_detect_locally(
+                    DetectType::Detect,
+                    txn_a.into(),
+                    Some(initial_wait),
+                    make_diag_ctx(&key_k, b"tag_a"),
+                );
+
+                // Shrink A to S([A, C]) before consuming notifications; zero Detect
+                // requests are emitted on update and only A -> B is cleaned up.
+                FutureRunnable::run(
+                    waiter_mgr,
+                    WaiterTask::UpdateWaitFor {
+                        events: vec![UpdateWaitForEvent {
+                            token: LockWaitToken(Some(1)),
+                            start_ts: txn_a.into(),
+                            is_first_lock: false,
+                            wait_info: make_shared_wait_info(&key_k, &[txn_a, txn_c]),
+                        }],
+                    },
+                );
+                assert_eq!(
+                    drain_detector_cleanups(detector, detector_rx),
+                    vec![(txn_a.into(), vec![txn_b.into()])]
+                );
+
+                // First notification is stale B: must be ignored.
+                let first = waiter_rx.try_recv().unwrap().unwrap();
+                assert!(matches!(
+                    &first,
+                    WaiterTask::Deadlock { start_ts, lock, .. }
+                        if *start_ts == TimeStamp::new(txn_a) && lock.ts == TimeStamp::new(txn_b)
+                ));
+                FutureRunnable::run(waiter_mgr, first);
+                assert!(completions.lock().unwrap().is_empty());
+
+                if seed_c_before_detect {
+                    // Second notification is live C: cancels A immediately.
+                    let second = waiter_rx.try_recv().unwrap().unwrap();
+                    assert!(matches!(
+                        &second,
+                        WaiterTask::Deadlock { start_ts, lock, .. }
+                            if *start_ts == TimeStamp::new(txn_a)
+                                && lock.ts == TimeStamp::new(txn_c)
+                    ));
+                    FutureRunnable::run(waiter_mgr, second);
+                    waiter_rx.try_recv().unwrap_err();
+
+                    let mut results = completions.lock().unwrap();
+                    assert_eq!(results.len(), 1);
+                    let mut expected_lock_info = kvproto::kvrpcpb::LockInfo::default();
+                    expected_lock_info.set_key(b"k".to_vec());
+                    expected_lock_info.set_lock_version(txn_c);
+                    expect_deadlock(
+                        results.pop().unwrap(),
+                        txn_a.into(),
+                        expected_lock_info,
+                        key_c.gen_hash(),
+                        &[
+                            (txn_c, txn_a, b"kc", b"tag_c"),
+                            (txn_a, txn_c, b"k", b"tag_a"),
+                        ],
+                    );
+                } else {
+                    waiter_rx.try_recv().unwrap_err();
+                    // Later adding C -> A must detect the cycle via the A -> C edge
+                    // registered during the initial local Detect loop.
+                    detector.handle_detect_locally(
+                        DetectType::Detect,
+                        txn_c.into(),
+                        Some(make_excl_wait_info(&key_c, txn_a)),
+                        make_diag_ctx(&key_c, b"tag_c"),
+                    );
+                    let deadlock = waiter_rx.try_recv().unwrap().unwrap();
+                    match deadlock {
+                        WaiterTask::Deadlock {
+                            start_ts,
+                            lock,
+                            deadlock_key_hash,
+                            wait_chain,
+                            ..
+                        } => {
+                            assert_eq!(start_ts, TimeStamp::new(txn_c));
+                            assert_eq!(lock.ts, TimeStamp::new(txn_a));
+                            assert_eq!(deadlock_key_hash, key_k.gen_hash());
+                            let edges: Vec<_> = wait_chain
+                                .iter()
+                                .map(|e| (e.get_txn(), e.get_wait_for_txn(), e.get_key()))
+                                .collect();
+                            assert_eq!(
+                                edges,
+                                vec![
+                                    (txn_a, txn_c, b"k".as_slice()),
+                                    (txn_c, txn_a, b"kc".as_slice()),
+                                ]
+                            );
+                        }
+                        other => panic!("expected Deadlock task for C -> A, got {:?}", other),
+                    }
+                    waiter_rx.try_recv().unwrap_err();
+
+                    FutureRunnable::run(
+                        waiter_mgr,
+                        WaiterTask::RemoveLockWait {
+                            token: LockWaitToken(Some(1)),
+                        },
+                    );
+                }
+
+                // Drain surviving-edge cleanup and verify A -> C was cleaned up with no
+                // residual edges remaining for A.
+                assert_eq!(
+                    drain_detector_cleanups(detector, detector_rx),
+                    vec![(txn_a.into(), vec![txn_c.into()])]
+                );
+                assert!(
+                    !detector
+                        .inner
+                        .borrow()
+                        .detect_table
+                        .wait_for_map
+                        .contains_key(&TimeStamp::new(txn_a))
+                );
+            });
+        }
     }
 }
