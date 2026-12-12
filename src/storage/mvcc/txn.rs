@@ -3,6 +3,7 @@
 // #[PerformanceCriticalPath]
 use std::fmt;
 
+use collections::HashMap;
 use concurrency_manager::{ConcurrencyManager, KeyHandleGuard};
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use kvproto::kvrpcpb::LockInfo;
@@ -76,6 +77,8 @@ pub struct MvccTxn {
     // used to update the lock waiting information and redo deadlock detection, if there are some
     // pessimistic lock requests waiting on the keys.
     pub(crate) new_locks: Vec<LockInfo>,
+    // Only the final set of blockers per key may be reported after the write.
+    changed_shared_holders: HashMap<Key, SharedLocks>,
     // `concurrency_manager` is used to set memory locks for prewritten keys.
     // Prewritten locks of async commit transactions should be visible to
     // readers before they are written to the engine.
@@ -98,6 +101,7 @@ impl MvccTxn {
             modifies: vec![],
             locks_for_1pc: vec![],
             new_locks: vec![],
+            changed_shared_holders: HashMap::default(),
             concurrency_manager,
             guards: vec![],
         }
@@ -113,7 +117,32 @@ impl MvccTxn {
     }
 
     pub fn take_new_locks(&mut self) -> Vec<LockInfo> {
-        std::mem::take(&mut self.new_locks)
+        let mut locks = std::mem::take(&mut self.new_locks);
+        locks.extend(
+            self.changed_shared_holders
+                .drain()
+                .map(|(key, shared)| shared.into_lock_info(key.to_raw().unwrap())),
+        );
+        locks
+    }
+
+    pub(crate) fn put_remaining_shared_locks(&mut self, key: Key, shared: SharedLocks) {
+        self.put_shared_locks(key.clone(), &shared, false);
+        self.changed_shared_holders.insert(key, shared);
+    }
+
+    pub(crate) fn finish_shared_locks(
+        &mut self,
+        key: Key,
+        shared: SharedLocks,
+        commit_ts: TimeStamp,
+    ) -> Option<ReleasedLock> {
+        if shared.is_empty() {
+            self.unlock_key(key, true, commit_ts)
+        } else {
+            self.put_remaining_shared_locks(key, shared);
+            None
+        }
     }
 
     pub fn write_size(&self) -> usize {
@@ -130,6 +159,7 @@ impl MvccTxn {
             self.new_locks
                 .push(lock.clone().into_lock_info(key.to_raw().unwrap()));
         }
+        self.changed_shared_holders.remove(&key);
         let write = Modify::Put(CF_LOCK, key, lock.to_bytes());
         self.write_size += write.size();
         self.modifies.push(write);
@@ -146,6 +176,7 @@ impl MvccTxn {
             self.new_locks
                 .push(lock.to_lock().into_lock_info(key.to_raw().unwrap()));
         }
+        self.changed_shared_holders.remove(&key);
         self.modifies.push(Modify::PessimisticLock(key, lock))
     }
 
@@ -171,6 +202,7 @@ impl MvccTxn {
         commit_ts: TimeStamp,
     ) -> Option<ReleasedLock> {
         let released = ReleasedLock::new(self.start_ts, commit_ts, key.clone(), pessimistic);
+        self.changed_shared_holders.remove(&key);
         let write = Modify::Delete(CF_LOCK, key);
         self.write_size += write.size();
         self.modifies.push(write);
@@ -244,6 +276,7 @@ impl MvccTxn {
         self.write_size = 0;
         self.modifies.clear();
         self.new_locks.clear();
+        self.changed_shared_holders.clear();
         self.locks_for_1pc.clear();
         self.guards.clear();
     }
@@ -1783,6 +1816,26 @@ pub(crate) mod tests {
                 false,
             )
         };
+
+        // A partial release publishes only the final holder set per key, and a
+        // subsequent full unlock clears any pending shared-holder update.
+        {
+            let cm = ConcurrencyManager::new_for_test(100.into());
+            let mut txn = MvccTxn::new(10.into(), cm);
+            let mut holders = SharedLocks::new();
+            holders.insert_lock(make_lock(10, 1000)).unwrap();
+            holders.insert_lock(make_lock(20, 1000)).unwrap();
+            holders.set_shrink_only();
+            txn.put_remaining_shared_locks(key.clone(), holders.clone());
+            holders.remove_lock(&20.into()).unwrap();
+            txn.put_remaining_shared_locks(key.clone(), holders.clone());
+            let states = txn.take_new_locks();
+            assert_eq!(states.len(), 1);
+            assert_eq!(states[0].get_shared_lock_infos().len(), 1);
+            txn.put_remaining_shared_locks(key.clone(), holders);
+            txn.unlock_key(key.clone(), true, TimeStamp::zero());
+            assert!(txn.take_new_locks().is_empty());
+        }
 
         let make_pessimistic_lock = |ts: u64, ttl: u64| PessimisticLock {
             primary: b"key".to_vec().into_boxed_slice(),

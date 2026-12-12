@@ -4245,6 +4245,7 @@ pub mod test_util {
             check_existence,
             false,
             false,
+            false,
             Context::default(),
         )
     }
@@ -4511,7 +4512,7 @@ mod tests {
         metapb::RegionEpoch,
     };
     use parking_lot::Mutex;
-    use tikv_util::config::ReadableSize;
+    use tikv_util::{config::ReadableSize, future::paired_future_callback};
     use tracker::INVALID_TRACKER_TOKEN;
     use txn_types::{LastChange, Mutation, PessimisticLock, SHORT_VALUE_MAX_LEN, WriteType};
 
@@ -8538,6 +8539,7 @@ mod tests {
                         false,
                         false,
                         false,
+                        false,
                         Context::default(),
                     ),
                     expect_ok_callback(tx.clone(), 0),
@@ -10658,6 +10660,7 @@ mod tests {
                     false,
                     false,
                     false,
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx, 0),
@@ -10747,6 +10750,7 @@ mod tests {
                             Some(WaitTimeout::Millis(5000)),
                             false,
                             (lock_ts + 1).into(),
+                            false,
                             false,
                             false,
                             false,
@@ -11343,6 +11347,7 @@ mod tests {
                     false,
                     false,
                     false,
+                    false,
                     Default::default(),
                 ),
                 expect_ok_callback(tx.clone(), 0),
@@ -11363,6 +11368,7 @@ mod tests {
                     None,
                     false,
                     0.into(),
+                    false,
                     false,
                     false,
                     false,
@@ -11602,6 +11608,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
                 Context::default(),
             ),
             pipelined_pessimistic_lock: true,
@@ -11627,6 +11634,7 @@ mod tests {
                 None,
                 false,
                 TimeStamp::new(12),
+                false,
                 false,
                 false,
                 false,
@@ -12203,6 +12211,658 @@ mod tests {
                 Some(INVALID_KEY_MODE),
             );
         }
+    }
+
+    struct UpgradeTestHarness {
+        lock_mgr: MockLockManager,
+        storage: Storage<RocksEngine, MockLockManager, ApiV1>,
+    }
+
+    impl UpgradeTestHarness {
+        fn new() -> Self {
+            let lock_mgr = MockLockManager::new();
+            Self {
+                lock_mgr: lock_mgr.clone(),
+                storage: TestStorageBuilderApiV1::new(lock_mgr).build().unwrap(),
+            }
+        }
+
+        fn req(
+            keys: &[&Key],
+            pk: Option<&[u8]>,
+            ts: u64,
+            shared: bool,
+            upgrade: bool,
+        ) -> TypedCommand<Result<PessimisticLockResults>> {
+            let mut req = new_acquire_pessimistic_lock_command_with_pk_with_shared(
+                keys.iter().map(|k| ((*k).clone(), false, shared)).collect(),
+                pk,
+                ts,
+                ts,
+                false,
+                false,
+            );
+            if upgrade {
+                let Command::AcquirePessimisticLock(cmd) = &mut req.cmd else {
+                    unreachable!()
+                };
+                cmd.is_shared_lock_upgrade = true;
+            }
+            req
+        }
+
+        fn only_if_exists(
+            mut req: TypedCommand<Result<PessimisticLockResults>>,
+            resumable: bool,
+        ) -> TypedCommand<Result<PessimisticLockResults>> {
+            let Command::AcquirePessimisticLock(cmd) = &mut req.cmd else {
+                unreachable!()
+            };
+            cmd.allow_lock_with_conflict = resumable;
+            cmd.return_values = true;
+            cmd.lock_only_if_exists = true;
+            req
+        }
+
+        fn exec(
+            &self,
+            req: TypedCommand<Result<PessimisticLockResults>>,
+        ) -> Result<Result<PessimisticLockResults>> {
+            let (cb, f) = paired_future_callback();
+            self.storage.sched_txn_command(req, cb).unwrap();
+            block_on(f).unwrap()
+        }
+
+        fn spawn_waiting(
+            &self,
+            req: TypedCommand<Result<PessimisticLockResults>>,
+        ) -> (
+            LockWaitToken,
+            std::sync::mpsc::Receiver<Result<Result<PessimisticLockResults>>>,
+        ) {
+            let before = self.lock_mgr.get_all_tokens();
+            let (tx, rx) = channel();
+            self.storage
+                .sched_txn_command(req, Box::new(move |r| tx.send(r).unwrap()))
+                .unwrap();
+            wait_for_lock_waiters(&self.lock_mgr, before.len() + 1);
+            let token = *self
+                .lock_mgr
+                .get_all_tokens()
+                .difference(&before)
+                .next()
+                .unwrap();
+            (token, rx)
+        }
+
+        fn acquire_shared(&self, keys: &[&Key], ts: u64) {
+            self.exec(Self::req(keys, None, ts, true, false))
+                .unwrap()
+                .unwrap();
+        }
+
+        fn rollback(&self, key: &Key, ts: u64) {
+            let (cb, f) = paired_future_callback();
+            self.storage
+                .sched_txn_command(
+                    commands::PessimisticRollback::new(
+                        vec![key.clone()],
+                        ts.into(),
+                        ts.into(),
+                        None,
+                        Context::default(),
+                    ),
+                    cb,
+                )
+                .unwrap();
+            block_on(f).unwrap().unwrap();
+        }
+
+        fn assert_pessimistic_retry(res: Result<Result<PessimisticLockResults>>) {
+            let err = res.unwrap_err();
+            assert_eq!(
+                extract_key_error(&err).get_conflict().get_reason(),
+                kvrpcpb::WriteConflictReason::PessimisticRetry
+            );
+        }
+
+        fn assert_locked(res: Result<Result<PessimisticLockResults>>) {
+            let err = match res {
+                Ok(Err(e)) | Err(e) => e,
+                Ok(Ok(ok)) => panic!("expected KeyIsLocked, got Ok({:?})", ok),
+            };
+            assert!(extract_key_error(&err).has_locked());
+        }
+
+        fn assert_still_waiting(
+            rx: &std::sync::mpsc::Receiver<Result<Result<PessimisticLockResults>>>,
+        ) {
+            assert!(matches!(
+                rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ));
+        }
+    }
+
+    #[test]
+    fn test_upgrade_completes_without_reader_overtaking_during_retry() {
+        let mut h = UpgradeTestHarness::new();
+        let raw_key = b"upgrade-reservation-handoff";
+        let key = Key::from_raw(raw_key);
+        let wait_10s = Some(WaitTimeout::Millis(10_000));
+
+        // T1 (10) and T2 (20) hold S; T1 queues upgrade and R1 (30) blocks behind it.
+        h.acquire_shared(&[&key], 10);
+        h.acquire_shared(&[&key], 20);
+        let (_, up_rx) = h.spawn_waiting(
+            UpgradeTestHarness::req(&[&key], None, 10, false, true).lock_wait_timeout(wait_10s),
+        );
+        let (_, r1_rx) = h.spawn_waiting(
+            UpgradeTestHarness::req(&[&key], None, 30, true, false).lock_wait_timeout(wait_10s),
+        );
+
+        // T2 rolls back -> T1 wakes with PessimisticRetry and receives a bounded
+        // reservation.
+        h.rollback(&key, 20);
+        UpgradeTestHarness::assert_pessimistic_retry(
+            up_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        );
+
+        // Existing reader R1, NOWAIT reader R2, and new waiting reader R3 cannot
+        // overtake T1.
+        UpgradeTestHarness::assert_locked(
+            h.exec(UpgradeTestHarness::req(&[&key], None, 40, true, false).lock_wait_timeout(None)),
+        );
+        r1_rx.try_recv().unwrap_err();
+        let (_, r3_rx) = h.spawn_waiting(
+            UpgradeTestHarness::req(&[&key], None, 50, true, false).lock_wait_timeout(wait_10s),
+        );
+        r3_rx.try_recv().unwrap_err();
+
+        // T1 retries upgrade and completes S -> X; queued readers stay blocked until T1
+        // rolls back.
+        h.exec(UpgradeTestHarness::req(&[&key], None, 10, false, true).lock_wait_timeout(wait_10s))
+            .unwrap()
+            .unwrap();
+        txn::tests::must_pessimistic_locked(&mut h.storage.engine, raw_key, 10, 10);
+        r1_rx.try_recv().unwrap_err();
+        r3_rx.try_recv().unwrap_err();
+
+        h.rollback(&key, 10);
+        for rx in [&r1_rx, &r3_rx] {
+            UpgradeTestHarness::assert_pessimistic_retry(
+                rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            );
+        }
+    }
+
+    #[test]
+    fn test_upgrade_timeout_and_abandoned_reservation_reopen_shared_admission() {
+        let wait_10s = Some(WaitTimeout::Millis(10_000));
+
+        // 1. Upgrader timing out while waiting reopens shared admission and wakes
+        //    blocked readers.
+        let h = UpgradeTestHarness::new();
+        let k1 = Key::from_raw(b"upgrade-timeout");
+        h.acquire_shared(&[&k1], 10);
+        h.acquire_shared(&[&k1], 20);
+        let (up_token, up_rx) =
+            h.spawn_waiting(UpgradeTestHarness::req(&[&k1], None, 10, false, true));
+        let (_, r1_rx) = h.spawn_waiting(
+            UpgradeTestHarness::req(&[&k1], None, 30, true, false).lock_wait_timeout(wait_10s),
+        );
+        h.lock_mgr.simulate_timeout(up_token);
+        UpgradeTestHarness::assert_locked(up_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        UpgradeTestHarness::assert_pessimistic_retry(
+            r1_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        );
+        h.exec(UpgradeTestHarness::req(&[&k1], None, 30, true, false).lock_wait_timeout(None))
+            .unwrap()
+            .unwrap();
+
+        // 2. Abandoned reservation expires on its bounded timer and reopens shared
+        //    admission.
+        let k2 = Key::from_raw(b"upgrade-reservation-abandoned");
+        h.acquire_shared(&[&k2], 10);
+        h.acquire_shared(&[&k2], 20);
+        let (_, up_rx) = h.spawn_waiting(
+            UpgradeTestHarness::req(&[&k2], None, 10, false, true)
+                .lock_wait_timeout(Some(WaitTimeout::Millis(10))),
+        );
+        let (_, r2_rx) = h.spawn_waiting(
+            UpgradeTestHarness::req(&[&k2], None, 30, true, false).lock_wait_timeout(wait_10s),
+        );
+        h.rollback(&k2, 20);
+        UpgradeTestHarness::assert_pessimistic_retry(
+            up_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        );
+
+        UpgradeTestHarness::assert_pessimistic_retry(
+            r2_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("abandoned reservation should expire and wake blocked reader"),
+        );
+        h.exec(UpgradeTestHarness::req(&[&k2], None, 30, true, false).lock_wait_timeout(None))
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn test_upgrade_reservation_sync_release_and_conflict() {
+        let _metric_guard =
+            crate::storage::lock_manager::lock_waiting_queue::LOCK_UPGRADE_CONFLICT_METRIC_TEST_MUTEX
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let h = UpgradeTestHarness::new();
+        let key_a = Key::from_raw(b"upgrade-sync-a");
+        let key_b = Key::from_raw(b"upgrade-sync-b");
+        let pk = Some(b"upgrade-sync-a".as_slice());
+        let wait_10s = Some(WaitTimeout::Millis(10_000));
+
+        // 1. DuplicateInFlight and SecondUpgrader conflicts in scheduler wait queue.
+        h.acquire_shared(&[&key_a, &key_b], 10);
+        h.acquire_shared(&[&key_a, &key_b], 20);
+        let (up_b_token, up_b_rx) = h.spawn_waiting(
+            UpgradeTestHarness::req(&[&key_b], pk, 10, false, true).lock_wait_timeout(wait_10s),
+        );
+        let dup_err = h
+            .exec(
+                UpgradeTestHarness::req(&[&key_b], pk, 10, false, true).lock_wait_timeout(wait_10s),
+            )
+            .unwrap_err();
+        assert_eq!(
+            extract_key_error(&dup_err)
+                .get_lock_upgrade_conflict()
+                .get_reason(),
+            kvrpcpb::LockUpgradeConflictReason::DuplicateInFlight
+        );
+        assert_eq!(h.lock_mgr.get_all_tokens().len(), 1);
+        let second_err = h
+            .exec(
+                UpgradeTestHarness::req(&[&key_b], pk, 20, false, true).lock_wait_timeout(wait_10s),
+            )
+            .unwrap_err();
+        assert_eq!(
+            extract_key_error(&second_err)
+                .get_lock_upgrade_conflict()
+                .get_reason(),
+            kvrpcpb::LockUpgradeConflictReason::SecondUpgrader
+        );
+        assert_eq!(h.lock_mgr.get_all_tokens().len(), 1);
+        h.lock_mgr.simulate_timeout(up_b_token);
+        UpgradeTestHarness::assert_locked(up_b_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+
+        // 2. Synchronous terminal error (SharedLockLost via wrong primary) releases the
+        //    single-key reservation immediately and wakes blocked readers.
+        let (_, up_a_rx) = h.spawn_waiting(
+            UpgradeTestHarness::req(&[&key_a], pk, 10, false, true).lock_wait_timeout(wait_10s),
+        );
+        let (_, ra_rx) = h.spawn_waiting(
+            UpgradeTestHarness::req(&[&key_a], pk, 30, true, false).lock_wait_timeout(wait_10s),
+        );
+        h.rollback(&key_a, 20);
+        UpgradeTestHarness::assert_pessimistic_retry(
+            up_a_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        );
+        let lost_err = h
+            .exec(
+                UpgradeTestHarness::req(&[&key_a], Some(b"wrong-pk"), 10, false, true)
+                    .lock_wait_timeout(wait_10s),
+            )
+            .unwrap_err();
+        assert!(extract_key_error(&lost_err).has_shared_lock_lost());
+        UpgradeTestHarness::assert_pessimistic_retry(
+            ra_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        );
+        h.exec(UpgradeTestHarness::req(&[&key_a], pk, 40, true, false).lock_wait_timeout(None))
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn test_upgrade_only_if_exists_miss_and_resumed_wait_interactions() {
+        let wait_10s = Some(WaitTimeout::Millis(10_000));
+        let h = UpgradeTestHarness::new();
+
+        // 1. Non-writing upgrade (`lock_only_if_exists` on absent row) releases its
+        //    reservation.
+        let k1 = Key::from_raw(b"upgrade-only-if-exists-miss");
+        h.acquire_shared(&[&k1], 10);
+        h.acquire_shared(&[&k1], 20);
+        let (_, up_rx) = h.spawn_waiting(
+            UpgradeTestHarness::only_if_exists(
+                UpgradeTestHarness::req(&[&k1], None, 10, false, true),
+                false,
+            )
+            .lock_wait_timeout(wait_10s),
+        );
+        let (_, r1_rx) = h.spawn_waiting(
+            UpgradeTestHarness::req(&[&k1], None, 30, true, false).lock_wait_timeout(wait_10s),
+        );
+        h.rollback(&k1, 20);
+        UpgradeTestHarness::assert_pessimistic_retry(
+            up_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        );
+
+        let results = h
+            .exec(
+                UpgradeTestHarness::only_if_exists(
+                    UpgradeTestHarness::req(&[&k1], None, 10, false, true),
+                    false,
+                )
+                .lock_wait_timeout(wait_10s),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            results.0.as_slice(),
+            [PessimisticLockKeyResult::Value(None)]
+        ));
+        UpgradeTestHarness::assert_pessimistic_retry(
+            r1_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        );
+        h.exec(UpgradeTestHarness::req(&[&k1], None, 30, true, false).lock_wait_timeout(None))
+            .unwrap()
+            .unwrap();
+
+        // 2. Full unlock popping a resumable `lock_only_if_exists` head that finds an
+        //    absent row must pass wakeup along to blocked readers.
+        let k2 = Key::from_raw(b"upgrade-unlock-resumable-only-if-exists");
+        h.acquire_shared(&[&k2], 10);
+        h.acquire_shared(&[&k2], 20);
+        let resumable_req = || {
+            UpgradeTestHarness::only_if_exists(
+                UpgradeTestHarness::req(&[&k2], None, 5, false, false),
+                true,
+            )
+            .lock_wait_timeout(wait_10s)
+        };
+        UpgradeTestHarness::assert_locked(h.exec(resumable_req()));
+        let (_, res_rx) = h.spawn_waiting(resumable_req());
+        let (_, up_rx) = h.spawn_waiting(
+            UpgradeTestHarness::req(&[&k2], None, 10, false, true).lock_wait_timeout(wait_10s),
+        );
+        let (_, r2_rx) = h.spawn_waiting(
+            UpgradeTestHarness::req(&[&k2], None, 30, true, false).lock_wait_timeout(wait_10s),
+        );
+        h.rollback(&k2, 20);
+        UpgradeTestHarness::assert_pessimistic_retry(
+            up_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        );
+        h.rollback(&k2, 10);
+
+        let res_outcome = res_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            res_outcome.0.as_slice(),
+            [PessimisticLockKeyResult::Value(None)]
+        ));
+        UpgradeTestHarness::assert_pessimistic_retry(
+            r2_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        );
+        h.exec(UpgradeTestHarness::req(&[&k2], None, 30, true, false).lock_wait_timeout(None))
+            .unwrap()
+            .unwrap();
+
+        // 3. Resumed `lock_only_if_exists` hitting its own existing X lock on an absent
+        //    row must NOT spuriously wake the next waiter.
+        let k3 = Key::from_raw(b"resumed-dup-x-absent");
+        h.exec(UpgradeTestHarness::req(&[&k3], None, 5, false, false))
+            .unwrap()
+            .unwrap();
+        let (w2_token, w2_rx) = h.spawn_waiting(
+            UpgradeTestHarness::only_if_exists(
+                UpgradeTestHarness::req(&[&k3], None, 10, false, false),
+                true,
+            )
+            .lock_wait_timeout(wait_10s),
+        );
+        let w2 = h.storage.sched.take_waiter_for_test(&k3, w2_token);
+        h.rollback(&k3, 5);
+
+        h.exec(UpgradeTestHarness::req(&[&k3], None, 10, false, false))
+            .unwrap()
+            .unwrap();
+        let (_, w3_rx) = h.spawn_waiting(
+            UpgradeTestHarness::req(&[&k3], None, 30, false, false).lock_wait_timeout(wait_10s),
+        );
+        h.storage.sched.resume_waiter_for_test(w2);
+        let res = w2_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            res.0.as_slice(),
+            [PessimisticLockKeyResult::Value(None)]
+        ));
+        // Latch-serialized probe ensures w2's on_write_finished has completed.
+        UpgradeTestHarness::assert_locked(
+            h.exec(UpgradeTestHarness::req(&[&k3], None, 40, false, false).lock_wait_timeout(None)),
+        );
+        UpgradeTestHarness::assert_still_waiting(&w3_rx);
+        h.rollback(&k3, 10);
+        let retry_err = w3_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap_err();
+        let key_err = extract_key_error(&retry_err);
+        let conflict = key_err.get_conflict();
+        assert_eq!(
+            conflict.get_reason(),
+            kvrpcpb::WriteConflictReason::PessimisticRetry
+        );
+        assert_eq!(conflict.get_conflict_ts(), 10);
+    }
+
+    #[test]
+    fn test_resumed_wait_error_preserves_pending_upgrader_and_blocked_readers() {
+        let wait_10s = Some(WaitTimeout::Millis(10_000));
+        let mut h = UpgradeTestHarness::new();
+        let raw_k = b"upgrade-resumed-err-preserves-pending-upgrader";
+        let k = Key::from_raw(raw_k);
+
+        // Prepare a resumable waiter for txn 10 and detach it before resetting
+        // the key so we can trigger its resume deterministically.
+        h.exec(UpgradeTestHarness::req(&[&k], None, 5, false, false))
+            .unwrap()
+            .unwrap();
+        let mut resumable =
+            UpgradeTestHarness::req(&[&k], None, 10, false, false).lock_wait_timeout(wait_10s);
+        let Command::AcquirePessimisticLock(cmd) = &mut resumable.cmd else {
+            unreachable!()
+        };
+        cmd.allow_lock_with_conflict = true;
+        let (w2_token, w2_rx) = h.spawn_waiting(resumable);
+        let w2 = h.storage.sched.take_waiter_for_test(&k, w2_token);
+        h.rollback(&k, 5);
+
+        // Before resuming txn 10, txns 10 and 20 acquire shared locks,
+        // txn 20 queues an upgrade, and txn 30 blocks as an upgrader-blocked reader.
+        h.acquire_shared(&[&k], 10);
+        h.acquire_shared(&[&k], 20);
+        let (_, up_rx) = h.spawn_waiting(
+            UpgradeTestHarness::req(&[&k], None, 20, false, true).lock_wait_timeout(wait_10s),
+        );
+        let (_, r30_rx) = h.spawn_waiting(
+            UpgradeTestHarness::req(&[&k], None, 30, true, false).lock_wait_timeout(wait_10s),
+        );
+
+        // Resumed txn 10 fails against its own shared lock and must NOT
+        // emit a synthetic release that pops pending_upgrader or wakes r30.
+        h.storage.sched.resume_waiter_for_test(w2);
+        let resumed_res = w2_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            resumed_res.0.as_slice(),
+            [PessimisticLockKeyResult::Failed(_)]
+        ));
+
+        // Latch-serialized shared probe confirms pending_upgrader still blocks new
+        // readers, and neither up_rx nor r30_rx was spuriously woken.
+        UpgradeTestHarness::assert_locked(
+            h.exec(UpgradeTestHarness::req(&[&k], None, 40, true, false).lock_wait_timeout(None)),
+        );
+        UpgradeTestHarness::assert_still_waiting(&up_rx);
+        UpgradeTestHarness::assert_still_waiting(&r30_rx);
+
+        // Once txn 10 releases its shared lock, txn 20 wakes and completes the
+        // upgrade while r30 stays blocked until txn 20 unlocks.
+        h.rollback(&k, 10);
+        UpgradeTestHarness::assert_pessimistic_retry(
+            up_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        );
+        UpgradeTestHarness::assert_still_waiting(&r30_rx);
+        h.exec(UpgradeTestHarness::req(&[&k], None, 20, false, true).lock_wait_timeout(wait_10s))
+            .unwrap()
+            .unwrap();
+        txn::tests::must_pessimistic_locked(&mut h.storage.engine, raw_k, 20, 20);
+
+        h.rollback(&k, 20);
+        UpgradeTestHarness::assert_pessimistic_retry(
+            r30_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        );
+        h.exec(UpgradeTestHarness::req(&[&k], None, 30, true, false).lock_wait_timeout(None))
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn test_shared_and_upgrade_in_memory_pessimistic_locks() {
+        let ext = Arc::new(TxnExt::default());
+        let mut storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .pipelined_pessimistic_lock(true)
+            .in_memory_pessimistic_lock(true)
+            .build_for_txn(ext.clone())
+            .unwrap();
+
+        // 1. Shared read on own in-memory X materializes it to CF_LOCK and allows
+        //    shared prewrite.
+        for (raw, shared_ts, primary) in [(b"a", 20, b"a"), (b"b", 30, b"p")] {
+            let key = Key::from_raw(raw);
+            acquire_pessimistic_lock(&storage, key.clone(), 10, 20);
+            assert!(ext.pessimistic_locks.read().get(&key).is_some());
+            let (cb, f) = paired_future_callback();
+            storage
+                .sched_txn_command(
+                    new_acquire_pessimistic_lock_command_with_pk_with_shared(
+                        vec![(key.clone(), false, true)],
+                        Some(primary),
+                        10,
+                        shared_ts,
+                        false,
+                        false,
+                    ),
+                    cb,
+                )
+                .unwrap();
+            block_on(f).unwrap().unwrap().unwrap();
+            assert!(ext.pessimistic_locks.read().get(&key).is_none());
+            let lock = txn::tests::must_pessimistic_locked(&mut storage.engine, raw, 10, shared_ts);
+            assert_eq!(lock.primary, primary);
+            assert_eq!(lock.min_commit_ts, (shared_ts + 1).into());
+            let (cb, f) = paired_future_callback();
+            storage
+                .sched_txn_command(
+                    commands::PrewritePessimistic::with_defaults(
+                        vec![(Mutation::make_shared_lock(key), DoPessimisticCheck)],
+                        primary.to_vec(),
+                        10.into(),
+                        shared_ts.into(),
+                    ),
+                    cb,
+                )
+                .unwrap();
+            block_on(f).unwrap().unwrap();
+            assert_eq!(
+                must_locked(&mut storage.engine, raw, 10).lock_type,
+                txn_types::LockType::Lock
+            );
+        }
+
+        // 2. Explicit upgrade bypasses in-memory table, and mixed [S, X] refresh evicts
+        //    an existing in-memory X lock while preserving pushed ttl/min_commit_ts.
+        let c = Key::from_raw(b"c");
+        let d = Key::from_raw(b"d");
+        let acquire = |storage: &Storage<TxnTestEngine<RocksEngine>, MockLockManager, ApiV1>,
+                       keys,
+                       ts,
+                       upgrade,
+                       ttl,
+                       min_commit_ts: u64| {
+            let mut request = new_acquire_pessimistic_lock_command_with_pk_with_shared(
+                keys,
+                Some(b"c"),
+                15,
+                ts,
+                false,
+                false,
+            );
+            let Command::AcquirePessimisticLock(cmd) = &mut request.cmd else {
+                unreachable!()
+            };
+            cmd.is_shared_lock_upgrade = upgrade;
+            cmd.lock_ttl = ttl;
+            cmd.min_commit_ts = min_commit_ts.into();
+            let (cb, f) = paired_future_callback();
+            storage.sched_txn_command(request, cb).unwrap();
+            block_on(f).unwrap().unwrap().unwrap();
+        };
+        acquire(
+            &storage,
+            vec![(c.clone(), false, true)],
+            20,
+            false,
+            3000,
+            21,
+        );
+        acquire(
+            &storage,
+            vec![(c.clone(), false, false)],
+            30,
+            true,
+            3000,
+            31,
+        );
+        assert!(ext.pessimistic_locks.read().get(&c).is_none());
+        txn::tests::must_pessimistic_locked(&mut storage.engine, b"c", 15, 30);
+
+        acquire(
+            &storage,
+            vec![(d.clone(), false, false)],
+            20,
+            false,
+            8000,
+            100,
+        );
+        assert_eq!(
+            ext.pessimistic_locks
+                .read()
+                .get(&d)
+                .unwrap()
+                .0
+                .for_update_ts,
+            20.into()
+        );
+        acquire(
+            &storage,
+            vec![(c, false, true), (d.clone(), false, false)],
+            40,
+            false,
+            3000,
+            41,
+        );
+        delete_pessimistic_lock(&storage, d.clone(), 15, 20);
+        assert!(ext.pessimistic_locks.read().get(&d).is_none());
+        let lock = txn::tests::must_pessimistic_locked(&mut storage.engine, b"d", 15, 40);
+        assert_eq!(lock.ttl, 8000);
+        assert_eq!(lock.min_commit_ts, 100.into());
     }
 
     #[test]

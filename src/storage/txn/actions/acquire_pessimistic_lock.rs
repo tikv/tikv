@@ -12,6 +12,7 @@ use crate::storage::{
     Snapshot,
     mvcc::{
         Error as MvccError, ErrorInner, MvccTxn, Result as MvccResult, SnapshotReader,
+        TxnCommitRecord,
         metrics::{MVCC_CONFLICT_COUNTER, MVCC_DUPLICATE_CMD_COUNTER_VEC},
     },
     txn::{
@@ -41,6 +42,10 @@ use crate::storage::{
 ///
 /// The second return value will also contains the previous value of the key if
 /// `need_old_value` is set, or `OldValue::Unspecified` otherwise.
+///
+/// The third return value reports whether the key holds an acquired/upgraded
+/// lock after a successful result (`false` when `lock_only_if_exists` misses on
+/// an absent row without writing a lock).
 pub fn acquire_pessimistic_lock<S: Snapshot>(
     txn: &mut MvccTxn,
     reader: &mut SnapshotReader<S>,
@@ -56,7 +61,9 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
     lock_only_if_exists: bool,
     allow_lock_with_conflict: bool,
     is_shared_lock_req: bool,
-) -> MvccResult<(PessimisticLockKeyResult, OldValue)> {
+    is_shared_lock_upgrade: bool,
+    has_pending_upgrader: bool,
+) -> MvccResult<(PessimisticLockKeyResult, OldValue, bool)> {
     fail_point!("acquire_pessimistic_lock", |err| Err(
         crate::storage::mvcc::txn::make_txn_error(err, &key, reader.start_ts).into()
     ));
@@ -72,6 +79,14 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
         }
         .into());
     }
+    if is_shared_lock_upgrade && (is_shared_lock_req || allow_lock_with_conflict) {
+        return Err(box_err!(
+            "shared lock upgrade requires exclusive PessimisticLock mutations and normal wake-up mode"
+        ));
+    }
+    if is_shared_lock_req && allow_lock_with_conflict {
+        return Err(box_err!("shared locking reads require normal wake-up mode"));
+    }
     // If any of `should_not_exist`, `need_value`, `need_check_existence` is set,
     // it infers a read to the value, in which case max_ts need to be updated to
     // guarantee the linearizability and snapshot isolation.
@@ -86,15 +101,62 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
     // the value even if `need_value` is false, so that it avoids
     // `load_old_value` doing repeated work.
     let mut need_load_value = need_value || (need_check_existence && need_old_value);
-
     let mut val = None;
-    let current_lock = reader.load_lock(&key)?;
+    let mut current_lock = reader.load_lock(&key)?;
+    if is_shared_lock_upgrade {
+        // An ordinary X may use the current statement timestamp. An upgrade
+        // must preserve what the transaction read under its *original* S.
+        let valid = match current_lock.as_mut() {
+            Some(Either::Left(lock)) if lock.ts == reader.start_ts => {
+                lock.primary == primary
+                    && lock.is_pessimistic_lock()
+                    && lock.for_update_ts == for_update_ts
+                    && !lock.is_pessimistic_lock_with_conflict()
+            }
+            Some(Either::Right(holders)) => {
+                holders.get_lock(&reader.start_ts)?.is_some_and(|holder| {
+                    holder.is_pessimistic_lock()
+                        && holder.primary == primary
+                        && holder.for_update_ts <= for_update_ts
+                })
+            }
+            _ => false,
+        };
+        if !valid {
+            return match reader.get_txn_commit_record(&key)? {
+                TxnCommitRecord::SingleRecord { commit_ts, write }
+                    if write.write_type != WriteType::Rollback =>
+                {
+                    Err(ErrorInner::Committed {
+                        start_ts: reader.start_ts,
+                        commit_ts,
+                        key: key.to_raw()?,
+                    }
+                    .into())
+                }
+                _ => Err(ErrorInner::SharedLockLost {
+                    start_ts: reader.start_ts,
+                    key: key.to_raw()?,
+                }
+                .into()),
+            };
+        }
+    }
     let mut current_shared_locks: Option<SharedLocks> = None;
     if let Some(lock_or_shared) = current_lock {
         match lock_or_shared {
             Either::Left(lock) => {
-                if !is_shared_lock_req {
-                    // Exclusive lock request with existing exclusive lock
+                if is_shared_lock_req
+                    && lock.ts == reader.start_ts
+                    && lock.primary != primary
+                    && for_update_ts <= lock.for_update_ts
+                {
+                    return Err(
+                        ErrorInner::PrimaryMismatch(lock.into_lock_info(key.to_raw()?)).into(),
+                    );
+                }
+                if !is_shared_lock_req || lock.ts == reader.start_ts {
+                    // An S request on our own X retains X.
                     return handle_existing_exclusive_lock(
                         txn,
                         reader,
@@ -109,6 +171,11 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
                         need_old_value,
                         allow_lock_with_conflict,
                         lock,
+                        if is_shared_lock_req {
+                            ExistingLockRequest::SharedRead
+                        } else {
+                            ExistingLockRequest::Exclusive
+                        },
                     );
                 } else {
                     // Shared lock request blocked by exclusive lock
@@ -117,9 +184,38 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
                     );
                 }
             }
-            Either::Right(shared_locks) => {
+            Either::Right(mut shared_locks) => {
                 if !is_shared_lock_req {
-                    if !shared_locks.is_shrink_only() {
+                    let is_sole_holder = shared_locks.len() == 1;
+                    if let Some(member) = shared_locks.get_lock(&reader.start_ts)? {
+                        if !is_shared_lock_upgrade {
+                            return Err(box_err!(
+                                "exclusive pessimistic lock on own shared lock requires is_shared_lock_upgrade"
+                            ));
+                        }
+                        if is_sole_holder {
+                            let member = member.clone();
+                            return handle_existing_exclusive_lock(
+                                txn,
+                                reader,
+                                key,
+                                primary,
+                                should_not_exist,
+                                lock_ttl,
+                                for_update_ts,
+                                need_value,
+                                need_check_existence,
+                                min_commit_ts,
+                                need_old_value,
+                                allow_lock_with_conflict,
+                                member,
+                                ExistingLockRequest::Upgrade {
+                                    only_if_exists: lock_only_if_exists,
+                                },
+                            );
+                        }
+                    }
+                    if !is_shared_lock_upgrade && !shared_locks.is_shrink_only() {
                         return Err(ErrorInner::NotInShrinkMode(shared_locks).into());
                     }
                     let lock_info = shared_locks.into_lock_info(key.into_raw()?);
@@ -141,9 +237,10 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
                             need_old_value,
                             allow_lock_with_conflict,
                             shared_locks,
-                        );
+                        )
+                        .map(|(res, old_value)| (res, old_value, true));
                     }
-                    if shared_locks.is_shrink_only() {
+                    if has_pending_upgrader || shared_locks.is_shrink_only() {
                         let lock_info = shared_locks.into_lock_info(key.into_raw()?);
                         return Err(ErrorInner::KeyIsLocked(lock_info).into());
                     }
@@ -302,7 +399,7 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
 
     // When lock_only_if_exists is false, always acquire pessimistic lock, otherwise
     // do it when val exists
-    if !lock_only_if_exists || val.is_some() {
+    let key_locked = if !lock_only_if_exists || val.is_some() {
         if is_shared_lock_req {
             let (mut shared_locks, is_new) = match current_shared_locks {
                 Some(l) => (l, false),
@@ -315,13 +412,16 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
         } else {
             txn.put_pessimistic_lock(key, lock, true);
         }
+        true
     } else if let Some(conflict_info) = conflict_info {
         return Err(conflict_info.into_write_conflict_error(
             reader.start_ts,
             primary.to_vec(),
             key.into_raw()?,
         ));
-    }
+    } else {
+        current_shared_locks.is_some()
+    };
     // TODO don't we need to commit the modifies in txn?
 
     Ok((
@@ -332,6 +432,7 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
             val,
         ),
         old_value,
+        key_locked,
     ))
 }
 
@@ -358,6 +459,12 @@ fn load_old_value<S: Snapshot>(
     }
 }
 
+enum ExistingLockRequest {
+    Exclusive,
+    SharedRead,
+    Upgrade { only_if_exists: bool },
+}
+
 fn handle_existing_exclusive_lock<S: Snapshot>(
     txn: &mut MvccTxn,
     reader: &mut SnapshotReader<S>,
@@ -371,8 +478,9 @@ fn handle_existing_exclusive_lock<S: Snapshot>(
     min_commit_ts: TimeStamp,
     need_old_value: bool,
     allow_lock_with_conflict: bool,
-    lock: Lock,
-) -> MvccResult<(PessimisticLockKeyResult, OldValue)> {
+    mut lock: Lock,
+    request: ExistingLockRequest,
+) -> MvccResult<(PessimisticLockKeyResult, OldValue, bool)> {
     if lock.ts != reader.start_ts {
         return Err(ErrorInner::KeyIsLocked(lock.into_lock_info(key.into_raw()?)).into());
     }
@@ -388,6 +496,30 @@ fn handle_existing_exclusive_lock<S: Snapshot>(
     let mut val = None;
     let mut need_load_value = need_value || (need_check_existence && need_old_value);
 
+    if matches!(request, ExistingLockRequest::SharedRead) && for_update_ts < lock.for_update_ts {
+        let mut ts = TimeStamp::max();
+        while let Some((commit_ts, write)) = reader.seek_write(&key, ts)? {
+            if commit_ts <= for_update_ts {
+                break;
+            }
+            if write.write_type == WriteType::Rollback {
+                ts = commit_ts.prev();
+                continue;
+            }
+            MVCC_CONFLICT_COUNTER
+                .acquire_pessimistic_lock_conflict
+                .inc();
+            return Err(ConflictInfo {
+                conflict_start_ts: write.start_ts,
+                conflict_commit_ts: commit_ts,
+            }
+            .into_write_conflict_error(
+                reader.start_ts,
+                primary.to_vec(),
+                key.into_raw()?,
+            ));
+        }
+    }
     let requested_for_update_ts = for_update_ts;
     let locked_with_conflict_ts = if allow_lock_with_conflict && for_update_ts < lock.for_update_ts
     {
@@ -437,22 +569,41 @@ fn handle_existing_exclusive_lock<S: Snapshot>(
         None,
     )?;
 
-    let lock_to_write = PessimisticLock {
-        primary: primary.into(),
-        start_ts: reader.start_ts,
-        ttl: lock_ttl,
-        for_update_ts,
-        min_commit_ts,
-        last_change: lock.last_change.clone(),
-        is_locked_with_conflict: lock.is_pessimistic_lock_with_conflict(),
-    };
-
-    if for_update_ts > lock.for_update_ts {
-        txn.put_pessimistic_lock(key, lock_to_write, false);
-    } else {
-        MVCC_DUPLICATE_CMD_COUNTER_VEC
+    lock.ttl = lock.ttl.max(lock_ttl);
+    lock.min_commit_ts = lock.min_commit_ts.max(min_commit_ts);
+    let advanced = for_update_ts > lock.for_update_ts;
+    if advanced {
+        primary.clone_into(&mut lock.primary);
+        lock.for_update_ts = for_update_ts;
+    }
+    let mut key_locked = true;
+    match request {
+        ExistingLockRequest::Upgrade { only_if_exists } => {
+            if !only_if_exists || val.is_some() {
+                txn.put_lock(key, &lock, true);
+            } else {
+                key_locked = false;
+            }
+        }
+        ExistingLockRequest::SharedRead => {
+            // A CF_LOCK Put also evicts any in-memory X when Raft applies it.
+            txn.put_lock(key, &lock, false);
+        }
+        ExistingLockRequest::Exclusive if advanced => {
+            let pessimistic = PessimisticLock {
+                start_ts: lock.ts,
+                ttl: lock.ttl,
+                for_update_ts,
+                min_commit_ts: lock.min_commit_ts,
+                is_locked_with_conflict: lock.is_pessimistic_lock_with_conflict(),
+                last_change: lock.last_change,
+                primary: lock.primary.into(),
+            };
+            txn.put_pessimistic_lock(key, pessimistic, false);
+        }
+        ExistingLockRequest::Exclusive => MVCC_DUPLICATE_CMD_COUNTER_VEC
             .acquire_pessimistic_lock
-            .inc();
+            .inc(),
     }
 
     Ok((
@@ -463,6 +614,7 @@ fn handle_existing_exclusive_lock<S: Snapshot>(
             val,
         ),
         old_value,
+        key_locked,
     ))
 }
 
@@ -514,7 +666,6 @@ fn handle_existing_shared_lock<S: Snapshot>(
             };
         }
     }
-
     let old_value = load_old_value(
         need_old_value,
         need_load_value,
@@ -636,6 +787,8 @@ pub mod tests {
             lock_only_if_exists,
             true,
             false,
+            false,
+            false,
         );
         if res.is_ok() {
             let modifies = txn.into_modifies();
@@ -706,6 +859,8 @@ pub mod tests {
             min_commit_ts,
             false,
             lock_only_if_exists,
+            false,
+            false,
             false,
             false,
         )
@@ -916,6 +1071,8 @@ pub mod tests {
             lock_only_if_exists,
             false,
             is_shared_lock_req,
+            false,
+            false,
         )
         .unwrap_err()
     }
@@ -971,6 +1128,8 @@ pub mod tests {
             false,
             false,
             true,
+            false,
+            false,
         )
         .unwrap();
         let modifies = txn.into_modifies();
@@ -1585,7 +1744,7 @@ pub mod tests {
                     let lock_ttl = 0;
                     let for_update_ts = start_ts;
                     let min_commit_ts = 0.into();
-                    let (_, old_value) = acquire_pessimistic_lock(
+                    let (_, old_value, _) = acquire_pessimistic_lock(
                         &mut txn,
                         &mut reader,
                         key.clone(),
@@ -1597,6 +1756,8 @@ pub mod tests {
                         *need_check_existence,
                         min_commit_ts,
                         need_old_value,
+                        false,
+                        false,
                         false,
                         false,
                         false,
@@ -1653,6 +1814,8 @@ pub mod tests {
             false,
             false,
             false,
+            false,
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -1689,6 +1852,8 @@ pub mod tests {
             false,
             false,
             false,
+            false,
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -1719,7 +1884,7 @@ pub mod tests {
                         let lock_ttl = 0;
                         let for_update_ts = start_ts;
                         let min_commit_ts = 0.into();
-                        let (_, old_value) = acquire_pessimistic_lock(
+                        let (_, old_value, _) = acquire_pessimistic_lock(
                             &mut txn,
                             &mut reader,
                             key.clone(),
@@ -1731,6 +1896,8 @@ pub mod tests {
                             *need_check_existence,
                             min_commit_ts,
                             need_old_value,
+                            false,
+                            false,
                             false,
                             false,
                             false,
@@ -1789,6 +1956,8 @@ pub mod tests {
             false,
             false,
             false,
+            false,
+            false,
         )
         .unwrap_err();
 
@@ -1822,6 +1991,8 @@ pub mod tests {
             check_existence,
             min_commit_ts,
             need_old_value,
+            false,
+            false,
             false,
             false,
             false,
@@ -2790,6 +2961,301 @@ pub mod tests {
         must_pessimistic_locked(&mut engine, b"k2", 40, 50);
     }
 
+    #[cfg(test)]
+    fn request_exclusive_lock<E: Engine>(
+        engine: &mut E,
+        key: &[u8],
+        primary: &[u8],
+        start_ts: u64,
+        for_update_ts: u64,
+        upgrade: bool,
+        force: bool,
+    ) -> MvccResult<()> {
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let mut txn = MvccTxn::new(start_ts.into(), ConcurrencyManager::new_for_test(0.into()));
+        let mut reader = SnapshotReader::new(start_ts.into(), snapshot, true);
+        acquire_pessimistic_lock(
+            &mut txn,
+            &mut reader,
+            Key::from_raw(key),
+            primary,
+            false,
+            3000,
+            for_update_ts.into(),
+            false,
+            false,
+            0.into(),
+            false,
+            false,
+            force,
+            false,
+            upgrade,
+            false,
+        )?;
+        let modifies = txn.into_modifies();
+        if !modifies.is_empty() {
+            engine
+                .write(&Context::default(), WriteData::from_modifies(modifies))
+                .unwrap();
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn put_raw_write<E: Engine>(
+        engine: &mut E,
+        key: &[u8],
+        start_ts: u64,
+        commit_ts: u64,
+        ty: WriteType,
+    ) {
+        let mut txn = MvccTxn::new(start_ts.into(), ConcurrencyManager::new_for_test(0.into()));
+        txn.put_write(
+            Key::from_raw(key),
+            commit_ts.into(),
+            Write::new(ty, start_ts.into(), None).as_ref().to_bytes(),
+        );
+        engine
+            .write(
+                &Context::default(),
+                WriteData::from_modifies(txn.into_modifies()),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn test_shared_primary_reentry_and_upgrade_preserve_pushed_bounds() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"primary";
+        must_acquire_shared_pessimistic_lock(&mut engine, key, key, 10, 20, 3000);
+        let mut holders = load_shared_locks(&mut engine, key);
+        let mut member = holders.get_lock(&10.into()).unwrap().unwrap().clone();
+        member.min_commit_ts = 200.into();
+        member.ttl = 8000;
+        holders.update_lock(member).unwrap();
+        let mut txn = MvccTxn::new(10.into(), ConcurrencyManager::new_for_test(200.into()));
+        txn.put_shared_locks(Key::from_raw(key), &holders, false);
+        write(&engine, &Context::default(), txn.into_modifies());
+
+        must_acquire_shared_pessimistic_lock(&mut engine, key, key, 10, 30, 2000);
+        request_exclusive_lock(&mut engine, key, key, 10, 40, true, false).unwrap();
+        request_exclusive_lock(&mut engine, key, key, 10, 50, false, false).unwrap();
+        let lock = must_pessimistic_locked(&mut engine, key, 10, 50);
+        assert_eq!(lock.ttl, 8000);
+        assert_eq!(lock.min_commit_ts, 200.into());
+    }
+
+    #[test]
+    fn test_upgrade_and_replay_ignore_compatible_history_when_holder_exists() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"normal-s-upgrade";
+        must_acquire_shared_pessimistic_lock(&mut engine, key, key, 10, 20, 3000);
+        // Represents the lock-only commit of a compatible shared member.
+        put_raw_write(&mut engine, key, 12, 30, WriteType::Lock);
+        request_exclusive_lock(&mut engine, key, key, 10, 40, true, false).unwrap();
+        must_pessimistic_locked(&mut engine, key, 10, 40);
+        // The first successful response was lost: retry the exact same request.
+        request_exclusive_lock(&mut engine, key, key, 10, 40, true, false).unwrap();
+        must_pessimistic_locked(&mut engine, key, 10, 40);
+        // Any mismatched for_update_ts or primary fails with SharedLockLost.
+        for (pk, ts) in [
+            (key.as_slice(), 41),
+            (key.as_slice(), 39),
+            (b"other-primary".as_slice(), 40),
+        ] {
+            assert!(matches!(
+                request_exclusive_lock(&mut engine, key, pk, 10, ts, true, false),
+                Err(MvccError(box ErrorInner::SharedLockLost { .. }))
+            ));
+        }
+        must_pessimistic_locked(&mut engine, key, 10, 40);
+    }
+
+    #[test]
+    fn test_sfs_cf_lock_format_frozen() {
+        use tikv_util::codec::{bytes, number};
+
+        fn check_lock_tlvs(raw: &[u8], expected_type: u8) {
+            assert_eq!(raw[0], expected_type);
+            let mut b = &raw[1..];
+            let _ = bytes::decode_compact_bytes(&mut b).unwrap();
+            let _ = number::decode_var_u64(&mut b).unwrap();
+            let _ = number::decode_var_u64(&mut b).unwrap();
+            while let Some((&tag, rest)) = b.split_first() {
+                b = rest;
+                match tag {
+                    b'v' => b = &b[1 + b[0] as usize..],
+                    b'f' | b't' | b'c' | b'g' => _ = number::decode_u64(&mut b).unwrap(),
+                    b'a' => (0..number::decode_var_u64(&mut b).unwrap())
+                        .for_each(|_| _ = bytes::decode_compact_bytes(&mut b).unwrap()),
+                    b'r' => (0..number::decode_var_u64(&mut b).unwrap())
+                        .for_each(|_| _ = number::decode_u64(&mut b).unwrap()),
+                    b'l' => {
+                        let _ = number::decode_u64(&mut b).unwrap();
+                        let _ = number::decode_var_u64(&mut b).unwrap();
+                    }
+                    b's' => _ = number::decode_var_u64(&mut b).unwrap(),
+                    b'F' => {}
+                    other => panic!("unexpected CF_LOCK TLV flag: {:?} ({other})", other as char),
+                }
+            }
+        }
+
+        let check_key =
+            |engine: &mut tikv_kv::RocksEngine, key: &[u8], ty: u8, member: Option<u8>| {
+                let raw = engine
+                    .snapshot(Default::default())
+                    .unwrap()
+                    .get_cf(engine_traits::CF_LOCK, &Key::from_raw(key))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(raw[0], ty);
+                if ty == b'H' {
+                    let mut b = &raw[1..];
+                    while let Some((&tag, rest)) = b.split_first() {
+                        b = rest;
+                        match tag {
+                            b'i' => b = &b[1..],
+                            b'h' => {
+                                let n = number::decode_var_u64(&mut b).unwrap();
+                                assert!(n > 0);
+                                for _ in 0..n {
+                                    check_lock_tlvs(
+                                        &bytes::decode_compact_bytes(&mut b).unwrap(),
+                                        member.unwrap(),
+                                    );
+                                }
+                            }
+                            other => {
+                                panic!("unexpected SharedLocks tag: {:?} ({other})", other as char)
+                            }
+                        }
+                    }
+                } else {
+                    check_lock_tlvs(&raw, ty);
+                }
+            };
+
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let (shared, upgraded) = (b"sfs-freeze-shared", b"sfs-freeze-upgrade");
+        must_acquire_shared_pessimistic_lock(&mut engine, shared, shared, 10, 20, 3000);
+        check_key(&mut engine, shared, b'H', Some(b'S'));
+        must_shared_prewrite_lock(&mut engine, shared, shared, 10, 20);
+        check_key(&mut engine, shared, b'H', Some(b'L'));
+
+        must_acquire_shared_pessimistic_lock(&mut engine, upgraded, upgraded, 10, 20, 3000);
+        request_exclusive_lock(&mut engine, upgraded, upgraded, 10, 30, true, false).unwrap();
+        check_key(&mut engine, upgraded, b'S', None);
+        must_pessimistic_prewrite_put(
+            &mut engine,
+            upgraded,
+            b"val",
+            upgraded,
+            10,
+            30,
+            DoPessimisticCheck,
+        );
+        check_key(&mut engine, upgraded, b'P', None);
+    }
+
+    #[test]
+    fn test_upgrade_requires_own_shared_holder_regardless_of_history() {
+        for has_history in [false, true] {
+            let mut engine = TestEngineBuilder::new().build().unwrap();
+            let key = b"lost-s-upgrade";
+            if has_history {
+                put_raw_write(&mut engine, key, 12, 30, WriteType::Lock);
+            }
+            let assert_lost = |engine: &mut _| {
+                let err =
+                    request_exclusive_lock(engine, key, key, 10, 40, true, false).unwrap_err();
+                assert!(
+                    matches!(err, MvccError(box ErrorInner::SharedLockLost { .. })),
+                    "{err:?}"
+                );
+            };
+            assert_lost(&mut engine);
+            must_unlocked(&mut engine, key);
+
+            must_acquire_shared_pessimistic_lock(&mut engine, key, key, 15, 40, 3000);
+            assert_lost(&mut engine);
+            let holders = load_shared_locks(&mut engine, key);
+            assert!(!holders.is_shrink_only());
+            assert_eq!(holders.len(), 1);
+            assert!(holders.contains_start_ts(15.into()));
+
+            request_exclusive_lock(&mut engine, key, key, 15, 40, true, false).unwrap();
+            assert_lost(&mut engine);
+            must_pessimistic_locked(&mut engine, key, 15, 40);
+        }
+    }
+
+    #[test]
+    fn test_upgrade_rejects_force_rebuilt_x_and_terminal_result() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"force-rebuilt-x";
+        put_raw_write(&mut engine, key, 12, 30, WriteType::Lock);
+        request_exclusive_lock(&mut engine, key, key, 10, 20, false, true).unwrap();
+        assert!(matches!(
+            request_exclusive_lock(&mut engine, key, key, 10, 30, true, false),
+            Err(MvccError(box ErrorInner::SharedLockLost { .. }))
+        ));
+
+        let rolled_back = b"rolled-back-s";
+        put_raw_write(&mut engine, rolled_back, 10, 10, WriteType::Rollback);
+        assert!(matches!(
+            request_exclusive_lock(&mut engine, rolled_back, rolled_back, 10, 40, true, false),
+            Err(MvccError(box ErrorInner::SharedLockLost { .. }))
+        ));
+        must_unlocked(&mut engine, rolled_back);
+
+        let committed = b"already-committed-s";
+        put_raw_write(&mut engine, committed, 10, 30, WriteType::Lock);
+        assert!(
+            matches!(request_exclusive_lock(&mut engine, committed, committed, 10, 40, true, false),
+            Err(MvccError(box ErrorInner::Committed { commit_ts, .. })) if commit_ts == 30.into())
+        );
+        must_unlocked(&mut engine, committed);
+
+        let prepared = b"already-prepared-s";
+        must_acquire_shared_pessimistic_lock(&mut engine, prepared, prepared, 10, 20, 3000);
+        must_shared_prewrite_lock(&mut engine, prepared, prepared, 10, 20);
+        assert!(matches!(
+            request_exclusive_lock(&mut engine, prepared, prepared, 10, 40, true, false),
+            Err(MvccError(box ErrorInner::SharedLockLost { .. }))
+        ));
+        let mut holders = load_shared_locks(&mut engine, prepared);
+        assert_eq!(
+            holders.get_lock(&10.into()).unwrap().unwrap().lock_type,
+            txn_types::LockType::Lock
+        );
+
+        // Post-prewrite upgrade retry fails with SharedLockLost without mutating Put
+        // lock.
+        let prewritten = b"prepared-upgrade";
+        must_acquire_shared_pessimistic_lock(&mut engine, prewritten, prewritten, 10, 20, 3000);
+        request_exclusive_lock(&mut engine, prewritten, prewritten, 10, 30, true, false).unwrap();
+        must_pessimistic_prewrite_put(
+            &mut engine,
+            prewritten,
+            b"value",
+            prewritten,
+            10,
+            40,
+            DoPessimisticCheck,
+        );
+        for ts in [40, 30] {
+            assert!(matches!(
+                request_exclusive_lock(&mut engine, prewritten, prewritten, 10, ts, true, false),
+                Err(MvccError(box ErrorInner::SharedLockLost { .. }))
+            ));
+        }
+        let lock = must_locked(&mut engine, prewritten, 10);
+        assert_eq!(lock.lock_type, txn_types::LockType::Put);
+        assert_eq!(lock.for_update_ts, 40.into());
+        must_commit(&mut engine, prewritten, 10, 50);
+    }
+
     #[test]
     fn test_shared_lock_only_if_exists_returns_value_on_retry() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
@@ -2801,7 +3267,7 @@ pub mod tests {
             let mut reader = SnapshotReader::new(start_ts, snapshot, true);
             let cm = ConcurrencyManager::new_for_test(start_ts);
             let mut txn = MvccTxn::new(start_ts, cm);
-            let (result, _) = acquire_pessimistic_lock(
+            let (result, ..) = acquire_pessimistic_lock(
                 &mut txn,
                 &mut reader,
                 Key::from_raw(key),
@@ -2816,6 +3282,8 @@ pub mod tests {
                 return_value,
                 false,
                 true,
+                false,
+                false,
             )
             .unwrap();
             let modifies = txn.into_modifies();
@@ -2961,6 +3429,8 @@ pub mod tests {
             false,
             false,
             true,
+            false,
+            false,
         )
         .unwrap();
         write(&engine, &Context::default(), txn.into_modifies());
@@ -3006,7 +3476,87 @@ pub mod tests {
     }
 
     #[test]
-    fn test_lock_upgrade_and_downgrade_blocked() {
+    fn test_conditional_upgrade_miss_preserves_shared_lock() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"absent";
+        must_acquire_shared_pessimistic_lock(&mut engine, key, key, 10, 20, 3000);
+        let before = load_shared_locks(&mut engine, key).to_bytes();
+        let mut txn = MvccTxn::new(10.into(), ConcurrencyManager::new_for_test(10.into()));
+        let mut reader = SnapshotReader::new(
+            10.into(),
+            engine.snapshot(Default::default()).unwrap(),
+            true,
+        );
+        let (result, ..) = acquire_pessimistic_lock(
+            &mut txn,
+            &mut reader,
+            Key::from_raw(key),
+            key,
+            false,
+            3000,
+            30.into(),
+            true,
+            false,
+            0.into(),
+            false,
+            true,
+            false,
+            false,
+            true,
+            false,
+        )
+        .unwrap();
+        result.assert_value(None);
+        assert!(txn.into_modifies().is_empty());
+        assert_eq!(load_shared_locks(&mut engine, key).to_bytes(), before);
+        must_shared_prewrite_lock(&mut engine, key, key, 10, 30);
+    }
+
+    #[test]
+    fn test_shared_read_on_force_locked_exclusive_rechecks_conflict() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"force-locked";
+        for (ts, commit, value) in [(5, 10, b"v1"), (15, 30, b"v2")] {
+            must_prewrite_put(&mut engine, key, value, key, ts);
+            must_commit(&mut engine, key, ts, commit);
+        }
+        must_succeed_allow_lock_with_conflict(&mut engine, key, key, 19, 20, true, false, 3000)
+            .assert_locked_with_conflict(Some(b"v2"), 30);
+        // A later rollback is not the committed version that caused the conflict.
+        put_raw_write(&mut engine, key, 35, 35, WriteType::Rollback);
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let mut reader = SnapshotReader::new(19.into(), snapshot, true);
+        let mut txn = MvccTxn::new(19.into(), ConcurrencyManager::new_for_test(0.into()));
+        let mut read = |ts: u64| {
+            acquire_pessimistic_lock(
+                &mut txn,
+                &mut reader,
+                Key::from_raw(key),
+                key,
+                false,
+                3000,
+                ts.into(),
+                true,
+                false,
+                0.into(),
+                false,
+                false,
+                false,
+                true,
+                false,
+                false,
+            )
+        };
+        assert!(
+            matches!(read(25), Err(MvccError(box ErrorInner::WriteConflict {
+            conflict_start_ts, conflict_commit_ts, ..
+        })) if conflict_start_ts == 15.into() && conflict_commit_ts == 30.into())
+        );
+        read(30).unwrap().0.assert_value(Some(b"v2"));
+    }
+
+    #[test]
+    fn test_plain_x_cannot_upgrade_and_shared_read_retains_own_x() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let shared_key = b"shared-lock";
         let exclusive_key = b"exclusive-lock";
@@ -3015,7 +3565,7 @@ pub mod tests {
         let for_update_ts = TimeStamp::from(35);
         let new_for_update_ts = TimeStamp::from(45);
 
-        // shared lock cannot propagate to exclusive lock
+        // A plain X may not implicitly upgrade an existing S.
         must_acquire_shared_pessimistic_lock(
             &mut engine,
             shared_key,
@@ -3024,11 +3574,29 @@ pub mod tests {
             for_update_ts,
             3000,
         );
-        must_err(&mut engine, shared_key, pk, start_ts, new_for_update_ts);
+        assert!(matches!(
+            must_err(&mut engine, shared_key, pk, start_ts, new_for_update_ts),
+            MvccError(box ErrorInner::Other(_))
+        ));
+        assert!(load_shared_locks(&mut engine, shared_key).contains_start_ts(start_ts));
 
-        // exclusive lock cannot downgrade to shared lock
+        // SharedRead on own X checks PrimaryMismatch and retains/advances X.
         must_acquire_pessimistic_lock(&mut engine, exclusive_key, pk, start_ts, for_update_ts);
-        must_err_shared_lock(&mut engine, exclusive_key, pk, start_ts, new_for_update_ts);
+        for stale_ts in [34, 35] {
+            assert!(matches!(
+                must_err_shared_lock(&mut engine, exclusive_key, b"other", start_ts, stale_ts),
+                MvccError(box ErrorInner::PrimaryMismatch(_))
+            ));
+        }
+        must_acquire_shared_pessimistic_lock(
+            &mut engine,
+            exclusive_key,
+            pk,
+            start_ts,
+            new_for_update_ts,
+            3000,
+        );
+        must_pessimistic_locked(&mut engine, exclusive_key, start_ts, new_for_update_ts);
     }
 
     #[test]

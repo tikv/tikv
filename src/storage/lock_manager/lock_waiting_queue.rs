@@ -64,6 +64,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use collections::HashSet;
 use dashmap::{self, mapref::entry::Entry as DashMapEntry};
 use futures_util::compat::Future01CompatExt;
 use keyed_priority_queue::KeyedPriorityQueue;
@@ -76,7 +77,7 @@ use txn_types::{Key, TimeStamp};
 use crate::storage::{
     Error as StorageError, ErrorInner as StorageErrorInner,
     lock_manager::{
-        KeyLockWaitInfo, LockDigest, LockManager, LockWaitToken, UpdateWaitForEvent,
+        KeyLockWaitInfo, LockDigest, LockManager, LockWaitToken, UpdateWaitForEvent, WaitTimeout,
         lock_wait_context::{LockWaitContextSharedState, PessimisticLockKeyCallback},
     },
     metrics::*,
@@ -84,6 +85,18 @@ use crate::storage::{
     txn::{Error as TxnError, ErrorInner as TxnErrorInner},
     types::PessimisticLockParameters,
 };
+
+// Bounded grace window that holds shared-reader admission closed after a
+// pending upgrader is woken at the sole-holder boundary, preventing concurrent
+// readers from overtaking the upgrader's retry while guaranteeing recovery if
+// the upgrader abandons the retry.
+const DEFAULT_UPGRADE_RESERVATION_DURATION_MS: u64 = 200;
+
+// A resumed entry can be requeued without new lock information. API V1 also
+// permits an empty raw key, with the holder identified by its timestamp.
+fn has_lock_info(info: &kvrpcpb::LockInfo) -> bool {
+    info.lock_version != 0 || !info.get_shared_lock_infos().is_empty() || !info.key.is_empty()
+}
 
 /// Represents an `AcquirePessimisticLock` request that's waiting for a lock,
 /// and contains the request's parameters.
@@ -94,7 +107,7 @@ pub struct LockWaitEntry {
     // `parameters` provides parameter for a request, but `should_not_exist` is specified key-wise.
     // Put it in a separated field.
     pub should_not_exist: bool,
-    /// Whether the lock currently blocking this entry is a shared lock.
+    /// Whether the waiting request is acquiring a shared lock.
     pub is_shared_lock: bool,
     pub lock_wait_token: LockWaitToken,
     pub req_states: Arc<LockWaitContextSharedState>,
@@ -127,6 +140,19 @@ impl Ord for LockWaitEntry {
         // minimal.
         other.parameters.start_ts.cmp(&self.parameters.start_ts)
     }
+}
+
+#[derive(Clone, Copy)]
+struct PendingUpgrader {
+    start_ts: TimeStamp,
+    token: LockWaitToken,
+}
+
+#[derive(Clone, Copy)]
+struct UpgradeReservation {
+    id: u64,
+    start_ts: TimeStamp,
+    deadline: Instant,
 }
 
 pub struct KeyLockWaitState {
@@ -199,6 +225,9 @@ pub struct KeyLockWaitState {
 
     /// `(id, start_time, delay_duration)`
     delayed_notify_all_state: Option<(u64, Instant, Arc<AtomicU64>)>,
+    pending_upgrader: Option<PendingUpgrader>,
+    upgrade_reservation: Option<UpgradeReservation>,
+    upgrader_blocked_readers: HashSet<LockWaitToken>,
 }
 
 impl KeyLockWaitState {
@@ -210,16 +239,36 @@ impl KeyLockWaitState {
             last_conflict_start_ts: TimeStamp::zero(),
             last_conflict_commit_ts: TimeStamp::zero(),
             delayed_notify_all_state: None,
+            pending_upgrader: None,
+            upgrade_reservation: None,
+            upgrader_blocked_readers: HashSet::default(),
         }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.queue.is_empty() && self.upgrade_reservation.is_none()
+    }
+
+    fn has_active_upgrade_reservation(&self, now: Instant) -> bool {
+        self.upgrade_reservation
+            .is_some_and(|reservation| now < reservation.deadline)
     }
 }
 
 pub type DelayedNotifyAllFuture = Pin<Box<dyn Future<Output = Option<Box<LockWaitEntry>>> + Send>>;
+pub type UpgradeReservationExpiryFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+enum SharedWaitWakeupKind {
+    Retry,
+    SharedLockLost,
+}
 
 pub struct LockWaitQueueInner<L: LockManager> {
     queue_map: dashmap::DashMap<Key, KeyLockWaitState>,
     id_allocated: AtomicU64,
     entries_count: AtomicUsize,
+    pending_upgraders_count: AtomicUsize,
+    reservations_count: AtomicUsize,
     lock_mgr: L,
 }
 
@@ -235,19 +284,72 @@ impl<L: LockManager> LockWaitQueues<L> {
                 queue_map: dashmap::DashMap::new(),
                 id_allocated: AtomicU64::new(1),
                 entries_count: AtomicUsize::new(0),
+                pending_upgraders_count: AtomicUsize::new(0),
+                reservations_count: AtomicUsize::new(0),
                 lock_mgr,
             }),
+        }
+    }
+
+    fn set_pending_upgrader(&self, state: &mut KeyLockWaitState, pending: PendingUpgrader) {
+        if state.pending_upgrader.replace(pending).is_none() {
+            self.inner
+                .pending_upgraders_count
+                .fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn clear_pending_upgrader(&self, state: &mut KeyLockWaitState) -> Option<PendingUpgrader> {
+        let prev = state.pending_upgrader.take();
+        if prev.is_some() {
+            self.inner
+                .pending_upgraders_count
+                .fetch_sub(1, Ordering::SeqCst);
+        }
+        prev
+    }
+
+    fn set_upgrade_reservation(
+        &self,
+        state: &mut KeyLockWaitState,
+        reservation: UpgradeReservation,
+    ) {
+        debug_assert!(state.pending_upgrader.is_none());
+        if state.upgrade_reservation.replace(reservation).is_none() {
+            self.inner.reservations_count.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn clear_upgrade_reservation(
+        &self,
+        state: &mut KeyLockWaitState,
+    ) -> Option<UpgradeReservation> {
+        let prev = state.upgrade_reservation.take();
+        if prev.is_some() {
+            self.inner.reservations_count.fetch_sub(1, Ordering::SeqCst);
+        }
+        prev
+    }
+
+    fn upgrade_reservation_duration(&self, wait_timeout: Option<WaitTimeout>) -> Duration {
+        match wait_timeout {
+            Some(timeout) => {
+                timeout.into_duration_with_ceiling(DEFAULT_UPGRADE_RESERVATION_DURATION_MS)
+            }
+            None => Duration::from_millis(DEFAULT_UPGRADE_RESERVATION_DURATION_MS),
         }
     }
 
     /// Enqueues a lock wait entry. The key is indicated by the `key` field of
     /// the `lock_wait_entry`. The caller also needs to provide the
     /// information of the current-holding lock.
+    ///
+    /// Returns whether the entry is actually inserted into the queue.
     pub fn push_lock_wait(
         &self,
         mut lock_wait_entry: Box<LockWaitEntry>,
         current_lock: kvrpcpb::LockInfo,
-    ) {
+    ) -> bool {
         let mut new_key = false;
 
         let map_entry = self.inner.queue_map.entry(lock_wait_entry.key.clone());
@@ -259,19 +361,85 @@ impl<L: LockManager> LockWaitQueues<L> {
         // `LockWaitContext::is_canceled` field.
         if lock_wait_entry.req_states.is_canceled() {
             self.on_push_canceled_entry(lock_wait_entry, map_entry);
-            return;
+            return false;
         }
 
         let mut key_state = map_entry.or_insert_with(|| {
             new_key = true;
             KeyLockWaitState::new()
         });
-        if !current_lock.key.is_empty() {
+        if has_lock_info(&current_lock) {
             key_state.current_lock = current_lock;
         }
 
         if lock_wait_entry.legacy_wake_up_index.is_none() {
             lock_wait_entry.legacy_wake_up_index = Some(key_state.value().legacy_wake_up_index);
+        }
+
+        // Shared-lock upgrade waits have a stricter invariant than ordinary waiters:
+        // each key may have at most one active upgrader (queued or holding an
+        // in-flight upgrade reservation). A later upgrader is rejected immediately
+        // as DuplicateInFlight / SecondUpgrader instead of entering the ordinary
+        // wait queue; otherwise it would keep its shared lock while queued behind
+        // the current upgrader and create an unresolvable deadlock.
+        if lock_wait_entry.parameters.is_shared_lock_upgrade {
+            let conflict = if let Some(pending_upgrader) = key_state.pending_upgrader {
+                let reason = if pending_upgrader.start_ts == lock_wait_entry.parameters.start_ts {
+                    kvrpcpb::LockUpgradeConflictReason::DuplicateInFlight
+                } else {
+                    kvrpcpb::LockUpgradeConflictReason::SecondUpgrader
+                };
+                Some((pending_upgrader.start_ts, reason))
+            } else if let Some(reservation) = key_state.upgrade_reservation {
+                if Instant::now() < reservation.deadline
+                    && reservation.start_ts != lock_wait_entry.parameters.start_ts
+                {
+                    Some((
+                        reservation.start_ts,
+                        kvrpcpb::LockUpgradeConflictReason::SecondUpgrader,
+                    ))
+                } else {
+                    // Either the reservation belongs to this upgrader re-entering
+                    // the queue or the previous reservation has already expired.
+                    self.clear_upgrade_reservation(&mut key_state);
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((owner_start_ts, reason)) = conflict {
+                // Release the queue-map guard before invoking external callback.
+                drop(key_state);
+
+                match reason {
+                    kvrpcpb::LockUpgradeConflictReason::DuplicateInFlight => {
+                        LOCK_UPGRADE_CONFLICT_COUNTER_VEC.duplicate_in_flight.inc();
+                    }
+                    kvrpcpb::LockUpgradeConflictReason::SecondUpgrader => {
+                        LOCK_UPGRADE_CONFLICT_COUNTER_VEC.second_upgrader.inc();
+                    }
+                    _ => unreachable!(),
+                }
+                let cb = lock_wait_entry.key_cb.unwrap().into_inner();
+                let err = StorageError::from(TxnError::from(MvccError::from(
+                    MvccErrorInner::LockUpgradeConflict {
+                        start_ts: lock_wait_entry.parameters.start_ts,
+                        owner_start_ts,
+                        key: lock_wait_entry.key.clone().into_raw().unwrap(),
+                        reason,
+                    },
+                )));
+                cb(Err(err.into()), true);
+                return false;
+            }
+            debug_assert!(key_state.upgrade_reservation.is_none());
+            self.set_pending_upgrader(
+                &mut key_state,
+                PendingUpgrader {
+                    start_ts: lock_wait_entry.parameters.start_ts,
+                    token: lock_wait_entry.lock_wait_token,
+                },
+            );
         }
 
         key_state
@@ -287,6 +455,117 @@ impl<L: LockManager> LockWaitQueues<L> {
         if new_key {
             LOCK_WAIT_QUEUE_ENTRIES_GAUGE_VEC.keys.inc()
         }
+        true
+    }
+
+    // Register after LockManager::wait_for so a retry also removes its wait graph
+    // entry. The upgrader or its reservation can disappear between the MVCC check
+    // and registration.
+    pub fn register_upgrader_blocked_reader(&self, key: &Key, token: LockWaitToken) {
+        let mut retry_entries = Vec::new();
+        let removed_key = self.inner.queue_map.remove_if_mut(key, |_, state| {
+            if state.queue.get_priority(&token).is_none() {
+                return false;
+            }
+            if state.pending_upgrader.is_some() {
+                state.upgrader_blocked_readers.insert(token);
+                return false;
+            }
+            if let Some(reservation) = state.upgrade_reservation {
+                if Instant::now() < reservation.deadline {
+                    state.upgrader_blocked_readers.insert(token);
+                    return false;
+                }
+                self.clear_upgrade_reservation(state);
+                if !state.current_lock.get_shared_lock_infos().is_empty() {
+                    self.pop_upgrader_blocked_readers(state, &mut retry_entries);
+                }
+            }
+            self.pop_wait_entries(state, std::iter::once(token), &mut retry_entries);
+            state.is_idle()
+        });
+        if removed_key.is_some() {
+            LOCK_WAIT_QUEUE_ENTRIES_GAUGE_VEC.keys.dec();
+        }
+        Self::finish_shared_wait_retries(retry_entries);
+    }
+
+    // Entries are already heap-boxed in `KeyLockWaitState`'s priority queue; keep
+    // collecting `Box<LockWaitEntry>` directly to avoid unboxing/moving large
+    // entries.
+    #[allow(clippy::vec_box)]
+    fn pop_wait_entries(
+        &self,
+        state: &mut KeyLockWaitState,
+        tokens: impl IntoIterator<Item = LockWaitToken>,
+        out: &mut Vec<Box<LockWaitEntry>>,
+    ) {
+        let mut ignored = Vec::new();
+        for token in tokens {
+            if let Some(entry) = self.remove_wait_entry(state, token, &mut ignored) {
+                out.push(entry);
+            }
+        }
+        debug_assert!(ignored.is_empty());
+    }
+
+    #[allow(clippy::vec_box)]
+    fn pop_upgrader_blocked_readers(
+        &self,
+        state: &mut KeyLockWaitState,
+        out: &mut Vec<Box<LockWaitEntry>>,
+    ) {
+        let readers = std::mem::take(&mut state.upgrader_blocked_readers);
+        self.pop_wait_entries(state, readers, out);
+    }
+
+    #[allow(clippy::vec_box)]
+    fn finish_shared_wait_retries(retry_entries: Vec<Box<LockWaitEntry>>) {
+        for entry in retry_entries {
+            Self::finish_shared_wait(entry, SharedWaitWakeupKind::Retry);
+        }
+    }
+
+    fn on_dequeue(
+        &self,
+        key_state: &mut KeyLockWaitState,
+        lock_wait_token: LockWaitToken,
+        readers: &mut Vec<LockWaitToken>,
+    ) {
+        key_state.upgrader_blocked_readers.remove(&lock_wait_token);
+        if key_state
+            .pending_upgrader
+            .as_ref()
+            .is_some_and(|pending| pending.token == lock_wait_token)
+        {
+            self.clear_pending_upgrader(key_state);
+            if !key_state.current_lock.get_shared_lock_infos().is_empty() {
+                readers.extend(key_state.upgrader_blocked_readers.drain());
+            }
+        }
+    }
+
+    fn finish_shared_wait(lock_wait_entry: Box<LockWaitEntry>, wakeup_kind: SharedWaitWakeupKind) {
+        let cb = lock_wait_entry.key_cb.unwrap().into_inner();
+        let err = match wakeup_kind {
+            SharedWaitWakeupKind::Retry => StorageError::from(TxnError::from(MvccError::from(
+                MvccErrorInner::WriteConflict {
+                    start_ts: lock_wait_entry.parameters.start_ts,
+                    conflict_start_ts: TimeStamp::zero(),
+                    conflict_commit_ts: TimeStamp::zero(),
+                    key: lock_wait_entry.key.into_raw().unwrap(),
+                    primary: lock_wait_entry.parameters.primary,
+                    reason: kvrpcpb::WriteConflictReason::PessimisticRetry,
+                },
+            ))),
+            SharedWaitWakeupKind::SharedLockLost => StorageError::from(TxnError::from(
+                MvccError::from(MvccErrorInner::SharedLockLost {
+                    start_ts: lock_wait_entry.parameters.start_ts,
+                    key: lock_wait_entry.key.into_raw().unwrap(),
+                }),
+            )),
+        };
+        cb(Err(err.into()), false);
     }
 
     fn on_push_canceled_entry(
@@ -298,7 +577,7 @@ impl<L: LockManager> LockWaitQueues<L> {
         let latest_lock_info = match &key_state {
             DashMapEntry::Occupied(entry) => {
                 let info = &entry.get().current_lock;
-                (!info.key.is_empty()).then(|| info.clone())
+                has_lock_info(info).then(|| info.clone())
             }
             DashMapEntry::Vacant(_) => None,
         };
@@ -361,6 +640,7 @@ impl<L: LockManager> LockWaitQueues<L> {
         let mut popped_future: Option<DelayedNotifyAllFuture> = None;
         // For statistics.
         let mut removed_waiters = 0usize;
+        let mut retry_entries = Vec::new();
 
         // We don't want other threads insert any more entries between finding the
         // queue is empty and removing the queue from the map. Wrap the logic
@@ -371,7 +651,9 @@ impl<L: LockManager> LockWaitQueues<L> {
             v.last_conflict_commit_ts = conflicting_commit_ts;
 
             if let Some((_, lock_wait_entry)) = v.queue.pop() {
+                let mut readers = Vec::new();
                 removed_waiters += 1;
+                self.on_dequeue(v, lock_wait_entry.lock_wait_token, &mut readers);
 
                 let mut group_entries = Vec::with_capacity(4);
                 let mut schedule_delayed_wake_up = false;
@@ -391,6 +673,7 @@ impl<L: LockManager> LockWaitQueues<L> {
                         }
                         let (_, shared_entry) = v.queue.pop().unwrap();
                         removed_waiters += 1;
+                        self.on_dequeue(v, shared_entry.lock_wait_token, &mut readers);
                         if !shared_entry.parameters.allow_lock_with_conflict {
                             v.legacy_wake_up_index += 1;
                             schedule_delayed_wake_up = true;
@@ -398,6 +681,8 @@ impl<L: LockManager> LockWaitQueues<L> {
                         group_entries.push(shared_entry);
                     }
                 }
+
+                self.pop_wait_entries(v, readers, &mut retry_entries);
 
                 let notify_all_future = if schedule_delayed_wake_up {
                     match wake_up_delay_duration_ms {
@@ -418,8 +703,8 @@ impl<L: LockManager> LockWaitQueues<L> {
                 .entries_count
                 .fetch_sub(removed_waiters, Ordering::SeqCst);
 
-            // Remove the queue if it's emptied.
-            v.queue.is_empty()
+            // Remove the queue state if no waiters or upgrade reservation remain.
+            v.is_idle()
         });
 
         if removed_waiters != 0 {
@@ -431,6 +716,7 @@ impl<L: LockManager> LockWaitQueues<L> {
             LOCK_WAIT_QUEUE_ENTRIES_GAUGE_VEC.keys.dec();
         }
 
+        Self::finish_shared_wait_retries(retry_entries);
         (popped_entries, popped_future)
     }
 
@@ -523,6 +809,7 @@ impl<L: LockManager> LockWaitQueues<L> {
         let mut conflicting_commit_ts = TimeStamp::zero();
 
         let mut removed_waiters = 0usize;
+        let mut retry_entries = Vec::new();
 
         // We don't want other threads insert any more entries between finding the
         // queue is empty and removing the queue from the map. Wrap the logic
@@ -546,6 +833,7 @@ impl<L: LockManager> LockWaitQueues<L> {
             conflicting_commit_ts = v.last_conflict_commit_ts;
 
             let legacy_wake_up_index = v.legacy_wake_up_index;
+            let mut readers = Vec::new();
 
             while let Some((_, front)) = v.queue.peek() {
                 if front
@@ -557,6 +845,7 @@ impl<L: LockManager> LockWaitQueues<L> {
                     break;
                 }
                 let (_, lock_wait_entry) = v.queue.pop().unwrap();
+                self.on_dequeue(v, lock_wait_entry.lock_wait_token, &mut readers);
                 removed_waiters += 1;
                 if lock_wait_entry.parameters.allow_lock_with_conflict {
                     woken_up_resumable_entry = Some(lock_wait_entry);
@@ -565,12 +854,14 @@ impl<L: LockManager> LockWaitQueues<L> {
                 popped_lock_wait_entries.push(lock_wait_entry);
             }
 
+            self.pop_wait_entries(v, readers, &mut retry_entries);
+
             self.inner
                 .entries_count
                 .fetch_sub(removed_waiters, Ordering::SeqCst);
 
-            // If the queue is empty, remove it from the map.
-            v.queue.is_empty()
+            // Remove the queue state if no waiters or upgrade reservation remain.
+            v.is_idle()
         });
 
         if removed_waiters != 0 {
@@ -581,6 +872,8 @@ impl<L: LockManager> LockWaitQueues<L> {
         if removed_key.is_some() {
             LOCK_WAIT_QUEUE_ENTRIES_GAUGE_VEC.keys.dec();
         }
+
+        Self::finish_shared_wait_retries(retry_entries);
 
         // Call callbacks to cancel these entries here.
         // TODO: Perhaps we'd better make it concurrent with scheduling the new command
@@ -606,42 +899,179 @@ impl<L: LockManager> LockWaitQueues<L> {
     }
 
     /// Finds a specific LockWaitEntry by key and token, and removes it from the
-    /// queue. No extra operation will be performed on the removed entry.
-    /// The caller is responsible for finishing or cancelling the request to
-    /// let it return the response to the client.
+    /// queue. The caller is responsible for finishing or cancelling the request
+    /// to let it return the response to the client.
     pub fn remove_by_token(
         &self,
         key: &Key,
         lock_wait_token: LockWaitToken,
     ) -> Option<Box<LockWaitEntry>> {
-        let mut result = None;
-
+        let mut result: Option<Box<LockWaitEntry>> = None;
+        let mut retry_entries = Vec::new();
         // We don't want other threads insert any more entries between finding the
         // queue is empty and removing the queue from the map. Wrap the logic
         // within a call to `remove_if_mut` to avoid releasing lock during the
         // procedure.
         let removed_key = self.inner.queue_map.remove_if_mut(key, |_, v| {
-            if let Some(res) = v.queue.remove(&lock_wait_token) {
-                self.inner.entries_count.fetch_sub(1, Ordering::SeqCst);
-                LOCK_WAIT_QUEUE_ENTRIES_GAUGE_VEC.waiters.dec();
-                result = Some(res);
-            }
-            v.queue.is_empty()
+            let mut readers = Vec::new();
+            result = self.remove_wait_entry(v, lock_wait_token, &mut readers);
+            self.pop_wait_entries(v, readers, &mut retry_entries);
+            v.is_idle()
         });
 
         if removed_key.is_some() {
             LOCK_WAIT_QUEUE_ENTRIES_GAUGE_VEC.keys.dec();
         }
 
+        Self::finish_shared_wait_retries(retry_entries);
         result
     }
 
-    pub fn update_lock_wait(&self, lock_info: Vec<kvrpcpb::LockInfo>) {
+    fn remove_wait_entry(
+        &self,
+        state: &mut KeyLockWaitState,
+        token: LockWaitToken,
+        readers: &mut Vec<LockWaitToken>,
+    ) -> Option<Box<LockWaitEntry>> {
+        let entry = state.queue.remove(&token)?;
+        self.inner.entries_count.fetch_sub(1, Ordering::SeqCst);
+        LOCK_WAIT_QUEUE_ENTRIES_GAUGE_VEC.waiters.dec();
+        self.on_dequeue(state, token, readers);
+        Some(entry)
+    }
+
+    /// Returns whether new shared-lock readers on `key` should wait behind an
+    /// active upgrader (either queued as `pending_upgrader` or holding a
+    /// bounded retry reservation).
+    pub fn blocks_shared_admission(&self, key: &Key) -> bool {
+        if !self.has_upgrade_state() {
+            return false;
+        }
+        let expired_reservation_id = {
+            let Some(state) = self.inner.queue_map.get(key) else {
+                return false;
+            };
+            if state.pending_upgrader.is_some() {
+                return true;
+            }
+            let Some(reservation) = state.upgrade_reservation else {
+                return false;
+            };
+            if Instant::now() < reservation.deadline {
+                return true;
+            }
+            reservation.id
+        };
+        // Lazy expiry: clear an elapsed reservation before allowing admission.
+        self.expire_upgrade_reservation(key, expired_reservation_id);
+        self.inner.queue_map.get(key).is_some_and(|state| {
+            state.pending_upgrader.is_some() || state.has_active_upgrade_reservation(Instant::now())
+        })
+    }
+
+    /// Refreshes queued lock wait state from newly applied locks. When a shared
+    /// lock shrinks to a single holder matching a `pending_upgrader`, wakes the
+    /// upgrader and installs a bounded `UpgradeReservation`, returning any
+    /// expiry futures for the caller to spawn.
+    #[must_use]
+    pub fn update_lock_wait(
+        &self,
+        lock_info: Vec<kvrpcpb::LockInfo>,
+    ) -> Vec<UpgradeReservationExpiryFuture> {
         let mut update_wait_for_events = vec![];
+        let mut retry_entries = Vec::new();
+        let mut stale_entries = Vec::new();
+        let mut expiry_futures: Vec<UpgradeReservationExpiryFuture> = Vec::new();
         for lock_info in lock_info {
             let key = Key::from_raw(lock_info.get_key());
-            if let Some(mut key_state) = self.inner.queue_map.get_mut(&key) {
-                key_state.current_lock = lock_info;
+            if !self.inner.queue_map.contains_key(&key) {
+                continue;
+            }
+            let mut lock_info = Some(lock_info);
+            let removed_key = self.inner.queue_map.remove_if_mut(&key, |_, key_state| {
+                key_state.current_lock = lock_info.take().unwrap();
+                let is_shared = !key_state.current_lock.get_shared_lock_infos().is_empty();
+                if is_shared {
+                    let holder_present = |ts: TimeStamp| {
+                        key_state
+                            .current_lock
+                            .get_shared_lock_infos()
+                            .iter()
+                            .any(|holder| holder.lock_version == ts.into_inner())
+                    };
+                    let mut readers = Vec::new();
+                    if let Some(pending) = key_state.pending_upgrader {
+                        if !holder_present(pending.start_ts) {
+                            if let Some(entry) =
+                                self.remove_wait_entry(key_state, pending.token, &mut readers)
+                            {
+                                stale_entries.push(entry);
+                            }
+                        } else if key_state.current_lock.get_shared_lock_infos().len() == 1 {
+                            if let Some(entry) = key_state.queue.remove(&pending.token) {
+                                self.inner.entries_count.fetch_sub(1, Ordering::SeqCst);
+                                LOCK_WAIT_QUEUE_ENTRIES_GAUGE_VEC.waiters.dec();
+                                self.clear_pending_upgrader(key_state);
+                                let duration = self
+                                    .upgrade_reservation_duration(entry.parameters.wait_timeout);
+                                if duration.is_zero() {
+                                    self.pop_upgrader_blocked_readers(
+                                        key_state,
+                                        &mut retry_entries,
+                                    );
+                                } else {
+                                    let reservation_id = self.allocate_internal_id();
+                                    let deadline = Instant::now() + duration;
+                                    self.set_upgrade_reservation(
+                                        key_state,
+                                        UpgradeReservation {
+                                            id: reservation_id,
+                                            start_ts: pending.start_ts,
+                                            deadline,
+                                        },
+                                    );
+                                    expiry_futures.push(Box::pin(
+                                        self.clone().async_expire_upgrade_reservation(
+                                            key.clone(),
+                                            reservation_id,
+                                            deadline,
+                                        ),
+                                    ));
+                                }
+                                retry_entries.push(entry);
+                            }
+                        }
+                    } else if let Some(reservation) = key_state.upgrade_reservation {
+                        if !holder_present(reservation.start_ts)
+                            || Instant::now() >= reservation.deadline
+                        {
+                            self.clear_upgrade_reservation(key_state);
+                            readers.extend(key_state.upgrader_blocked_readers.drain());
+                        }
+                    }
+                    self.pop_wait_entries(key_state, readers, &mut retry_entries);
+                } else {
+                    self.clear_upgrade_reservation(key_state);
+                    key_state.upgrader_blocked_readers.clear();
+                    if let Some(pending) = key_state.pending_upgrader {
+                        let mut ignored_readers = Vec::new();
+                        if let Some(entry) =
+                            self.remove_wait_entry(key_state, pending.token, &mut ignored_readers)
+                        {
+                            debug_assert!(ignored_readers.is_empty());
+                            if pending.start_ts == key_state.current_lock.lock_version.into() {
+                                retry_entries.push(entry);
+                            } else {
+                                stale_entries.push(entry);
+                            }
+                        }
+                    }
+                }
+
+                if key_state.is_idle() {
+                    return true;
+                }
+
                 update_wait_for_events.reserve(key_state.queue.len());
                 for (&token, entry) in key_state.queue.iter() {
                     let event = UpdateWaitForEvent {
@@ -660,10 +1090,118 @@ impl<L: LockManager> LockWaitQueues<L> {
                     };
                     update_wait_for_events.push(event);
                 }
+                false
+            });
+            if removed_key.is_some() {
+                LOCK_WAIT_QUEUE_ENTRIES_GAUGE_VEC.keys.dec();
             }
+        }
+        Self::finish_shared_wait_retries(retry_entries);
+        for entry in stale_entries {
+            Self::finish_shared_wait(entry, SharedWaitWakeupKind::SharedLockLost);
         }
         if !update_wait_for_events.is_empty() {
             self.inner.lock_mgr.update_wait_for(update_wait_for_events);
+        }
+        expiry_futures
+    }
+
+    async fn async_expire_upgrade_reservation(
+        self,
+        key: Key,
+        reservation_id: u64,
+        deadline: Instant,
+    ) {
+        loop {
+            if Instant::now() >= deadline {
+                break;
+            }
+            if GLOBAL_TIMER_HANDLE.delay(deadline).compat().await.is_err() {
+                return;
+            }
+        }
+        fail_point!("lock_waiting_queue_before_expire_upgrade_reservation");
+        self.expire_upgrade_reservation(&key, reservation_id);
+    }
+
+    fn release_upgrade_reservation_if<F>(&self, key: &Key, pred: F)
+    where
+        F: FnOnce(&UpgradeReservation) -> bool,
+    {
+        if !self.has_reservations() {
+            return;
+        }
+        let mut retry_entries = Vec::new();
+        let removed_key = self.inner.queue_map.remove_if_mut(key, |_, v| {
+            let Some(reservation) = v.upgrade_reservation.as_ref() else {
+                return false;
+            };
+            if !pred(reservation) {
+                return false;
+            }
+            self.clear_upgrade_reservation(v);
+            debug_assert!(v.pending_upgrader.is_none());
+            if !v.current_lock.get_shared_lock_infos().is_empty() {
+                self.pop_upgrader_blocked_readers(v, &mut retry_entries);
+            }
+            v.is_idle()
+        });
+        if removed_key.is_some() {
+            LOCK_WAIT_QUEUE_ENTRIES_GAUGE_VEC.keys.dec();
+        }
+        Self::finish_shared_wait_retries(retry_entries);
+    }
+
+    fn expire_upgrade_reservation(&self, key: &Key, reservation_id: u64) {
+        self.release_upgrade_reservation_if(key, |reservation| reservation.id == reservation_id);
+    }
+
+    /// Releases an active upgrade reservation on `key` if it is owned by
+    /// `owner` (for example, when an upgrade attempt finishes without replacing
+    /// the shared lock or fails synchronously).
+    pub fn release_upgrade_reservation_if_owner(&self, key: &Key, owner: TimeStamp) {
+        self.release_upgrade_reservation_if(key, |reservation| reservation.start_ts == owner);
+    }
+
+    /// Clears upgrade reservations and evicts any stale `pending_upgrader` on
+    /// keys whose lock was physically deleted and applied to storage. When
+    /// `wake_blocked_readers` is true (a physical lock deletion without a
+    /// matching `ReleasedLock`, such as `FlashbackToVersion`), wakes registered
+    /// blocked readers so they do not wait until timeout on a now-unlocked key.
+    pub fn clear_upgrade_state_for_released_keys(&self, keys: &[(Key, bool)]) {
+        if keys.is_empty() || !self.has_upgrade_state() {
+            return;
+        }
+        let mut retry_entries = Vec::new();
+        let mut stale_entries = Vec::new();
+        for (key, wake_blocked_readers) in keys {
+            let removed_key = self.inner.queue_map.remove_if_mut(key, |_, v| {
+                self.clear_upgrade_reservation(v);
+                if *wake_blocked_readers {
+                    self.pop_upgrader_blocked_readers(v, &mut retry_entries);
+                } else {
+                    // Clear before dequeuing `pending_upgrader` so `on_dequeue`
+                    // does not wake blocked readers behind a resumed head.
+                    v.upgrader_blocked_readers.clear();
+                }
+                if let Some(pending) = v.pending_upgrader {
+                    let mut ignored_readers = Vec::new();
+                    if let Some(entry) =
+                        self.remove_wait_entry(v, pending.token, &mut ignored_readers)
+                    {
+                        debug_assert!(ignored_readers.is_empty());
+                        stale_entries.push(entry);
+                    }
+                }
+                v.is_idle()
+            });
+            if removed_key.is_some() {
+                LOCK_WAIT_QUEUE_ENTRIES_GAUGE_VEC.keys.dec();
+            }
+        }
+        Self::finish_shared_wait_retries(retry_entries);
+        for entry in stale_entries {
+            Self::finish_shared_wait(entry, SharedWaitWakeupKind::SharedLockLost);
         }
     }
 
@@ -679,6 +1217,26 @@ impl<L: LockManager> LockWaitQueues<L> {
     /// Mind that the contents of the queues may be changed concurrently.
     pub fn is_empty(&self) -> bool {
         self.entry_count() == 0
+    }
+
+    /// Checks whether any key currently holds an active upgrade reservation.
+    pub fn has_reservations(&self) -> bool {
+        self.inner.reservations_count.load(Ordering::SeqCst) != 0
+    }
+
+    /// Checks whether any key currently tracks a pending upgrader or an active
+    /// upgrade reservation.
+    pub fn has_upgrade_state(&self) -> bool {
+        self.has_reservations() || self.inner.pending_upgraders_count.load(Ordering::SeqCst) != 0
+    }
+
+    #[cfg(test)]
+    pub fn expire_reservation_for_test(&self, key: &Key) {
+        if let Some(mut state) = self.inner.queue_map.get_mut(key) {
+            if let Some(reservation) = state.upgrade_reservation.as_mut() {
+                reservation.deadline = Instant::now() - Duration::from_secs(1);
+            }
+        }
     }
 
     #[allow(dead_code)]
@@ -710,9 +1268,14 @@ impl<L: LockManager> LockWaitQueues<L> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) static LOCK_UPGRADE_CONFLICT_METRIC_TEST_MUTEX: std::sync::Mutex<()> =
+    std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) mod tests {
     use std::{
-        sync::mpsc::{Receiver, RecvTimeoutError, channel},
+        sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel},
+        thread,
         time::Duration,
     };
 
@@ -724,9 +1287,9 @@ mod tests {
         txn::ErrorInner as TxnErrorInner,
     };
 
-    struct TestLockWaitEntryHandle {
+    pub(crate) struct TestLockWaitEntryHandle {
         token: LockWaitToken,
-        wake_up_rx: Receiver<Result<PessimisticLockKeyResult, SharedError>>,
+        pub(crate) wake_up_rx: Receiver<Result<PessimisticLockKeyResult, SharedError>>,
         cancel_cb: Box<dyn FnOnce()>,
     }
 
@@ -799,6 +1362,7 @@ mod tests {
                 is_first_lock: false,
                 lock_only_if_exists: false,
                 allow_lock_with_conflict: false,
+                is_shared_lock_upgrade: false,
             };
 
             let key = Key::from_raw(key);
@@ -861,6 +1425,30 @@ mod tests {
                 self.make_mock_lock_wait_entry(key, start_ts, lock_info_pb.clone());
             entry.parameters.allow_lock_with_conflict = resumable;
             entry.is_shared_lock = shared;
+            self.push_lock_wait(entry, lock_info_pb);
+            handle
+        }
+
+        fn mock_upgrade_wait(
+            &self,
+            key: &[u8],
+            start_ts: impl Into<TimeStamp>,
+            encountered_lock_ts: impl Into<TimeStamp>,
+        ) -> TestLockWaitEntryHandle {
+            let start_ts = start_ts.into();
+            let encountered_lock_ts = encountered_lock_ts.into();
+            let mut lock_info_pb = kvrpcpb::LockInfo::default();
+            lock_info_pb.set_key(key.to_vec());
+            lock_info_pb.set_lock_type(kvrpcpb::Op::SharedLock);
+            for ts in [start_ts, encountered_lock_ts] {
+                let mut holder = self.make_lock_info_pb(key, ts);
+                holder.set_lock_type(kvrpcpb::Op::PessimisticLock);
+                lock_info_pb.mut_shared_lock_infos().push(holder);
+            }
+
+            let (mut entry, handle) =
+                self.make_mock_lock_wait_entry(key, start_ts, lock_info_pb.clone());
+            entry.parameters.is_shared_lock_upgrade = true;
             self.push_lock_wait(entry, lock_info_pb);
             handle
         }
@@ -950,6 +1538,13 @@ mod tests {
                 .get(&Key::from_raw(key))
                 .map_or(0, |v| v.queue.len())
         }
+
+        fn pending_upgrader(&self, key: &[u8]) -> Option<PendingUpgrader> {
+            self.inner
+                .queue_map
+                .get(&Key::from_raw(key))
+                .and_then(|v| v.pending_upgrader)
+        }
     }
 
     impl LockWaitEntry {
@@ -969,7 +1564,7 @@ mod tests {
         }
     }
 
-    fn expect_write_conflict(
+    pub(crate) fn expect_write_conflict(
         err: &StorageError,
         expect_conflict_start_ts: impl Into<TimeStamp>,
         expect_conflict_commit_ts: impl Into<TimeStamp>,
@@ -984,6 +1579,47 @@ mod tests {
             )))) => {
                 assert_eq!(*conflict_start_ts, expect_conflict_start_ts.into());
                 assert_eq!(*conflict_commit_ts, expect_conflict_commit_ts.into());
+            }
+            e => panic!("unexpected error: {:?}", e),
+        }
+    }
+
+    fn expect_lock_upgrade_conflict(
+        err: &StorageError,
+        expect_start_ts: impl Into<TimeStamp>,
+        expect_owner_start_ts: impl Into<TimeStamp>,
+        expect_key: &[u8],
+        expect_reason: kvrpcpb::LockUpgradeConflictReason,
+    ) {
+        match &*err.0 {
+            StorageErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(MvccError(
+                box MvccErrorInner::LockUpgradeConflict {
+                    start_ts,
+                    owner_start_ts,
+                    key,
+                    reason,
+                },
+            )))) => {
+                assert_eq!(*start_ts, expect_start_ts.into());
+                assert_eq!(*owner_start_ts, expect_owner_start_ts.into());
+                assert_eq!(key, expect_key);
+                assert_eq!(*reason, expect_reason);
+            }
+            e => panic!("unexpected error: {:?}", e),
+        }
+    }
+
+    fn expect_shared_lock_lost(
+        err: &StorageError,
+        expect_start_ts: impl Into<TimeStamp>,
+        expect_key: &[u8],
+    ) {
+        match &*err.0 {
+            StorageErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(MvccError(
+                box MvccErrorInner::SharedLockLost { start_ts, key },
+            )))) => {
+                assert_eq!(*start_ts, expect_start_ts.into());
+                assert_eq!(key, expect_key);
             }
             e => panic!("unexpected error: {:?}", e),
         }
@@ -1340,7 +1976,7 @@ mod tests {
         let lock_info = vec![lock_info];
 
         b.iter(|| {
-            queues.update_lock_wait(lock_info.clone());
+            let _ = queues.update_lock_wait(lock_info.clone());
         });
     }
 
@@ -1362,7 +1998,497 @@ mod tests {
         let lock_info = vec![lock_info];
 
         b.iter(|| {
-            queues.update_lock_wait(lock_info.clone());
+            let _ = queues.update_lock_wait(lock_info.clone());
         });
+    }
+
+    fn make_shared_lock_info_pb(
+        queues: &LockWaitQueues<MockLockManager>,
+        key: &[u8],
+        holders: &[u64],
+    ) -> kvrpcpb::LockInfo {
+        let mut info = kvrpcpb::LockInfo::default();
+        info.set_key(key.to_vec());
+        info.set_lock_type(kvrpcpb::Op::SharedLock);
+        for &ts in holders {
+            let mut member = queues.make_lock_info_pb(key, ts);
+            member.set_lock_type(kvrpcpb::Op::PessimisticLock);
+            info.mut_shared_lock_infos().push(member);
+        }
+        info
+    }
+
+    fn push_upgrader_blocked_reader(
+        queues: &LockWaitQueues<MockLockManager>,
+        key: &[u8],
+        reader_ts: u64,
+        holders: &[u64],
+    ) -> TestLockWaitEntryHandle {
+        let shared_info = make_shared_lock_info_pb(queues, key, holders);
+        let (mut entry, handle) =
+            queues.make_mock_lock_wait_entry(key, reader_ts, shared_info.clone());
+        entry.is_shared_lock = true;
+        assert!(queues.push_lock_wait(entry, shared_info));
+        queues.register_upgrader_blocked_reader(&Key::from_raw(key), handle.token);
+        handle
+    }
+
+    fn assert_retry_wakeup(handle: TestLockWaitEntryHandle) {
+        expect_write_conflict(&handle.wait_for_result().unwrap_err().0, 0, 0);
+    }
+
+    fn assert_still_waiting(handle: &TestLockWaitEntryHandle) {
+        assert!(matches!(
+            handle.wake_up_rx.try_recv(),
+            Err(TryRecvError::Empty)
+        ));
+    }
+
+    pub(crate) fn install_upgrade_reservation(
+        queues: &LockWaitQueues<MockLockManager>,
+        key: &[u8],
+        owner: u64,
+        other: u64,
+        reader_ts: Option<u64>,
+    ) -> (
+        Option<TestLockWaitEntryHandle>,
+        Vec<UpgradeReservationExpiryFuture>,
+    ) {
+        let upgrader = queues.mock_upgrade_wait(key, owner, other);
+        let reader =
+            reader_ts.map(|ts| push_upgrader_blocked_reader(queues, key, ts, &[owner, other]));
+        let expiries =
+            queues.update_lock_wait(vec![make_shared_lock_info_pb(queues, key, &[owner])]);
+        assert_retry_wakeup(upgrader);
+        (reader, expiries)
+    }
+
+    #[test]
+    fn test_upgrade_conflicts_and_reservation_reentry() {
+        let _metric_guard = LOCK_UPGRADE_CONFLICT_METRIC_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (key, second_ts, reason, counter) in [
+            (
+                b"k-upgrade".as_slice(),
+                20u64,
+                kvrpcpb::LockUpgradeConflictReason::SecondUpgrader,
+                &LOCK_UPGRADE_CONFLICT_COUNTER_VEC.second_upgrader,
+            ),
+            (
+                b"k-duplicate".as_slice(),
+                10u64,
+                kvrpcpb::LockUpgradeConflictReason::DuplicateInFlight,
+                &LOCK_UPGRADE_CONFLICT_COUNTER_VEC.duplicate_in_flight,
+            ),
+        ] {
+            let count_before = counter.get();
+            let queues = LockWaitQueues::new(MockLockManager::new());
+
+            let first = queues.mock_upgrade_wait(key, 10, 5);
+            let second = queues.mock_upgrade_wait(key, second_ts, 5);
+
+            assert_eq!(queues.get_queue_length_of_key(key), 1);
+            let pending = queues.pending_upgrader(key).unwrap();
+            assert_eq!(pending.start_ts, 10.into());
+            assert_eq!(pending.token, first.token);
+
+            let err = second
+                .wait_for_result_timeout(Duration::from_secs(1))
+                .expect("conflicting upgrader should not be queued")
+                .unwrap_err();
+            expect_lock_upgrade_conflict(&err.0, second_ts, 10, key, reason);
+            assert_eq!(counter.get(), count_before + 1);
+            assert_still_waiting(&first);
+        }
+
+        // During an active reservation: second upgrader is rejected, same owner
+        // re-enters pending_upgrader without waking readers, and after expiry
+        // another upgrader can claim the slot.
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let raw_key = b"k-res-second-upgrader";
+        let key = Key::from_raw(raw_key);
+        let (reader, _) = install_upgrade_reservation(&queues, raw_key, 10, 20, Some(30));
+        let reader = reader.unwrap();
+
+        let second = queues.mock_upgrade_wait(raw_key, 20, 10);
+        let err = second.wait_for_result().unwrap_err();
+        expect_lock_upgrade_conflict(
+            &err.0,
+            20,
+            10,
+            raw_key,
+            kvrpcpb::LockUpgradeConflictReason::SecondUpgrader,
+        );
+        assert!(queues.has_reservations());
+        assert_still_waiting(&reader);
+
+        let reentry = queues.mock_upgrade_wait(raw_key, 10, 20);
+        assert!(!queues.has_reservations());
+        assert_eq!(
+            queues.pending_upgrader(raw_key).unwrap().token,
+            reentry.token
+        );
+        assert_still_waiting(&reader);
+        reentry.cancel();
+        assert_retry_wakeup(reader);
+        queues.must_not_contain_key(raw_key);
+
+        let _ = install_upgrade_reservation(&queues, raw_key, 10, 20, None);
+        queues.expire_reservation_for_test(&key);
+        let next = queues.mock_upgrade_wait(raw_key, 20, 10);
+        assert!(!queues.has_reservations());
+        assert_eq!(queues.pending_upgrader(raw_key).unwrap().token, next.token);
+        assert!(queues.blocks_shared_admission(&key));
+    }
+
+    #[test]
+    fn test_delayed_notify_clears_pending_upgrader() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let key = b"k-delayed-upgrader";
+
+        queues.mock_lock_wait(key, 10, 5, false);
+        let upgrader = queues.mock_upgrade_wait(key, 20, 5);
+        queues
+            .must_pop_with_delayed_notify(key, 5, 6)
+            .0
+            .check_start_ts(10);
+        // Newer waiter keeps key state alive across delayed_notify_all.
+        queues.mock_lock_wait(key, 30, 5, false);
+
+        let notify_id = queues.get_delayed_notify_id(key).unwrap();
+        assert!(
+            queues
+                .delayed_notify_all(&Key::from_raw(key), notify_id)
+                .is_none()
+        );
+        expect_write_conflict(&upgrader.wait_for_result().unwrap_err().0, 5, 6);
+        assert!(queues.pending_upgrader(key).is_none());
+
+        let fresh = queues.mock_upgrade_wait(key, 20, 5);
+        assert_eq!(queues.get_queue_length_of_key(key), 2);
+        assert_eq!(queues.pending_upgrader(key).unwrap().token, fresh.token);
+        assert_still_waiting(&fresh);
+    }
+
+    #[test]
+    fn test_upgrade_sole_holder_update_matching_mismatching_and_idempotency() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+
+        // Matching sole-holder update wakes upgrader and opens reservation.
+        let k_match = b"k-matching-sole";
+        let upgrader = queues.mock_upgrade_wait(k_match, 10, 5);
+        let expiries =
+            queues.update_lock_wait(vec![make_shared_lock_info_pb(&queues, k_match, &[10])]);
+        assert_eq!(expiries.len(), 1);
+        assert_retry_wakeup(upgrader);
+        assert!(queues.pending_upgrader(k_match).is_none());
+        assert_eq!(queues.entry_count(), 0);
+        assert!(queues.has_reservations());
+        assert!(queues.blocks_shared_admission(&Key::from_raw(k_match)));
+
+        // Mismatching sole-holder update aborts pending upgrader with SharedLockLost
+        // and cleans up key.
+        let k_mis = b"k-mismatching-sole";
+        let upgrader = queues.mock_upgrade_wait(k_mis, 10, 5);
+        assert!(
+            queues
+                .update_lock_wait(vec![make_shared_lock_info_pb(&queues, k_mis, &[20])])
+                .is_empty()
+        );
+        expect_shared_lock_lost(&upgrader.wait_for_result().unwrap_err().0, 10, k_mis);
+        queues.must_not_contain_key(k_mis);
+
+        // Duplicate sole-holder updates are idempotent and preserve surrounding
+        // waiters.
+        let k_idem = b"k-idempotent-sole";
+        let first = queues.mock_lock_wait(k_idem, 5, 1, false);
+        let upgrader = queues.mock_upgrade_wait(k_idem, 10, 1);
+        let last = queues.mock_lock_wait(k_idem, 20, 1, false);
+        let sole = make_shared_lock_info_pb(&queues, k_idem, &[10]);
+        let expiries = queues.update_lock_wait(vec![sole.clone(), sole]);
+        assert_eq!(expiries.len(), 1);
+        assert_retry_wakeup(upgrader);
+        assert_eq!(queues.entry_count(), 2);
+        assert_eq!(queues.must_pop(k_idem, 30, 40).lock_wait_token, first.token);
+        assert_eq!(queues.must_pop(k_idem, 30, 40).lock_wait_token, last.token);
+    }
+
+    #[test]
+    fn test_cancel_upgrader_wakes_blocked_readers_including_late_and_empty_key() {
+        // Late reader registration after upgrader was already canceled.
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let key = b"late-reader";
+        let upgrade = queues.mock_upgrade_wait(key, 10, 20);
+        let reader = queues.mock_lock_wait_with_shared(key, 30, 10, false, true);
+        upgrade.cancel();
+        queues.register_upgrader_blocked_reader(&Key::from_raw(key), reader.token);
+        assert_retry_wakeup(reader);
+        assert!(queues.is_empty());
+
+        // Empty API V1 key preserves shared lock info and wakes registered reader on
+        // cancel.
+        let shared_info = make_shared_lock_info_pb(&queues, b"", &[10, 20]);
+        let (mut up_entry, upgrade) =
+            queues.make_mock_lock_wait_entry(b"", 10, shared_info.clone());
+        up_entry.parameters.is_shared_lock_upgrade = true;
+        assert!(queues.push_lock_wait(up_entry, shared_info));
+        let reader = push_upgrader_blocked_reader(&queues, b"", 30, &[10, 20]);
+
+        upgrade.cancel();
+        assert_retry_wakeup(reader);
+        assert!(queues.is_empty());
+    }
+
+    #[test]
+    fn test_upgrade_wakeup_callback_runs_without_queue_guard() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let key = b"k-callback-wakeup";
+        let ordinary_waiter = queues.mock_lock_wait(key, 20, 5, false);
+        let current_lock = make_shared_lock_info_pb(&queues, key, &[10, 5]);
+        let (mut entry, _unused) = queues.make_mock_lock_wait_entry(key, 10, current_lock.clone());
+        entry.parameters.is_shared_lock_upgrade = true;
+
+        let callback_queues = queues.clone();
+        let (cb_tx, cb_rx) = channel();
+        entry.key_cb = Some(SyncWrapper::new(Box::new(move |result, _| {
+            cb_tx
+                .send((callback_queues.get_queue_length_of_key(key), result))
+                .unwrap();
+        })));
+        assert!(queues.push_lock_wait(entry, current_lock));
+
+        let sole = make_shared_lock_info_pb(&queues, key, &[10]);
+        let consumer_queues = queues.clone();
+        let consumer = thread::spawn(move || {
+            let _ = consumer_queues.update_lock_wait(vec![sole]);
+        });
+        let (queue_len, result) = cb_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("callback should re-enter the same-key queue without deadlocking");
+        consumer.join().unwrap();
+
+        assert_eq!(queue_len, 1);
+        expect_write_conflict(&result.unwrap_err().0, 0, 0);
+        assert_eq!(
+            queues.must_pop(key, 30, 40).lock_wait_token,
+            ordinary_waiter.token
+        );
+    }
+
+    #[tokio::test]
+    async fn test_upgrade_reservation_expiry_and_timeout_bounds() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        // 1. Ceiling arithmetic on upgrade_reservation_duration (0ms, deterministic).
+        for (wait_timeout, expected_ms) in [
+            (None, DEFAULT_UPGRADE_RESERVATION_DURATION_MS),
+            (
+                Some(WaitTimeout::Default),
+                DEFAULT_UPGRADE_RESERVATION_DURATION_MS,
+            ),
+            (Some(WaitTimeout::Millis(50)), 50),
+            (
+                Some(WaitTimeout::Millis(500)),
+                DEFAULT_UPGRADE_RESERVATION_DURATION_MS,
+            ),
+            (Some(WaitTimeout::Millis(0)), 0),
+        ] {
+            assert_eq!(
+                queues.upgrade_reservation_duration(wait_timeout),
+                Duration::from_millis(expected_ms)
+            );
+        }
+
+        // 2. Async expiry future wakes blocked readers.
+        let raw_key = b"k-res-expire";
+        let key = Key::from_raw(raw_key);
+        let shared_info = make_shared_lock_info_pb(&queues, raw_key, &[10, 20]);
+        let (mut up_entry, upgrader) =
+            queues.make_mock_lock_wait_entry(raw_key, 10, shared_info.clone());
+        up_entry.parameters.is_shared_lock_upgrade = true;
+        up_entry.parameters.wait_timeout = Some(WaitTimeout::Millis(10));
+        assert!(queues.push_lock_wait(up_entry, shared_info));
+        let reader1 = push_upgrader_blocked_reader(&queues, raw_key, 30, &[10, 20]);
+        let reader2 = push_upgrader_blocked_reader(&queues, raw_key, 40, &[10, 20]);
+        let mut expiries =
+            queues.update_lock_wait(vec![make_shared_lock_info_pb(&queues, raw_key, &[10])]);
+        assert_retry_wakeup(upgrader);
+        assert_eq!(expiries.len(), 1);
+        expiries.pop().unwrap().await;
+        assert_retry_wakeup(reader1);
+        assert_retry_wakeup(reader2);
+        assert!(!queues.has_reservations() && !queues.blocks_shared_admission(&key));
+        queues.must_not_contain_key(raw_key);
+
+        // 3. Millis(0) skips installing a reservation and wakes blocked readers
+        //    immediately.
+        let raw_zero = b"k-zero-timeout";
+        let shared_info = make_shared_lock_info_pb(&queues, raw_zero, &[10, 20]);
+        let (mut up_entry, upgrader) =
+            queues.make_mock_lock_wait_entry(raw_zero, 10, shared_info.clone());
+        up_entry.parameters.is_shared_lock_upgrade = true;
+        up_entry.parameters.wait_timeout = Some(WaitTimeout::Millis(0));
+        assert!(queues.push_lock_wait(up_entry, shared_info));
+        let reader = push_upgrader_blocked_reader(&queues, raw_zero, 30, &[10, 20]);
+        assert!(
+            queues
+                .update_lock_wait(vec![make_shared_lock_info_pb(&queues, raw_zero, &[10])])
+                .is_empty()
+        );
+        assert_retry_wakeup(upgrader);
+        assert_retry_wakeup(reader);
+        assert!(!queues.has_reservations());
+        queues.must_not_contain_key(raw_zero);
+    }
+
+    #[test]
+    fn test_upgrade_reservation_lazy_expiry() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+
+        // Lazy expiry in `blocks_shared_admission`.
+        let k1 = b"k-res-lazy";
+        let key1 = Key::from_raw(k1);
+        let (r1, _dropped) = install_upgrade_reservation(&queues, k1, 10, 20, Some(30));
+        queues.expire_reservation_for_test(&key1);
+        assert!(!queues.blocks_shared_admission(&key1));
+        assert_retry_wakeup(r1.unwrap());
+        assert!(!queues.has_reservations());
+        queues.must_not_contain_key(k1);
+
+        // Lazy expiry in `register_upgrader_blocked_reader`.
+        let k2 = b"k-res-lazy-reg";
+        let key2 = Key::from_raw(k2);
+        let (r2, _dropped) = install_upgrade_reservation(&queues, k2, 10, 20, Some(30));
+        queues.expire_reservation_for_test(&key2);
+        let late_reader = push_upgrader_blocked_reader(&queues, k2, 40, &[10]);
+        assert_retry_wakeup(r2.unwrap());
+        assert_retry_wakeup(late_reader);
+        assert!(!queues.has_reservations() && !queues.blocks_shared_admission(&key2));
+        queues.must_not_contain_key(k2);
+    }
+
+    #[test]
+    fn test_upgrade_reservation_clear_triggers() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+
+        // 1. Holder lost while shared wrapper still exists (with 2 holders left):
+        //    clears pending_upgrader (releasing slot) and clears reservation.
+        let k0 = b"k-three-holders";
+        let old = queues.mock_upgrade_wait(k0, 10, 20);
+        let _ = queues.update_lock_wait(vec![make_shared_lock_info_pb(&queues, k0, &[20, 30])]);
+        expect_shared_lock_lost(&old.wait_for_result().unwrap_err().0, 10, k0);
+        assert!(queues.pending_upgrader(k0).is_none());
+        let next = queues.mock_upgrade_wait(k0, 20, 30);
+        assert_eq!(queues.pending_upgrader(k0).unwrap().token, next.token);
+        next.cancel();
+
+        let k1 = b"k-res-holder-lost";
+        let (r1, _) = install_upgrade_reservation(&queues, k1, 10, 20, Some(30));
+        let _ = queues.update_lock_wait(vec![make_shared_lock_info_pb(&queues, k1, &[20, 40])]);
+        assert_retry_wakeup(r1.unwrap());
+        queues.must_not_contain_key(k1);
+
+        // 2. Explicit owner-checked release wakes blocked readers only for matching
+        //    owner.
+        let k2 = b"k-res-release";
+        let key2 = Key::from_raw(k2);
+        let (r2, _) = install_upgrade_reservation(&queues, k2, 10, 20, Some(30));
+        let r2 = r2.unwrap();
+        queues.release_upgrade_reservation_if_owner(&key2, 99.into());
+        assert!(queues.has_reservations() && queues.blocks_shared_admission(&key2));
+        assert_still_waiting(&r2);
+        queues.release_upgrade_reservation_if_owner(&key2, 10.into());
+        assert_retry_wakeup(r2);
+        queues.must_not_contain_key(k2);
+
+        // 3. Exclusive lock takeover (!is_shared): clears reservation (keeping readers
+        //    queued until unlock, evicting solo keys) and evicts pending_upgrader with
+        //    SharedLockLost (foreign X) or Retry (own X).
+        let k3 = b"k-res-excl";
+        let key3 = Key::from_raw(k3);
+        let (r3, _) = install_upgrade_reservation(&queues, k3, 10, 20, Some(30));
+        let r3 = r3.unwrap();
+        let mut excl = queues.make_lock_info_pb(k3, 10);
+        excl.set_lock_type(kvrpcpb::Op::PessimisticLock);
+        let _ = queues.update_lock_wait(vec![excl]);
+        assert!(!queues.has_reservations() && !queues.blocks_shared_admission(&key3));
+        assert_still_waiting(&r3);
+        assert_eq!(
+            queues
+                .pop_for_waking_up_impl(&key3, 10.into(), 11.into(), None)
+                .0
+                .len(),
+            1
+        );
+        queues.must_not_contain_key(k3);
+
+        let k3_solo = b"k-res-excl-solo";
+        let _ = install_upgrade_reservation(&queues, k3_solo, 10, 20, None);
+        let mut excl_solo = queues.make_lock_info_pb(k3_solo, 10);
+        excl_solo.set_lock_type(kvrpcpb::Op::PessimisticLock);
+        let _ = queues.update_lock_wait(vec![excl_solo]);
+        queues.must_not_contain_key(k3_solo);
+
+        let k3_takeover = b"k-pending-excl-takeover";
+        let up_foreign = queues.mock_upgrade_wait(k3_takeover, 10, 20);
+        let mut excl_foreign = queues.make_lock_info_pb(k3_takeover, 5);
+        excl_foreign.set_lock_type(kvrpcpb::Op::PessimisticLock);
+        let _ = queues.update_lock_wait(vec![excl_foreign]);
+        expect_shared_lock_lost(
+            &up_foreign.wait_for_result().unwrap_err().0,
+            10,
+            k3_takeover,
+        );
+        assert!(!queues.has_upgrade_state());
+        queues.must_not_contain_key(k3_takeover);
+
+        let k3_own = b"k-pending-own-excl";
+        let up_own = queues.mock_upgrade_wait(k3_own, 10, 20);
+        let mut excl_own = queues.make_lock_info_pb(k3_own, 10);
+        excl_own.set_lock_type(kvrpcpb::Op::PessimisticLock);
+        let _ = queues.update_lock_wait(vec![excl_own]);
+        assert_retry_wakeup(up_own);
+        queues.must_not_contain_key(k3_own);
+
+        // 4. Unnotified physical unlock (FlashbackToVersion, wake_blocked_readers =
+        //    true) clears reservation and evicts pending_upgrader with SharedLockLost
+        //    while waking blocked readers.
+        let k4 = b"k-flashback-res";
+        let key4 = Key::from_raw(k4);
+        let (r4, _) = install_upgrade_reservation(&queues, k4, 10, 20, Some(30));
+        queues.clear_upgrade_state_for_released_keys(&[(key4.clone(), true)]);
+        assert_retry_wakeup(r4.unwrap());
+        assert!(!queues.has_upgrade_state() && !queues.blocks_shared_admission(&key4));
+        queues.must_not_contain_key(k4);
+
+        let k4_pending = b"k-flashback-pending";
+        let key4_pending = Key::from_raw(k4_pending);
+        let up4 = queues.mock_upgrade_wait(k4_pending, 10, 20);
+        let r4_pending = push_upgrader_blocked_reader(&queues, k4_pending, 30, &[10, 20]);
+        assert!(queues.has_upgrade_state());
+        queues.clear_upgrade_state_for_released_keys(&[(key4_pending, true)]);
+        expect_shared_lock_lost(&up4.wait_for_result().unwrap_err().0, 10, k4_pending);
+        assert_retry_wakeup(r4_pending);
+        assert!(!queues.has_upgrade_state());
+        queues.must_not_contain_key(k4_pending);
+
+        // 5. Notified unlock (wake_blocked_readers = false) clears reservation and
+        //    evicts pending_upgrader with SharedLockLost without waking readers behind
+        //    a resumed head, and drops idle keys.
+        let k5 = b"k-notified-unlock";
+        let key5 = Key::from_raw(k5);
+        let up5 = queues.mock_upgrade_wait(k5, 10, 20);
+        let r5 = push_upgrader_blocked_reader(&queues, k5, 30, &[10, 20]);
+        queues.clear_upgrade_state_for_released_keys(&[(key5.clone(), false)]);
+        expect_shared_lock_lost(&up5.wait_for_result().unwrap_err().0, 10, k5);
+        assert!(!queues.has_upgrade_state() && !queues.blocks_shared_admission(&key5));
+        assert_still_waiting(&r5);
+        assert_eq!(queues.entry_count(), 1);
+        r5.cancel();
+
+        let k6 = b"k-res-unlock-idle";
+        let _ = install_upgrade_reservation(&queues, k6, 10, 20, None);
+        queues.clear_upgrade_state_for_released_keys(&[(Key::from_raw(k6), false)]);
+        queues.must_not_contain_key(k6);
     }
 }
