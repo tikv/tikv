@@ -136,7 +136,7 @@ pub(crate) fn sample_blocks<S: Snapshot>(
 }
 
 /// Returns the most rows that a stratum of a block sample may hold for the
-/// histogram of `req`, or `None` if `req` samples no histogram at a rate.
+/// histogram of `req`, or `None` if `req` samples no histogram.
 ///
 /// A sampled block of `n` rows keeps `sample_rate * spacing * n` histogram
 /// rows on average, see `systematic_flags`. When values follow the key order,
@@ -151,7 +151,7 @@ pub(crate) fn sample_blocks<S: Snapshot>(
 /// keep one row at most.
 pub(crate) fn max_stratum_rows(req: &AnalyzeColumnsReq) -> Option<f64> {
     let rate = req.get_sample_rate();
-    (req.get_sample_size() == 0 && rate > 0.0).then(|| 0.5 / rate)
+    (rate > 0.0).then(|| 0.5 / rate)
 }
 
 /// Returns the largest spacing up to `max_spacing` whose strata hold at most
@@ -417,17 +417,6 @@ mod tests {
         assert_eq!(stratum_size(20, 0.5 / 1.1e-3, 683.0), 1);
         // A range without files keeps its spacing.
         assert_eq!(stratum_size(20, 100.0, 0.0), 20);
-    }
-
-    #[test]
-    fn test_max_stratum_rows() {
-        let mut req = AnalyzeColumnsReq::default();
-        req.set_sample_size(10_000);
-        // The histogram of a reservoir sample has no rate.
-        assert_eq!(max_stratum_rows(&req), None);
-        req.set_sample_size(0);
-        req.set_sample_rate(1.1e-4);
-        assert_eq!(max_stratum_rows(&req), Some(0.5 / 1.1e-4));
     }
 
     #[test]

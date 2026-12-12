@@ -453,8 +453,11 @@ fn test_analyze_sampling_blocks() {
     );
 
     // Returns the count and the NDV sample count of the response.
-    let analyze = |ndv_rate: f64, isolation_level: IsolationLevel, ranges: Vec<KeyRange>| {
-        let mut req = new_analyze_sampling_req(&product, 1, 0, ndv_rate);
+    let analyze = |ndv_rate: f64,
+                   sample_size: i64,
+                   isolation_level: IsolationLevel,
+                   ranges: Vec<KeyRange>| {
+        let mut req = new_analyze_sampling_req(&product, 1, sample_size, ndv_rate);
         let mut analyze_req: AnalyzeReq = protobuf::parse_from_bytes(req.get_data()).unwrap();
         analyze_req.mut_col_req().set_ndv_rate(ndv_rate);
         analyze_req.mut_col_req().set_sketch_size(1000);
@@ -483,23 +486,32 @@ fn test_analyze_sampling_blocks() {
     // times the spacing, so it is even at a spacing of 2. A scan counts all
     // 9 rows.
     let all = vec![product.get_record_range_all()];
-    let (count, selected) = analyze(0.5, IsolationLevel::Rc, all.clone());
+    let (count, selected) = analyze(0.5, 0, IsolationLevel::Rc, all.clone());
     assert_eq!(count, 2 * selected);
     let ranges = vec![
         product.get_record_range(1, 4),
         product.get_record_range(5, 10),
     ];
-    let (count, selected) = analyze(0.5, IsolationLevel::Rc, ranges);
+    let (count, selected) = analyze(0.5, 0, IsolationLevel::Rc, ranges);
     assert_eq!(count, 2 * selected);
     // The sample does not check locks, so a snapshot-isolation request scans.
-    assert_eq!(analyze(0.5, IsolationLevel::Si, all.clone()).0, 9);
+    assert_eq!(analyze(0.5, 0, IsolationLevel::Si, all.clone()).0, 9);
     // A spacing of 1 scans, and the scan selects all rows at this rate.
     assert_eq!(
-        analyze(1.0 - f64::EPSILON, IsolationLevel::Rc, all.clone()),
+        analyze(1.0 - f64::EPSILON, 0, IsolationLevel::Rc, all.clone()),
         (9, 9)
     );
     // The spacing saturates at u64::MAX, so no row is kept.
-    assert_eq!(analyze(f64::MIN_POSITIVE, IsolationLevel::Rc, all), (0, 0));
+    assert_eq!(
+        analyze(f64::MIN_POSITIVE, 0, IsolationLevel::Rc, all.clone()),
+        (0, 0)
+    );
+    // A request with a sample size scans, so it counts all rows although it
+    // selects none.
+    assert_eq!(
+        analyze(f64::MIN_POSITIVE, 1000, IsolationLevel::Rc, all),
+        (9, 0)
+    );
 }
 
 #[test]

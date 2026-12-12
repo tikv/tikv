@@ -49,8 +49,7 @@ pub(crate) struct RowSampleBuilder<S: Snapshot, F: KvFormat> {
     max_sample_size: usize,
     max_fm_sketch_size: usize,
     histogram_rate: f64,
-    /// Set for a block sample with the Bernoulli collector, see
-    /// `AnalyzeStorage::histogram_flags`.
+    /// Set for a block sample, see `AnalyzeStorage::histogram_flags`.
     histogram_flags: Option<Vec<bool>>,
     ndv_rate: Option<f64>,
     columns_info: Vec<tipb::ColumnInfo>,
@@ -85,8 +84,14 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
             None
         };
         let mut accumulated_storage_stats = Statistics::default();
+        // A request with a sample size (`WITH n SAMPLES`) is scanned. Its
+        // reservoir keeps each row that it reads at `n * spacing / rows`, so a
+        // sampled block of `b` rows holds `n * spacing * b / rows` samples on
+        // average. TiKV cannot lower the spacing for it, because it does not
+        // know the rows of the table, so values that follow the key order
+        // would give false TopN values, see `max_stratum_rows`.
         let sampled = match ndv_rate {
-            Some(rate) if enable_block_sampling => {
+            Some(rate) if enable_block_sampling && req.get_sample_size() == 0 => {
                 let mut sample = quota_limiter.new_sample(false);
                 let sampled = {
                     let _guard = sample.observe_cpu();
@@ -121,15 +126,10 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
         // TiDB sends `sample_rate <= ndv_rate`.
         let histogram_rate = req.get_sample_rate() / ndv_rate.unwrap_or(1.0);
         let max_sample_size = req.get_sample_size() as usize;
-        // Only the Bernoulli collector samples the histogram at a rate, see
-        // `new_collector`. The reservoir collector of a block sample still
-        // draws a weight per row. The flags are drawn before the executor
+        // A block sample has no sample size, so its collector is the Bernoulli
+        // one, see `new_collector`. The flags are drawn before the executor
         // takes the storage, while no row is served yet.
-        let histogram_flags = if max_sample_size == 0 {
-            storage.histogram_flags(histogram_rate)
-        } else {
-            None
-        };
+        let histogram_flags = storage.histogram_flags(histogram_rate);
         let mut table_scanner = BatchTableScanExecutor::new(
             storage,
             Arc::new(EvalConfig::default()),
