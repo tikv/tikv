@@ -628,9 +628,6 @@ where
     }
 
     async fn start_observe(&self, region: &Region) {
-        let Some(task) = self.find_task_by_region(region) else {
-            return;
-        };
         let handle = ObserveHandle::new();
         match self.is_available(region, &handle).await {
             Ok(false) => {
@@ -643,6 +640,12 @@ where
             }
             _ => {}
         }
+        // The endpoint can pause the task while is_available awaits region info.
+        // Check membership here so a stale subscription cannot block the
+        // initial scan on resume.
+        let Some(task) = self.find_task_by_region(region) else {
+            return;
+        };
         self.subs.add_pending_region(region);
         let res = self.try_start_observe(&task, region, handle.clone()).await;
         if let Err(err) = res {
