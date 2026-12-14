@@ -73,6 +73,8 @@ impl PtpClock {
         } else {
             let interval = cfg.ptp_sample_interval.0;
             let (stop, rx) = mpsc::channel();
+            // Keep sampling off the shared background pool. A backlog there can
+            // delay freeze detection while readers still use pre-freeze leases.
             let thread = thread::Builder::new()
                 .name("ptp-lease-monitor".into())
                 .spawn_wrapper(move || sampler.run(rx, interval))?;
