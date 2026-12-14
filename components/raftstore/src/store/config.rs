@@ -330,10 +330,14 @@ pub struct Config {
     #[online_config(hidden)]
     pub report_region_flow_interval: ReadableDuration,
 
-    /// Fence Classic leader leases using the node's Hyper-V PTP device.
+    /// Fence Classic leader leases using a PTP hardware clock.
     #[online_config(skip)]
     pub enable_ptp_lease_fence: bool,
 
+    /// Leave empty to try /dev/ptp and then /dev/ptp_hyperv.
+    #[doc(hidden)]
+    #[online_config(hidden)]
+    pub ptp_device_path: String,
     /// Clock-error budget reserved from the election floor. Also used to report
     /// sampling delays.
     #[doc(hidden)]
@@ -709,6 +713,7 @@ impl Default for Config {
             consistency_check_interval: ReadableDuration::secs(0),
             report_region_flow_interval: ReadableDuration::minutes(1),
             enable_ptp_lease_fence: false,
+            ptp_device_path: String::new(),
             ptp_lease_fence_threshold: ReadableDuration::millis(50),
             ptp_sample_interval: ReadableDuration::millis(1),
             raft_store_max_leader_lease: ReadableDuration::secs(9),
@@ -1691,8 +1696,11 @@ mod tests {
         let mut cfg = Config::new();
         let lease_ms = |cfg: &Config| cfg.raft_store_max_leader_lease().whole_milliseconds();
         assert!(!cfg.enable_ptp_lease_fence);
+        assert!(cfg.ptp_device_path.is_empty());
         assert_eq!(lease_ms(&cfg), 9000);
-        cfg.enable_ptp_lease_fence = true;
+        cfg = toml::from_str("enable-ptp-lease-fence = true\nptp-device-path = '/dev/ptp_test'")
+            .unwrap();
+        assert_eq!(cfg.ptp_device_path, "/dev/ptp_test");
         assert_eq!(lease_ms(&cfg), 8950);
         cfg.optimize_for(false);
         let validate =

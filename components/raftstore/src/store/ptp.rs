@@ -1,6 +1,6 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! Revoke Classic leader leases when the Azure Hyper-V clock gains time on
+//! Revoke Classic leader leases when the PTP clock gains time on
 //! the guest's monotonic raw clock or stops advancing.
 
 use std::{
@@ -25,9 +25,6 @@ use tikv_util::{
 
 use super::Config;
 
-const DEVICE: &str = "/dev/ptp_hyperv";
-const RETRY_INTERVAL: Duration = Duration::from_secs(1);
-
 // The raw clock measures uptime and fits into u64 nanoseconds.
 fn nanos(ts: Timespec) -> u64 {
     ts.sec as u64 * 1_000_000_000 + ts.nsec as u64
@@ -50,13 +47,17 @@ impl PtpClock {
         self.window().filter(|&since| nanos(sent) > since)
     }
 
-    // Only the sampler changes the quorum cutoff.
-    fn set_open(&self, open: bool) {
-        if self.window().is_some() != open {
-            let since = if open { nanos(monotonic_raw_now()) } else { 0 };
-            self.since.store(since, Ordering::Release);
-            info!("PTP leader lease admission changed"; "open" => open);
+    // Only the sampler writes the cutoff. Return whether admission changed.
+    fn set_open(&self, open: bool) -> bool {
+        if self.window().is_some() == open {
+            return false;
         }
+        let since = if open { nanos(monotonic_raw_now()) } else { 0 };
+        self.since.store(since, Ordering::Release);
+        if open {
+            info!("PTP leader lease admission opened");
+        }
+        true
     }
 
     pub(super) fn start(
@@ -72,12 +73,13 @@ impl PtpClock {
             warn!("using quorum reads because the PTP margin leaves no time for a local lease");
         } else {
             let interval = cfg.ptp_sample_interval.0;
+            let path = cfg.ptp_device_path.clone();
             let (stop, rx) = mpsc::channel();
             // Keep sampling off the shared background pool. A backlog there can
             // delay freeze detection while readers still use pre-freeze leases.
             let thread = thread::Builder::new()
                 .name("ptp-lease-monitor".into())
-                .spawn_wrapper(move || sampler.run(rx, interval))?;
+                .spawn_wrapper(move || sampler.run(rx, interval, &path))?;
             let guard = DeferContext::new(move || {
                 drop(stop);
                 let _ = thread.join();
@@ -144,15 +146,19 @@ impl Sampler {
             offsets.pop_front();
         }
         if let Some(previous) = self.last_ptp.replace(ptp) {
-            self.startup = false;
             // PTP was read between the RAW timestamps. Its current upper bound
             // and the lowest earlier bound give the largest possible gain.
-            let high = ptp - i128::from(before);
-            let stable = ptp > previous && high - offsets[0].1 < i128::from(self.threshold_ns);
-            self.clock.set_open(stable);
+            let gain = ptp - i128::from(before) - offsets[0].1;
+            let stable = ptp > previous && gain < i128::from(self.threshold_ns);
+            let changed = self.clock.set_open(stable);
             if !stable {
                 offsets.clear();
+                // The first comparison can detect an anomaly while still closed.
+                if changed || self.startup {
+                    log_clock_anomaly(ptp - previous, gain, self.threshold_ns);
+                }
             }
+            self.startup = false;
         }
         let low = ptp - i128::from(after);
         while offsets.back().is_some_and(|&(_, min)| min >= low) {
@@ -168,13 +174,14 @@ impl Sampler {
         fail::fail_point!("after_ptp_read_error");
     }
 
-    fn run(&mut self, stop: Receiver<()>, sample_interval: Duration) {
+    fn run(&mut self, stop: Receiver<()>, sample_interval: Duration, configured_path: &str) {
+        let mut path = configured_path;
         let mut device = None;
         let mut last_read = Some(nanos(monotonic_raw_now()));
         let mut delayed = false;
         loop {
             let before = nanos(monotonic_raw_now());
-            let delay = match read_ptp(&mut device) {
+            let delay = match read_ptp(&mut path, &mut device) {
                 Ok(ptp) => {
                     let after = nanos(monotonic_raw_now());
                     self.observe(before, ptp, after);
@@ -183,13 +190,14 @@ impl Sampler {
                     let interval_ns = after - previous.unwrap_or(before);
                     let late = interval_ns >= self.threshold_ns;
                     if late && !delayed {
-                        error!("Hyper-V PTP sampling delayed";
+                        error!("PTP sampling delayed";
+                            "path" => path,
                             "interval_ns" => interval_ns, "read_ns" => after - before,
                             "threshold_ns" => self.threshold_ns);
                     }
                     delayed = late;
                     if previous.is_none() {
-                        info!("resumed sampling Hyper-V PTP clock"; "path" => DEVICE);
+                        info!("resumed sampling PTP clock"; "path" => path);
                     }
                     sample_interval
                 }
@@ -197,11 +205,16 @@ impl Sampler {
                     self.on_read_error();
                     if last_read.take().is_some() {
                         delayed = false;
-                        error!("failed to sample Hyper-V PTP clock";
-                            "path" => DEVICE, "err" => %e);
+                        error!("failed to sample PTP clock"; "path" => path, "err" => %e);
                     }
                     device = None;
-                    RETRY_INTERVAL
+                    if self.last_ptp.is_none() {
+                        path = configured_path;
+                        Duration::from_secs(10)
+                    } else {
+                        // Retry the same clock promptly once we have a baseline.
+                        Duration::from_secs(1)
+                    }
                 }
             };
             if stop.recv_timeout(delay) != Err(mpsc::RecvTimeoutError::Timeout) {
@@ -212,7 +225,31 @@ impl Sampler {
     }
 }
 
-fn read_ptp(device: &mut Option<File>) -> io::Result<i128> {
+fn log_clock_anomaly(delta: i128, gain: i128, threshold_ns: u64) {
+    let reason = match delta {
+        0 => "clock_stalled",
+        ..0 => "clock_backward",
+        _ => "offset_exceeded",
+    };
+    warn!("PTP clock anomaly detected, fencing leader leases";
+        "reason" => reason,
+        "ptp_delta_ms" => delta as f64 / 1_000_000.0,
+        "offset_gain_ms" => gain as f64 / 1_000_000.0,
+        "threshold_ms" => threshold_ns as f64 / 1_000_000.0);
+}
+
+fn open_ptp(path: &mut &str, open: impl Fn(&str) -> io::Result<File>) -> io::Result<File> {
+    if path.is_empty() {
+        *path = "/dev/ptp";
+        match open(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => *path = "/dev/ptp_hyperv",
+            result => return result,
+        }
+    }
+    open(path)
+}
+
+fn read_ptp(path: &mut &str, device: &mut Option<File>) -> io::Result<i128> {
     fail::fail_point!("mock_ptp_offset_ns", |arg| {
         fail::fail_point!("delay_mock_ptp_read");
         if arg.as_deref() == Some("stalled") {
@@ -225,7 +262,7 @@ fn read_ptp(device: &mut Option<File>) -> io::Result<i128> {
     });
     let fd = match device {
         Some(fd) => fd,
-        None => device.insert(File::open(DEVICE)?),
+        None => device.insert(open_ptp(path, |p| File::open(p))?),
     };
     device_time(fd)
 }
@@ -260,6 +297,30 @@ mod tests {
     fn sample(sampler: &mut Sampler, offset: i128) {
         let raw = nanos(monotonic_raw_now());
         sampler.observe(raw, i128::from(raw) + offset, raw);
+    }
+
+    #[test]
+    fn test_ptp_device_selection() {
+        let mut path = "";
+        open_ptp(&mut path, |_| tempfile::tempfile()).unwrap();
+        assert_eq!(path, "/dev/ptp");
+
+        let missing = |_: &str| Err(io::ErrorKind::NotFound.into());
+        open_ptp(&mut path, missing).unwrap_err();
+        assert_eq!(path, "/dev/ptp");
+
+        path = "";
+        open_ptp(&mut path, |p| match p {
+            "/dev/ptp" => missing(p),
+            "/dev/ptp_hyperv" => tempfile::tempfile(),
+            _ => unreachable!(),
+        })
+        .unwrap();
+        assert_eq!(path, "/dev/ptp_hyperv");
+
+        path = "";
+        open_ptp(&mut path, |_| Err(io::ErrorKind::PermissionDenied.into())).unwrap_err();
+        assert_eq!(path, "/dev/ptp");
     }
 
     #[test]

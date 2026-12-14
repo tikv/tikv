@@ -1,7 +1,15 @@
 # PTP Lease Fencing
 
-With `raftstore.enable-ptp-lease-fence`, Classic raftstore uses Hyper-V PTP
-to detect time lost by the guest clock during a VM freeze.
+With `raftstore.enable-ptp-lease-fence`, Classic raftstore compares the guest
+clock with a Linux PTP clock to detect time lost during a VM freeze.
+The clock must track elapsed time during a freeze and support the configured
+sampling rate.
+
+By default, TiKV opens `/dev/ptp` and tries `/dev/ptp_hyperv` only if
+`/dev/ptp` is missing. Setting `raftstore.ptp-device-path` at startup
+overrides both paths. If discovery fails, TiKV retries every 10 s. After
+the first usable sample, TiKV retries the same path every second on errors
+to keep the offset history tied to one clock.
 
 ## Critical Invariants
 
@@ -11,7 +19,11 @@ to detect time lost by the guest clock during a VM freeze.
   would extend that window.
 - The sampler invalidates all leader leases on the Store if PTP stalls, moves
   backward, or gains at least `ptp-lease-fence-threshold` on
-  `CLOCK_MONOTONIC_RAW` within a lease window.
+  `CLOCK_MONOTONIC_RAW` within a lease window. It logs one WARN per incident
+  with `reason` set to `clock_stalled`, `clock_backward`, or `offset_exceeded`.
+  `ptp_delta_ms` measures the change since the last usable PTP sample.
+  `offset_gain_ms` is the upper bound on the gain over the lease window,
+  including sampling uncertainty.
 - A follower can count its first election tick immediately after a heartbeat.
   With the defaults, it can start an election after 9 s. The guest clock can
   lose nearly 50 ms without triggering the fence, so a 9 s lease could still

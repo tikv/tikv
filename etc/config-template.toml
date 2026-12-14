@@ -474,7 +474,8 @@
 # retry-max-count = -1
 
 [raftstore]
-## Compare /dev/ptp_hyperv with the guest monotonic clock on Azure Linux.
+## Compare the guest monotonic clock with a Linux PTP clock.
+## By default, TiKV tries /dev/ptp first and /dev/ptp_hyperv if /dev/ptp is missing.
 ## The local read lease is capped at the election timeout minus one Raft tick
 ## and a clock-error margin (50 ms by default).
 ## Device I/O errors alone leave Raft leases available. After a clock anomaly,
