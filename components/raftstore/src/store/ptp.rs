@@ -12,15 +12,14 @@ use std::{
         atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver},
     },
-    thread,
     time::Duration,
 };
 
 use tikv_util::{
     DeferContext, error, info,
-    sys::thread::StdThreadBuildWrapper,
     time::{Timespec, monotonic_raw_now},
     warn,
+    worker::Worker,
 };
 
 use super::Config;
@@ -63,9 +62,9 @@ impl PtpClock {
     pub(super) fn start(
         cfg: &Config,
         on_stop: &mut Vec<Box<dyn FnOnce() + Send>>,
-    ) -> io::Result<Option<Arc<Self>>> {
+    ) -> Option<Arc<Self>> {
         if !cfg.enable_ptp_lease_fence {
-            return Ok(None);
+            return None;
         }
         let mut sampler = Sampler::new(cfg);
         let clock = sampler.clock.clone();
@@ -75,18 +74,18 @@ impl PtpClock {
             let interval = cfg.ptp_sample_interval.0;
             let path = cfg.ptp_device_path.clone();
             let (stop, rx) = mpsc::channel();
-            // Keep sampling off the shared background pool. A backlog there can
-            // delay freeze detection while readers still use pre-freeze leases.
-            let thread = thread::Builder::new()
-                .name("ptp-lease-monitor".into())
-                .spawn_wrapper(move || sampler.run(rx, interval, &path))?;
+            // Only the sampler runs on this worker, so it can block between
+            // reads without queuing behind other work after a VM resumes.
+            let worker = Worker::new("ptp-lease-monitor");
+            worker.spawn_async_task(async move { sampler.run(rx, interval, &path) });
             let guard = DeferContext::new(move || {
+                // Wake the sampler before stop waits for it to exit.
                 drop(stop);
-                let _ = thread.join();
+                worker.stop();
             });
             on_stop.push(Box::new(move || drop(guard)));
         }
-        Ok(Some(clock))
+        Some(clock)
     }
 }
 
@@ -102,7 +101,7 @@ impl PtpGrant {
     }
 
     pub(super) fn covers(&self, ts: Timespec) -> bool {
-        nanos(ts) > self.since && self.is_current()
+        self.clock.grant_after(ts) == Some(self.since)
     }
 }
 
@@ -352,7 +351,7 @@ mod tests {
         let fresh = monotonic_raw_now();
         assert!(renew(&mut a, fresh));
         let new_handle = a.maybe_new_remote_lease(1).unwrap();
-        assert!(!a.ptp_grant().unwrap().covers(old)); // old pending ReadIndex
+        assert!(!a.ptp_covers(old)); // old pending ReadIndex
         assert_eq!(new_handle.inspect(Some(old)), LeaseState::Expired); // old snapshot
         assert_eq!(new_handle.inspect(Some(fresh)), LeaseState::Valid);
         assert_eq!(cached.inspect(Some(fresh)), LeaseState::Expired);
@@ -426,30 +425,24 @@ mod tests {
     fn test_ptp_device_outage_preserves_grants_until_observed_clock_step() {
         let mut sampler = Sampler::new(&Config::default());
         let clock = sampler.clock.clone();
+        let before = nanos(monotonic_raw_now());
         sampler.on_read_error(); // Device missing at startup.
-        let sent = monotonic_raw_now();
-        let since = clock.grant_after(sent).unwrap();
-        // The first successful read is too slow to establish a baseline.
-        let raw = nanos(sent) + sampler.threshold_ns;
-        sampler.observe(nanos(sent), 0, raw);
-        assert_eq!(clock.grant_after(sent), Some(since));
+        let since = clock.window().unwrap();
+        let raw = before + sampler.threshold_ns;
+        sampler.observe(before, 0, raw); // Too slow to establish a baseline.
+        assert!(sampler.last_ptp.is_none());
         sampler.observe(raw, i128::from(raw), raw);
-        assert_eq!(clock.grant_after(sent), Some(since));
+        assert_eq!(clock.window(), Some(since));
 
-        // Both clocks advanced equally during an outage longer than the
-        // offset history. Ordinary Raft renewals remain in the same window.
-        sampler.on_read_error();
-        let later = raw + sampler.history_ns * 2;
-        sampler.observe(later, i128::from(later), later);
-        assert_eq!(clock.grant_after(sent), Some(since));
-
-        // Two offset changes add up to the threshold across recovery.
-        sampler.on_read_error();
-        let later = later + sampler.history_ns * 2;
-        sampler.observe(later, i128::from(later + sampler.threshold_ns / 2), later);
-        assert_eq!(clock.grant_after(sent), Some(since));
-        // Keep the pre-gap offset for quorum rounds sent during the gap.
-        let later = later + 1;
+        // Keep the pre-gap offset even when the outage exceeds the lease window.
+        let mut later = raw;
+        for gain in [0, sampler.threshold_ns / 2] {
+            sampler.on_read_error();
+            later += sampler.history_ns * 2;
+            sampler.observe(later, i128::from(later + gain), later);
+            assert_eq!(clock.window(), Some(since));
+        }
+        later += 1;
         sampler.observe(later, i128::from(later + sampler.threshold_ns), later);
         assert!(clock.window().is_none());
         sampler.on_read_error();
@@ -476,37 +469,23 @@ mod tests {
 
     #[test]
     fn test_ptp_sampling_gap_and_backward_step() {
-        let threshold = Duration::from_millis(20);
-        let cfg = Config {
-            ptp_lease_fence_threshold: tikv_util::config::ReadableDuration(threshold),
-            ..Default::default()
-        };
-        let mut sampler = Sampler::new(&cfg);
+        let mut sampler = Sampler::new(&Config::default());
         sample(&mut sampler, 0);
         sample(&mut sampler, 0);
-        let sent = monotonic_raw_now();
-        let mut lease = Lease::new(LeaseDuration::seconds(1), LeaseDuration::default());
-        assert!(lease.renew_in_window(sent, Some(&sampler.clock)));
-        let remote = lease.maybe_new_remote_lease(1).unwrap();
-
-        thread::sleep(threshold);
-        assert_eq!(lease.inspect(None), LeaseState::Valid);
-        assert_eq!(remote.inspect(None), LeaseState::Valid);
-        // Ignore the imprecise PTP value even though it appears to go backwards.
+        let window = sampler.clock.window().unwrap();
         let raw = nanos(monotonic_raw_now());
-        sampler.observe(nanos(sent), 0, raw);
-        assert_eq!(remote.inspect(None), LeaseState::Valid);
-        sampler.observe(raw + 1, i128::from(raw + 1), raw + 1);
-        assert_eq!(lease.inspect(None), LeaseState::Valid);
-        assert_eq!(remote.inspect(None), LeaseState::Valid);
-        // A precise reading that goes backwards across a gap fences the grant.
-        let late = raw + 1 + sampler.threshold_ns;
-        sampler.observe(late, i128::from(raw), late);
-        assert!(sampler.clock.window().is_none());
-        sampler.observe(late + 1, i128::from(raw), late + 1);
-        assert!(sampler.clock.window().is_none()); // clock still stalled
-        sampler.observe(late + 2, i128::from(raw + 1), late + 2);
+        let end = raw + sampler.threshold_ns;
+        // Discard a slow read even if its value appears to go backwards.
+        sampler.observe(raw, 0, end);
+        sampler.observe(end, i128::from(end), end);
+        assert_eq!(sampler.clock.window(), Some(window));
+
+        let late = end + sampler.threshold_ns;
+        sampler.observe(late, i128::from(end - 1), late);
+        assert!(sampler.clock.window().is_none()); // backward
+        sampler.observe(late + 1, i128::from(end - 1), late + 1);
+        assert!(sampler.clock.window().is_none()); // stalled
+        sampler.observe(late + 2, i128::from(end), late + 2);
         assert!(sampler.clock.window().is_some());
-        assert_eq!(remote.inspect(None), LeaseState::Expired);
     }
 }

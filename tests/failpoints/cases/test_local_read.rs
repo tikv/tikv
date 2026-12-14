@@ -125,7 +125,12 @@ fn test_ptp_lease_quorum_fallback_and_recovery() {
         });
     };
     wait_route(&cluster, b"v", false);
-    assert!(!check_read(&cluster, Some(batch.clone()), b"v"));
+    let check_batch = |cluster: &test_raftstore::Cluster<_>, expected: &[u8]| {
+        fail::cfg("reading_from_leader", "panic").unwrap();
+        check_read(cluster, Some(batch.clone()), expected);
+        fail::remove("reading_from_leader");
+    };
+    check_batch(&cluster, b"v");
 
     let store_count = cluster.get_node_ids().len();
     let wait_for_samplers = |rx: &crossbeam::channel::Receiver<thread::ThreadId>| {
@@ -175,6 +180,6 @@ fn test_ptp_lease_quorum_fallback_and_recovery() {
     fail::cfg(point, "return(0)").unwrap();
     wait_route(&cluster, b"new", false);
     // Reuse the batch that cached the old value before the fence.
-    check_read(&cluster, Some(batch), b"new");
+    check_batch(&cluster, b"new");
     fail::remove(point);
 }

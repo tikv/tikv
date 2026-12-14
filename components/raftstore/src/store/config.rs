@@ -1723,9 +1723,7 @@ mod tests {
             assert_eq!(lease_ms(&cfg), expected_ms);
         }
         let mut hooks = Vec::new();
-        let clock = crate::store::ptp::PtpClock::start(&cfg, &mut hooks)
-            .unwrap()
-            .unwrap();
+        let clock = crate::store::ptp::PtpClock::start(&cfg, &mut hooks).unwrap();
         assert!(hooks.is_empty());
         assert!(
             clock

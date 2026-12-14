@@ -13,10 +13,11 @@ to keep the offset history tied to one clock.
 
 ## Critical Invariants
 
-- `store/ptp.rs` runs the sampler on a dedicated thread per Store. After a VM
-  resumes, readers may still use pre-freeze leases until the sampler detects
-  the freeze. Queuing the first sample behind other work in a shared pool
-  would extend that window.
+- `store/ptp.rs` runs the sampler on a dedicated single-threaded `Worker` per
+  Store. After a VM resumes, readers may use pre-freeze leases until the
+  sampler detects the freeze. Queuing behind other background tasks would
+  delay detection. On shutdown, the Store wakes the sampler before stopping
+  the worker.
 - The sampler invalidates all leader leases on the Store if PTP stalls, moves
   backward, or gains at least `ptp-lease-fence-threshold` on
   `CLOCK_MONOTONIC_RAW` within a lease window. It logs one WARN per incident

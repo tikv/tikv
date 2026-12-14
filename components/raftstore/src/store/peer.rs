@@ -4115,12 +4115,7 @@ where
                 let response =
                     self.handle_read(ctx, &req, false, Some(self.get_store().commit_index()));
                 // A monitor transition can race with snapshot acquisition on the peer thread.
-                if policy == RequestPolicy::ReadLocal
-                    && self
-                        .leader_lease
-                        .ptp_grant()
-                        .is_some_and(|g| !g.is_current())
-                {
+                if policy == RequestPolicy::ReadLocal && self.leader_lease.ptp_fenced() {
                     drop(response);
                     return self.read_index(ctx, req, err_resp, cb);
                 }
@@ -4440,11 +4435,7 @@ where
             let lease_state = self.inspect_lease();
             if can_amend_read::<Callback<EK::Snapshot>>(
                 self.pending_reads.back().filter(|read| {
-                    poll_ctx.ptp_clock.is_none()
-                        || self
-                            .leader_lease
-                            .ptp_grant()
-                            .is_some_and(|g| g.covers(read.propose_time))
+                    poll_ctx.ptp_clock.is_none() || self.leader_lease.ptp_covers(read.propose_time)
                 }),
                 &req,
                 lease_state,

@@ -2114,7 +2114,7 @@ impl<EK: KvEngine, ER: RaftEngine> RaftBatchSystem<EK, ER> {
             last_kv_sync_success_at_millis.clone(),
         )?;
 
-        let ptp_clock = PtpClock::start(&cfg.value(), &mut workers.on_stop_hooks)?;
+        let ptp_clock = PtpClock::start(&cfg.value(), &mut workers.on_stop_hooks);
         let mut builder = RaftPollerBuilder {
             ptp_clock,
             cfg,

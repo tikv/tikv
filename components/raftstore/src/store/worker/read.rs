@@ -1041,8 +1041,7 @@ where
         if delegate
             .leader_lease
             .as_ref()
-            .and_then(RemoteLease::ptp_grant)
-            .is_some_and(|g| !g.is_current())
+            .is_some_and(RemoteLease::ptp_fenced)
         {
             return None;
         }

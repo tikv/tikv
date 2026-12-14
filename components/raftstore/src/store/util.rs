@@ -571,8 +571,12 @@ impl Lease {
         true
     }
 
-    pub(super) fn ptp_grant(&self) -> Option<&PtpGrant> {
-        self.ptp_grant.as_ref()
+    pub(super) fn ptp_fenced(&self) -> bool {
+        self.ptp_grant.as_ref().is_some_and(|g| !g.is_current())
+    }
+
+    pub(super) fn ptp_covers(&self, ts: Timespec) -> bool {
+        self.ptp_grant.as_ref().is_some_and(|g| g.covers(ts))
     }
 
     /// Renew the lease to the bound.
@@ -614,7 +618,7 @@ impl Lease {
 
     /// Inspect the lease state for the ts or now.
     pub fn inspect(&self, ts: Option<Timespec>) -> LeaseState {
-        if self.ptp_grant.as_ref().is_some_and(|g| !g.is_current()) {
+        if self.ptp_fenced() {
             return LeaseState::Suspect;
         }
         match self.bound {
@@ -714,8 +718,8 @@ pub struct RemoteLease {
 }
 
 impl RemoteLease {
-    pub(super) fn ptp_grant(&self) -> Option<&PtpGrant> {
-        self.ptp_grant.as_ref()
+    pub(super) fn ptp_fenced(&self) -> bool {
+        self.ptp_grant.as_ref().is_some_and(|g| !g.is_current())
     }
 
     pub fn inspect(&self, ts: Option<Timespec>) -> LeaseState {
