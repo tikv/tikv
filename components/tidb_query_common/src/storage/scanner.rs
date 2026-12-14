@@ -1,12 +1,9 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    marker::PhantomData,
-    time::{Duration, Instant},
-};
+use std::{marker::PhantomData, time::Duration};
 
 use api_version::KvFormat;
-use tikv_util::{cooperative_safe_points_active, cooperative_scan_checkpoint};
+use tikv_util::time::Instant;
 use yatp::task::future::reschedule;
 
 use super::{OwnedKvPairEntry, Storage, range::*, ranges_iter::*};
@@ -39,7 +36,6 @@ pub struct RangesScanner<T, F> {
     working_range_begin_key: Vec<u8>,
     working_range_end_key: Vec<u8>,
     rescheduler: RescheduleChecker,
-    keys_since_checkpoint: usize,
 
     _phantom: PhantomData<F>,
 }
@@ -47,14 +43,14 @@ pub struct RangesScanner<T, F> {
 // TODO: maybe it's better to make it generic to avoid directly depending
 // on yatp's rescheduler.
 struct RescheduleChecker {
-    slice_start: Instant,
+    prev_start: Instant,
     prev_key_count: usize,
 }
 
 impl RescheduleChecker {
     fn new() -> Self {
         Self {
-            slice_start: Instant::now(),
+            prev_start: Instant::now(),
             prev_key_count: 0,
         }
     }
@@ -63,10 +59,10 @@ impl RescheduleChecker {
     async fn check_reschedule(&mut self, force_check: bool) {
         self.prev_key_count += 1;
         if (force_check || self.prev_key_count.is_multiple_of(CHECK_KEYS))
-            && self.slice_start.elapsed() > MAX_TIME_SLICE
+            && self.prev_start.saturating_elapsed() > MAX_TIME_SLICE
         {
             reschedule().await;
-            self.slice_start = Instant::now();
+            self.prev_start = Instant::now();
             self.prev_key_count = 0;
         }
     }
@@ -109,7 +105,6 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
             working_range_begin_key: Vec::with_capacity(KEY_BUFFER_CAPACITY),
             working_range_end_key: Vec::with_capacity(KEY_BUFFER_CAPACITY),
             rescheduler: RescheduleChecker::new(),
-            keys_since_checkpoint: 0,
             _phantom: PhantomData,
         }
     }
@@ -168,30 +163,19 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
             if self.is_scanned_range_aware && update_scanned_range {
                 self.update_scanned_range_from_scanned_row(&some_row);
             }
-            if some_row.is_some() {
-                if let Some(rows) = self.scanned_rows_per_range.last_mut() {
-                    *rows += 1;
-                }
-            } else {
-                self.ranges_iter.notify_drained();
-            }
-            if cooperative_safe_points_active() {
-                // Count completed storage operations, including empty ranges.
-                // A synchronous storage call itself cannot be preempted here.
-                self.keys_since_checkpoint += 1;
-                if self.keys_since_checkpoint >= CHECK_KEYS {
-                    self.keys_since_checkpoint = 0;
-                    cooperative_scan_checkpoint(&mut self.rescheduler.slice_start).await;
-                }
-            } else {
-                // Empty ranges consume the legacy scheduling budget too.
-                self.rescheduler.check_reschedule(force_check).await;
-            }
             if let Some(row) = some_row {
                 // Retrieved one row from point range or interval range.
+                if let Some(r) = self.scanned_rows_per_range.last_mut() {
+                    *r += 1;
+                }
+                self.rescheduler.check_reschedule(force_check).await;
                 let kv = F::make_kv_pair((row.key, row.value, row.commit_ts.map(|n| n.into())))
                     .map_err(|e| StorageError(anyhow::Error::from(e)))?;
                 return Ok(Some(kv));
+            } else {
+                // Empty ranges consume the scheduling budget too.
+                self.ranges_iter.notify_drained();
+                self.rescheduler.check_reschedule(force_check).await;
             }
         }
     }
@@ -350,99 +334,6 @@ mod tests {
     }
 
     #[test]
-    fn test_cooperative_checkpoint_counts_empty_ranges() {
-        use std::{
-            future::Future,
-            task::{Context, Poll},
-        };
-
-        use tikv_util::task_reschedule::PollRescheduleContextGuard;
-
-        let mut ranges: Vec<Range> = (0..CHECK_KEYS)
-            .map(|_| PointRange::from("missing").into())
-            .collect();
-        ranges.push(PointRange::from("foo").into());
-        let mut scanner = RangesScanner::<_, ApiV1>::new(RangesScannerOptions {
-            storage: create_storage(),
-            ranges,
-            scan_backward_in_range: false,
-            is_key_only: false,
-            is_scanned_range_aware: false,
-            load_commit_ts: false,
-        });
-        let mut next = Box::pin(scanner.next());
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        {
-            let _guard = PollRescheduleContextGuard::new(Instant::now(), Duration::ZERO);
-            assert!(next.as_mut().poll(&mut cx).is_pending());
-        }
-        {
-            let _guard = PollRescheduleContextGuard::new(Instant::now(), Duration::from_secs(60));
-            match next.as_mut().poll(&mut cx) {
-                Poll::Ready(Ok(Some(row))) => {
-                    assert_eq!(row, (b"foo".to_vec(), b"1".to_vec(), None));
-                }
-                other => panic!("unexpected scan result: {other:?}"),
-            }
-        }
-        drop(next);
-        assert_eq!(scanner.peek_scanned_rows_sum(), 1);
-        assert_eq!(scanner.scanned_rows_per_range.len(), CHECK_KEYS + 1);
-        assert!(block_on(scanner.next()).unwrap().is_none());
-    }
-
-    #[test]
-    fn test_cooperative_slice_follows_scanner_across_polls() {
-        use std::{
-            future::Future,
-            task::{Context, Poll},
-        };
-
-        use tikv_util::task_reschedule::PollRescheduleContextGuard;
-
-        let slice = Duration::from_secs(60);
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        for scanner_expired in [false, true] {
-            // Two checkpoints before the first row also exercise the reset
-            // after a yield.
-            let mut ranges = vec![Range::from(PointRange::from("missing")); 2 * CHECK_KEYS];
-            ranges.push(PointRange::from("foo").into());
-            let mut scanner = RangesScanner::<_, ApiV1>::new(RangesScannerOptions {
-                storage: create_storage(),
-                ranges,
-                scan_backward_in_range: false,
-                is_key_only: false,
-                is_scanned_range_aware: true,
-                load_commit_ts: false,
-            });
-            let now = Instant::now();
-            let old = now - 2 * slice;
-            let poll_start = if scanner_expired {
-                scanner.rescheduler.slice_start = old;
-                now
-            } else {
-                old
-            };
-            let mut next = Box::pin(scanner.next());
-            let first = {
-                let _guard = PollRescheduleContextGuard::new(poll_start, slice);
-                next.as_mut().poll(&mut cx)
-            };
-            let result = if scanner_expired {
-                assert!(first.is_pending());
-                let _guard = PollRescheduleContextGuard::new(Instant::now(), slice);
-                next.as_mut().poll(&mut cx)
-            } else {
-                first
-            };
-            match result {
-                Poll::Ready(Ok(Some(row))) => assert_eq!(row.0, b"foo"),
-                other => panic!("unexpected scan result: {other:?}"),
-            }
-        }
-    }
-
-    #[test]
     fn test_empty_ranges_yield() {
         use std::{future::Future, task::Context};
 
@@ -466,7 +357,7 @@ mod tests {
                     is_scanned_range_aware: true,
                     load_commit_ts: false,
                 });
-                scanner.rescheduler.slice_start = Instant::now() - Duration::from_millis(10);
+                scanner.rescheduler.prev_start = Instant::now() - Duration::from_millis(10);
                 {
                     let next = scanner.next();
                     pin_mut!(next);

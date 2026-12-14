@@ -675,7 +675,6 @@ mod tests {
         future::Future,
         pin::Pin,
         sync::{Barrier, atomic::AtomicUsize},
-        task::Poll,
         thread,
         time::Instant,
     };
@@ -721,7 +720,6 @@ mod tests {
                 cpu_refill_interval: DEFAULT_CPU_REFILL_INTERVAL,
                 slice_precharge: Duration::from_micros(500),
                 max_idle_service_lag,
-                max_time_slice: Duration::from_millis(1),
             },
         )
     }
@@ -1226,7 +1224,6 @@ mod tests {
                 cpu_refill_interval: DEFAULT_CPU_REFILL_INTERVAL,
                 slice_precharge: Duration::from_micros(500),
                 max_idle_service_lag: DEFAULT_MAX_IDLE_SERVICE_LAG,
-                max_time_slice: Duration::from_millis(1),
             },
         );
         let ctx = ResourceControlContext {
@@ -1599,31 +1596,46 @@ mod tests {
 
     #[test]
     fn short_inline_polls_cannot_bypass_cpu_gate() {
+        use yatp::task::future::reschedule;
+
         use crate::yatp_pool::{DefaultTicker, YatpPoolBuilder};
+
         let q = queue(&[10_000]);
-        let pool = YatpPoolBuilder::new(DefaultTicker::default()).build_fair_pool(q.clone());
+        let pool = YatpPoolBuilder::new(DefaultTicker::default())
+            .thread_count(1, 1, 1)
+            .build_fair_pool(q.clone());
         let permit = q.try_acquire(&TaskMetadata::default()).unwrap();
-        let cancel = permit.cancellation();
         let mut extras = Extras::multilevel_default();
         extras.set_metadata(permit.metadata(vec![]));
-        let polls = Arc::new(AtomicUsize::new(0));
-        let (q2, polls2) = (q.clone(), polls.clone());
+        let task_queue = q.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         pool.spawn(TaskCell::new(
-            permit.wrap(futures::future::poll_fn(move |cx| {
-                if polls2.fetch_add(1, Ordering::SeqCst) == 0 {
-                    q2.shared.cpu_budget.set_balance_ns(-1e15);
-                    tx.send(()).unwrap();
-                }
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            })),
+            permit.wrap(async move {
+                // A scanner yield with no competing work should repoll inline.
+                reschedule().await;
+                task_queue.shared.cpu_budget.set_balance_ns(-1e15);
+                tx.send(()).unwrap();
+                reschedule().await;
+                tx.send(()).unwrap();
+            }),
             extras,
         ));
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        thread::sleep(Duration::from_millis(30));
-        assert_eq!(polls.load(Ordering::SeqCst), 1);
-        cancel.cancel();
+        // The second inline poll must return the task to the queue on CPU debt.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let stats = q.snapshot();
+            if stats.queued == 1 && stats.active_dispatches == 0 {
+                break;
+            }
+            assert!(rx.try_recv().is_err(), "resumed with CPU debt");
+            assert!(Instant::now() < deadline, "task was not requeued");
+            thread::yield_now();
+        }
+        // Only the initial enqueue and the forced yield consumed a sequence.
+        assert_eq!(q.shared.scheduler.state.lock().unwrap().sequence, 2);
+        q.shared.cpu_budget.set_balance_ns(1e9);
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
         pool.shutdown();
         assert_eq!(q.snapshot().live_tasks, 0);
         assert_eq!(q.snapshot().reserved_vt, 0);

@@ -280,8 +280,8 @@ Group-fair read admission and accounting:
 - The internal scheduler task ID identifies one live task for lookup and
   cancellation. The reusable MLFQ history task ID tracks accumulated task time
   across priorities of the same group.
-- CPU ratio, per-RG base capacity, precharge, idle service lag, and time slice are startup
-  settings. Global capacity follows configured workers times tasks per worker;
+- CPU ratio, per-RG base capacity, precharge, and idle service lag are startup
+  settings. Global capacity follows configured workers times tasks per worker, and
   online changes update the queue shared by existing handles.
 - The atomic queued-nonempty hint is only for YATP preemption. Publish its
   final value under the scheduler lock after queue changes, without exposing
@@ -297,6 +297,8 @@ Group-fair read admission and accounting:
   released. External and asynchronous submissions retain the registry lookup.
 - CPU checkpoints combine consume and retry under one CPU lock, preserving
   both refill observations with fresh timestamps sampled inside that lock.
+  Settlement samples poll wall time for VT and metrics before taking the CPU
+  budget lock to debit the poll's remaining CPU time.
   CPU and scheduler locks remain unnested. ThreadTime boundaries, per-poll
   tail charges and inline-poll gates are unchanged; the pop fallback still
   accounts for internal tasks and cancellation before PollChargeGuard begins.

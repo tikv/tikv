@@ -128,7 +128,7 @@ High-risk contracts:
   metering tag detaches, preserving detailed TopSQL I/O attribution across
   cooperative yields. Background egress is charged once from the completed
   result's response bytes, independently of these per-poll observations.
-- `tikv_util::task_reschedule` supplies the poll wall-time slice;
+- `tikv_util::task_reschedule` supplies the 1 ms poll wall-time slice.
   `cooperative_checkpoint` also checks the shared read CPU budget. These are
   safe points between calls, not preemption inside a RocksDB/MVCC call. Raw KV
   and transaction-write loops are outside this checkpoint integration.
