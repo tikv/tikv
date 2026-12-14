@@ -73,6 +73,10 @@ impl RequestSemaphore {
         self.semaphore.clone()
     }
 
+    pub fn max_concurrency(&self) -> usize {
+        self.max_concurrency
+    }
+
     pub fn try_acquire_fast_path(&self) -> Option<FastPathGuard<'_>> {
         let mut in_flight = self.fast_path_in_flight.load(Ordering::Relaxed);
         while in_flight < self.max_concurrency && self.semaphore.available_permits() > 0 {

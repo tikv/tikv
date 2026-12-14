@@ -564,21 +564,24 @@ impl<E: Engine> Endpoint<E> {
 
         // Bound snapshot holders even when a burst arrives before any task has
         // used up its light-task allowance. Congested requests wait without a snapshot.
+        // Skip pre-admission when max_concurrency is 0 so light tasks keep the legacy
+        // ability to complete without acquiring a permit.
         let mut fast_path_guard = None;
-        let _pre_acquired_permit = if let Some(semaphore) = &semaphore {
-            fast_path_guard = semaphore.try_acquire_fast_path();
-            if fast_path_guard.is_none() {
-                Some(
-                    semaphore
+        let _pre_acquired_permit =
+            if let Some(semaphore) = semaphore.as_ref().filter(|s| s.max_concurrency() > 0) {
+                fast_path_guard = semaphore.try_acquire_fast_path();
+                if fast_path_guard.is_none() {
+                    let permit = semaphore
                         .acquire_permit_with_deadline(semaphore_group, tracker.req_ctx.deadline)
-                        .await?,
-                )
+                        .await?;
+                    tracker.on_pre_snapshot_suspend_finished();
+                    Some(permit)
+                } else {
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        };
+            };
         tracker.req_ctx.deadline.check()?;
 
         // Safety: spawning this function using a `FuturePool` ensures that a TLS engine
@@ -636,6 +639,7 @@ impl<E: Engine> Endpoint<E> {
                 UnaryOutputMode::PreserveMergeable => Ok(output),
             }
         };
+        let process_future = check_deadline(process_future, deadline);
         let process_future = track(process_future, tracker.as_mut());
         let process_future = if let Some(semaphore) = semaphore
             .as_ref()
@@ -651,14 +655,9 @@ impl<E: Engine> Endpoint<E> {
         } else {
             Either::Right(process_future)
         };
-        // The deadline checker must surround the limiter, and a timer must wake
-        // requests parked on its semaphore even if no permits become available.
-        let result = match async_timeout(
-            check_deadline(process_future, deadline),
-            deadline.remaining_duration(),
-        )
-        .await
-        {
+        // Keep the per-poll deadline check inside `track`, while using an outer
+        // timer to wake requests parked on the semaphore if no permits free up.
+        let result = match async_timeout(process_future, deadline.remaining_duration()).await {
             Ok(res) => res.map_err(Error::from).and_then(|res| res),
             Err(_) => Err(Error::DeadlineExceeded),
         };
@@ -2512,6 +2511,150 @@ mod tests {
             !response.get_batch_responses()[0]
                 .get_other_error()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_zero_max_concurrency_allows_light_unary_request() {
+        let config = Config {
+            end_point_max_concurrency: 0,
+            ..Default::default()
+        };
+        let (copr, _read_pool) = build_yatp_copr(config);
+        let shared = copr.request_semaphore(SemaphoreGroup::Shared).unwrap();
+        let slow_log_threshold = copr.slow_log_threshold;
+        let engine = TestEngineBuilder::new().build().unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            set_tls_engine(engine);
+            defer! {
+                unsafe { destroy_tls_engine::<RocksEngine>() }
+            }
+            let handler = Box::new(|_, _: &_| {
+                Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed())
+            });
+            let fut = Endpoint::<RocksEngine>::handle_unary_request_impl(
+                Some(shared),
+                SemaphoreGroup::Shared,
+                Box::new(Tracker::new(
+                    ReqContext::default_for_test(),
+                    ReqTag::test,
+                    slow_log_threshold,
+                    tikv_util::resource_control::DEFAULT_RESOURCE_GROUP_NAME.to_owned(),
+                )),
+                handler,
+                UnaryOutputMode::Materialize,
+                None,
+            );
+            tx.send(block_on(fut)).unwrap();
+        });
+
+        let output = rx.recv_timeout(Duration::from_secs(1)).unwrap().unwrap();
+        assert!(output.response.get_other_error().is_empty());
+    }
+
+    #[test]
+    fn test_pre_snapshot_semaphore_wait_and_deadline_expiry_during_handler_build() {
+        // 1. Pre-snapshot semaphore wait must be recorded as suspend wait, not snapshot
+        //    wait.
+        let config = Config {
+            end_point_max_concurrency: 1,
+            ..Default::default()
+        };
+        let (copr, _read_pool) = build_yatp_copr(config);
+        let shared = copr.request_semaphore(SemaphoreGroup::Shared).unwrap();
+        let held = block_on(shared.semaphore_arc().acquire_owned()).unwrap();
+        let slow_log_threshold = copr.slow_log_threshold;
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let engine_for_wait = engine.clone();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            set_tls_engine(engine_for_wait);
+            defer! {
+                unsafe { destroy_tls_engine::<RocksEngine>() }
+            }
+            let handler = Box::new(|_, _: &_| {
+                Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed())
+            });
+            let fut = Endpoint::<RocksEngine>::handle_unary_request_impl(
+                Some(shared),
+                SemaphoreGroup::Shared,
+                Box::new(Tracker::new(
+                    ReqContext::default_for_test(),
+                    ReqTag::test,
+                    slow_log_threshold,
+                    tikv_util::resource_control::DEFAULT_RESOURCE_GROUP_NAME.to_owned(),
+                )),
+                handler,
+                UnaryOutputMode::Materialize,
+                None,
+            );
+            tx.send(block_on(fut)).unwrap();
+        });
+
+        thread::sleep(Duration::from_millis(60));
+        drop(held);
+        let output = rx.recv_timeout(Duration::from_secs(1)).unwrap().unwrap();
+        let td_v2 = output.response.get_exec_details_v2().get_time_detail_v2();
+        assert!(
+            td_v2.get_process_suspend_wall_time_ns() >= Duration::from_millis(40).as_nanos() as u64,
+            "expected pre-snapshot semaphore wait in suspend time, got {:?}",
+            td_v2
+        );
+        let non_suspend_wait_ns = td_v2
+            .get_wait_wall_time_ns()
+            .saturating_sub(td_v2.get_process_suspend_wall_time_ns());
+        assert!(
+            non_suspend_wait_ns < Duration::from_millis(40).as_nanos() as u64,
+            "expected pre-snapshot semaphore wait excluded from snapshot wait, got {:?}",
+            td_v2
+        );
+
+        // 2. Expiring the deadline during handler construction must return an error
+        //    response cleanly without panicking in Tracker::get_exec_details().
+        let req_ctx = ReqContext::new(
+            Default::default(),
+            Vec::new(),
+            Duration::from_millis(30),
+            None,
+            None,
+            TimeStamp::max(),
+            None,
+            PerfLevel::EnableCount,
+            false,
+        );
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            set_tls_engine(engine);
+            defer! {
+                unsafe { destroy_tls_engine::<RocksEngine>() }
+            }
+            let handler = Box::new(|_, _: &_| {
+                thread::sleep(Duration::from_millis(60));
+                Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed())
+            });
+            let fut = Endpoint::<RocksEngine>::handle_unary_request_impl(
+                None,
+                SemaphoreGroup::Shared,
+                Box::new(Tracker::new(
+                    req_ctx,
+                    ReqTag::test,
+                    slow_log_threshold,
+                    tikv_util::resource_control::DEFAULT_RESOURCE_GROUP_NAME.to_owned(),
+                )),
+                handler,
+                UnaryOutputMode::Materialize,
+                None,
+            );
+            tx2.send(block_on(fut)).unwrap();
+        });
+        let output2 = rx2.recv_timeout(Duration::from_secs(1)).unwrap().unwrap();
+        assert!(
+            output2.response.get_region_error().has_server_is_busy(),
+            "expected deadline error response, got {:?}",
+            output2.response.get_region_error()
         );
     }
 
