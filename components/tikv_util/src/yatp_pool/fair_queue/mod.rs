@@ -327,8 +327,8 @@ impl TaskQueue<TaskCell> for FairQueue {
     }
 
     fn has_ready_task(&self) -> bool {
-        // Keep CPU-first lazy refill. A running task can occupy the last slot
-        // and must still be able to yield to queued work; only pop gates slots.
-        self.shared.cpu_budget.retry_at().is_none() && self.shared.scheduler.has_queued_task()
+        // Only a preemption hint. Dispatch checks both gates, and inline
+        // repolls check the budget again before running the future.
+        self.shared.scheduler.has_queued_task()
     }
 }

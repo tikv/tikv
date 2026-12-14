@@ -110,7 +110,7 @@ impl Dispatch {
         if !self.needs_settlement {
             return;
         }
-        // Stop the service clock before acquiring the shared CPU budget lock.
+        // Exclude shared CPU accounting from service charged to the group.
         let wall = self.wall_start.elapsed();
         self.charge_cpu();
         self.shared

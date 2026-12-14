@@ -1,31 +1,45 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
+
+use crossbeam::utils::CachePadded;
 
 /// Default minimum wall time between CPU budget refills.
 pub const DEFAULT_CPU_REFILL_INTERVAL: Duration = Duration::from_millis(10);
 /// Caps saved credit at rate × CPU_BURST_WINDOW and bounds the refill interval.
 pub const CPU_BURST_WINDOW: Duration = Duration::from_millis(100);
 
-/// Shared CPU accounting, independent of the scheduler's state lock.
-/// Refill, capping and consumption form one transaction on the shared balance.
+/// Only the mutex-protected bucket changes the balance. Readers can reuse the
+/// dispatch decision until a charge changes it or the next refill is due.
 pub(super) struct CpuBudget {
-    bucket: Mutex<CpuTokenBucket>,
+    // Keep frequent writes to the bucket off the readers' cache line.
+    bucket: CachePadded<Mutex<CpuTokenBucket>>,
+    origin: Instant,
+    gate: AtomicU64,
 }
+
+// The lower 63 bits hold the next refill time in nanoseconds from origin.
+const BLOCKED: u64 = 1 << 63;
 
 impl CpuBudget {
     pub(super) fn new(rate: f64, refill_interval: Duration) -> Self {
+        let bucket = CpuTokenBucket::new(rate, refill_interval);
+        let origin = bucket.last_refill;
         Self {
-            bucket: Mutex::new(CpuTokenBucket::new(rate, refill_interval)),
+            origin,
+            gate: AtomicU64::new(bucket.gate(origin)),
+            bucket: CachePadded::new(Mutex::new(bucket)),
         }
     }
 
     pub(super) fn retry_at(&self) -> Option<Instant> {
-        let mut bucket = self.bucket.lock().unwrap();
-        bucket.retry_at(Instant::now())
+        self.retry_at_with_clock(Instant::now)
     }
 
     pub(super) fn consume(&self, elapsed: Duration) {
@@ -36,11 +50,32 @@ impl CpuBudget {
         self.consume_and_retry_at_with_clock(elapsed, Instant::now)
     }
 
-    // Sample refill time only after acquiring the lock. Injectable clocks let
-    // tests cover refill boundaries without depending on thread scheduling.
-    fn consume_with_clock(&self, elapsed: Duration, now: impl FnOnce() -> Instant) {
+    fn retry_at_with_clock(&self, mut now: impl FnMut() -> Instant) -> Option<Instant> {
+        let gate = self.gate.load(Ordering::Acquire);
+        let next_ns = gate & !BLOCKED;
+        if now().saturating_duration_since(self.origin).as_nanos() < u128::from(next_ns) {
+            return (gate & BLOCKED != 0).then(|| self.origin + Duration::from_nanos(next_ns));
+        }
+        // Even an open gate expires. Sample again under the lock since another
+        // worker may have refilled or charged while we waited.
+        self.update(|bucket| bucket.retry_at(now()))
+    }
+
+    fn update<R>(&self, f: impl FnOnce(&mut CpuTokenBucket) -> R) -> R {
         let mut bucket = self.bucket.lock().unwrap();
-        bucket.consume(elapsed, now());
+        let last_refill = bucket.last_refill;
+        let was_blocked = bucket.is_blocked();
+        let result = f(&mut bucket);
+        // Publish before unlocking. Ordinary charges between refills leave
+        // the readers' cache line alone unless the balance crosses zero.
+        if bucket.last_refill != last_refill || bucket.is_blocked() != was_blocked {
+            self.gate.store(bucket.gate(self.origin), Ordering::Release);
+        }
+        result
+    }
+
+    fn consume_with_clock(&self, elapsed: Duration, now: impl FnOnce() -> Instant) {
+        self.update(|bucket| bucket.consume(elapsed, now()));
     }
 
     fn consume_and_retry_at_with_clock(
@@ -48,12 +83,11 @@ impl CpuBudget {
         elapsed: Duration,
         mut now: impl FnMut() -> Instant,
     ) -> Option<Instant> {
-        let mut bucket = self.bucket.lock().unwrap();
-        bucket.consume(elapsed, now());
-        // Keep the second refill and its fresh timestamp: crossing a refill
-        // boundary after consuming can cap the balance differently from
-        // refilling only once before consuming.
-        bucket.retry_at(now())
+        self.update(|bucket| {
+            bucket.consume(elapsed, now());
+            // Crossing a refill boundary after the charge can change the cap.
+            bucket.retry_at(now())
+        })
     }
 
     #[cfg(test)]
@@ -63,7 +97,7 @@ impl CpuBudget {
 
     #[cfg(test)]
     pub(super) fn set_balance_ns(&self, balance_ns: f64) {
-        self.bucket.lock().unwrap().balance_ns = balance_ns;
+        self.update(|bucket| bucket.balance_ns = balance_ns);
     }
 }
 
@@ -89,6 +123,17 @@ impl CpuTokenBucket {
         }
     }
 
+    fn is_blocked(&self) -> bool {
+        self.balance_ns <= 0.0
+    }
+
+    fn gate(&self, origin: Instant) -> u64 {
+        let next = self.last_refill.duration_since(origin) + self.refill_interval;
+        // Beyond the representable range (~292 years), always recheck under lock.
+        let ns = next.as_nanos().min(u128::from(!BLOCKED)) as u64;
+        if self.is_blocked() { ns | BLOCKED } else { ns }
+    }
+
     fn refill(&mut self, now: Instant) {
         let elapsed = now.saturating_duration_since(self.last_refill);
         if elapsed >= self.refill_interval {
@@ -102,7 +147,8 @@ impl CpuTokenBucket {
         self.refill(now);
         // Retry at the next refill opportunity. A large debt may need several
         // retries, and a zero balance still cannot admit another poll.
-        (self.balance_ns <= 0.0).then_some(self.last_refill + self.refill_interval)
+        self.is_blocked()
+            .then_some(self.last_refill + self.refill_interval)
     }
 
     fn consume(&mut self, elapsed: Duration, now: Instant) {
@@ -170,6 +216,67 @@ mod tests {
     }
 
     #[test]
+    fn gate_tracks_charges_and_recovery_between_refills() {
+        let interval = Duration::from_millis(2);
+        let budget = CpuBudget::new(1.0, interval);
+        let start = budget.origin;
+        let next = start + interval;
+        let cached_check = |at| {
+            budget.retry_at_with_clock(|| {
+                // The clock is only sampled once on the read path, outside the lock.
+                assert!(budget.bucket.try_lock().is_ok());
+                at
+            })
+        };
+        assert_eq!(cached_check(start), None);
+        budget.consume_with_clock(CPU_BURST_WINDOW, || start);
+        assert_eq!(cached_check(start), Some(next));
+        let retry = budget.consume_and_retry_at_with_clock(interval, || next);
+        assert_eq!(retry, Some(next + interval));
+        assert_eq!(cached_check(next), retry);
+        assert_eq!(budget.retry_at_with_clock(|| next + interval), None);
+        assert_eq!(cached_check(next + interval), None);
+        budget.set_balance_ns(-1.0);
+        assert_eq!(cached_check(next + interval), Some(next + interval * 2));
+        budget.set_balance_ns(1.0);
+        assert_eq!(cached_check(next + interval), None);
+    }
+
+    #[test]
+    fn open_gate_expires_and_refreshes_with_a_fresh_clock() {
+        let interval = Duration::from_millis(10);
+        let budget = CpuBudget::new(1.0, interval);
+        let due = budget.origin + interval;
+        let acquired = due + Duration::from_millis(1);
+        let mut samples = 0;
+        assert_eq!(
+            budget.retry_at_with_clock(|| {
+                samples += 1;
+                match samples {
+                    1 => due,
+                    2 => {
+                        assert!(matches!(
+                            budget.bucket.try_lock(),
+                            Err(TryLockError::WouldBlock)
+                        ));
+                        acquired
+                    }
+                    _ => panic!("unexpected clock read"),
+                }
+            }),
+            None
+        );
+        // A check on a full bucket still advances the refill clock. The next
+        // charge must not shift the deadline by another half interval.
+        let later = acquired + interval / 2;
+        budget.consume_with_clock(CPU_BURST_WINDOW, || later);
+        assert_eq!(
+            budget.retry_at_with_clock(|| later),
+            Some(acquired + interval)
+        );
+    }
+
+    #[test]
     fn consume_refills_before_charging_after_idle() {
         let budget = CpuBudget::new(2.0, DEFAULT_CPU_REFILL_INTERVAL);
         let start = budget.bucket.lock().unwrap().last_refill;
@@ -213,12 +320,13 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_charges_share_one_balance() {
+    fn concurrent_charges_share_one_refill() {
         const WORKERS: usize = 8;
         const CHARGES: usize = 1_000;
         let elapsed = Duration::from_micros(50);
         let budget = Arc::new(CpuBudget::new(2.0, DEFAULT_CPU_REFILL_INTERVAL));
-        let start = budget.bucket.lock().unwrap().last_refill;
+        budget.set_balance_ns(0.0);
+        let due = budget.origin + DEFAULT_CPU_REFILL_INTERVAL;
         let barrier = Arc::new(Barrier::new(WORKERS));
         let handles: Vec<_> = (0..WORKERS)
             .map(|worker| {
@@ -228,9 +336,9 @@ mod tests {
                     barrier.wait();
                     for _ in 0..CHARGES {
                         if worker % 2 == 0 {
-                            budget.consume_with_clock(elapsed, || start);
+                            budget.consume_with_clock(elapsed, || due);
                         } else {
-                            let _ = budget.consume_and_retry_at_with_clock(elapsed, || start);
+                            let _ = budget.consume_and_retry_at_with_clock(elapsed, || due);
                         }
                     }
                 })
@@ -240,13 +348,13 @@ mod tests {
             handle.join().unwrap();
         }
 
-        let mut bucket = budget.bucket.lock().unwrap();
-        let expected = 200_000_000.0 - (WORKERS * CHARGES) as f64 * elapsed.as_nanos() as f64;
-        assert_eq!(bucket.balance_ns, expected);
+        let refill = 2.0 * DEFAULT_CPU_REFILL_INTERVAL.as_nanos() as f64;
+        let expected = refill - (WORKERS * CHARGES) as f64 * elapsed.as_nanos() as f64;
+        assert_eq!(budget.balance_ns(), expected);
         assert_eq!(
-            bucket.retry_at(start),
-            Some(start + DEFAULT_CPU_REFILL_INTERVAL)
+            budget.retry_at_with_clock(|| due),
+            Some(due + DEFAULT_CPU_REFILL_INTERVAL)
         );
-        assert_eq!(bucket.last_refill, start);
+        assert_eq!(budget.bucket.lock().unwrap().last_refill, due);
     }
 }

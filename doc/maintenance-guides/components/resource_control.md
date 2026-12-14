@@ -168,7 +168,7 @@ in this order:
   task history stays with the resource group's `TaskLevelManager`.
 - `task.rs`: TaskRecord, permit, future slot and cancellation ownership.
 - `execution.rs`: TLS dispatch context, per-poll accounting and checkpoints.
-- `cpu_budget.rs`: the independently locked CPU bucket and retry decisions.
+- `cpu_budget.rs`: the mutex-protected CPU bucket and cached dispatch decision.
 
 `GroupState` and `State` are private to the scheduler. White-box
 scheduling and lifecycle regressions live in the inline `#[cfg(test)] mod tests`
@@ -176,8 +176,8 @@ at the end of `scheduler.rs`. This child module can inspect the ledger without
 exposing fields to production callers.
 The adapter passes a scheduling result to `execution::prepare_dispatch`; only execution
 owns the prepared/active TLS and initializes dispatch clocks. CPU tests use
-test-only balance helpers rather than exposing a bucket mutex guard. Keep
-the remaining `pub(super)` operations scoped to this fair-queue component;
+test-only helpers to keep the gate in sync with the balance. Keep the
+remaining `pub(super)` operations scoped to this fair-queue component and
 avoid adding field getters that merely duplicate shared internal records.
 
 Keep policy constants in their owning modules: priority bounds in `mod.rs`,
@@ -283,11 +283,12 @@ Group-fair read admission and accounting:
 - CPU ratio, per-RG base capacity, precharge, and idle service lag are startup
   settings. Global capacity follows configured workers times tasks per worker, and
   online changes update the queue shared by existing handles.
-- The atomic queued-nonempty hint is only for YATP preemption. Publish its
-  final value under the scheduler lock after queue changes, without exposing
-  the temporary empty state of a retirement transfer. `pop` and parking
-  validation still inspect locked state; a false hint cannot justify Empty.
-  `has_ready_task` keeps its CPU-first check and ignores the dispatch limit.
+- `has_ready_task` reads only the atomic queued-nonempty hint. It may request
+  preemption even when the CPU budget or dispatch slots are exhausted. Publish
+  the hint under the scheduler lock after queue changes, without exposing the
+  temporary empty state of a retirement transfer. While CPU limited, `pop` can
+  return a timed Pending on a positive hint. Always confirm Empty under the
+  lock, including during parking validation, to avoid an indefinite sleep.
   Derive empty/nonempty transitions from locked task locations, without an
   atomic read on each queue operation. The publication helpers assume one
   successful insertion/removal; reconsider their conditions for batch changes.
@@ -295,13 +296,15 @@ Group-fair read admission and accounting:
   scheduler ID and pool identity match. Release TLS borrows before touching
   wakers/history; the final locked enqueue still checks closed, cancelled and
   released. External and asynchronous submissions retain the registry lookup.
-- CPU checkpoints combine consume and retry under one CPU lock, preserving
-  both refill observations with fresh timestamps sampled inside that lock.
-  Settlement samples poll wall time for VT and metrics before taking the CPU
-  budget lock to debit the poll's remaining CPU time.
-  CPU and scheduler locks remain unnested. ThreadTime boundaries, per-poll
-  tail charges and inline-poll gates are unchanged; the pop fallback still
-  accounts for internal tasks and cancellation before PollChargeGuard begins.
+- The CPU mutex serializes refill, capping and charging. Before unlocking,
+  publish changes to the blocked flag and the next refill deadline together
+  in one `AtomicU64`. Both open and blocked decisions expire at that deadline.
+  Recheck with a fresh clock under the mutex on expiry. Keep both clock
+  observations around a checkpoint charge within the same critical section.
+  Sample poll wall time before debiting the remaining thread CPU time. Keep
+  CPU and scheduler locks unnested, the poll-entry check for inline repolls
+  that bypass `pop`, and fallback accounting for internal tasks and early
+  cancellation.
 
 Cancellation ownership lives in `tikv_util::yatp_pool::fair_queue`. The queue
 registry owns TaskRecords, permits weakly reference TaskRecords, and a TaskRecord weakly

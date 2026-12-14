@@ -537,16 +537,22 @@ impl Scheduler {
         default_policy: &Arc<GroupPolicy>,
         precharge: Duration,
     ) -> Selection {
-        let mut s = self.state.lock().unwrap();
-        let Some(&(Reverse(priority), _, group)) = s.ready.first() else {
-            return Selection::Empty;
-        };
         if let Some(retry_at) = retry_at {
+            // Workers can retry repeatedly while throttled. A stale positive
+            // hint costs one timed retry. Confirm emptiness under the lock
+            // since Empty allows YATP to park without a deadline.
+            if !self.has_queued_task() && self.state.lock().unwrap().ready.is_empty() {
+                return Selection::Empty;
+            }
             return Selection::Pending {
                 retry_at,
                 cpu_limited: true,
             };
         }
+        let mut s = self.state.lock().unwrap();
+        let Some(&(Reverse(priority), _, group)) = s.ready.first() else {
+            return Selection::Empty;
+        };
         if s.active_dispatches >= s.parallelism {
             return Selection::Pending {
                 retry_at: Instant::now() + PARALLELISM_RETRY_INTERVAL,
@@ -1113,8 +1119,9 @@ mod tests {
         q.push(high);
         q.shared.cpu_budget.set_balance_ns(-1e15);
         assert!(matches!(q.pop(), PopResult::Pending { .. }));
-        assert!(!q.has_ready_task());
+        assert!(q.has_ready_task());
         cancel.cancel();
+        assert!(!q.has_ready_task());
         assert_eq!(q.snapshot().queued, 0);
         assert_eq!(q.snapshot().live_tasks, 0);
         assert!(matches!(q.pop(), PopResult::Empty));
@@ -2018,7 +2025,7 @@ mod tests {
     }
 
     #[test]
-    fn ready_hint_tracks_pop_cancel_eviction_drain_and_cpu_gate() {
+    fn ready_hint_tracks_queue_even_when_cpu_limited() {
         let q = queue(&[10_000, 10_000]);
         q.set_max_tasks(1);
         assert!(!q.has_ready_task());
@@ -2034,8 +2041,8 @@ mod tests {
         q.push(high);
         assert!(q.has_ready_task());
         q.shared.cpu_budget.set_balance_ns(-1e15);
-        assert!(q.shared.scheduler.has_queued_task());
-        assert!(!q.has_ready_task());
+        // The preemption hint stays true, but dispatch still needs credit.
+        assert!(q.has_ready_task());
         assert!(matches!(q.pop(), PopResult::Pending { .. }));
         q.shared.cpu_budget.set_balance_ns(1e10);
         assert!(q.has_ready_task());
@@ -2058,6 +2065,22 @@ mod tests {
         assert!(!q.shared.scheduler.has_queued_task());
         assert!(!q.has_ready_task());
         assert_eq!(q.snapshot().live_tasks, 0);
+    }
+
+    #[test]
+    fn stale_empty_hint_cannot_hide_throttled_work() {
+        let q = queue(&[10_000]);
+        q.push(task(&q, 0, 1, None).0);
+        q.shared.cpu_budget.set_balance_ns(-1e15);
+        // Simulate a worker missing the nonempty publication. Returning Empty
+        // here would allow an indefinite park with a queued task.
+        q.shared
+            .scheduler
+            .queued_nonempty
+            .store(false, Ordering::Release);
+        assert!(matches!(q.pop(), PopResult::Pending { .. }));
+        q.drain();
+        assert!(matches!(q.pop(), PopResult::Empty));
     }
 
     #[test]
