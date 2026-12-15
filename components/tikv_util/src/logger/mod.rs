@@ -39,6 +39,14 @@ const TIMESTAMP_FORMAT: &str = "%Y/%m/%d %H:%M:%S%.3f %:z";
 
 static LOG_LEVEL: AtomicUsize = AtomicUsize::new(usize::MAX);
 
+fn should_emit_log(module: &str, disabled_targets: &[String]) -> bool {
+    if disabled_targets.is_empty() {
+        return true;
+    }
+    let root_module = module.split("::").next().unwrap();
+    disabled_targets.iter().all(|target| target != root_module)
+}
+
 pub fn init_log<D>(
     drain: D,
     level: Level,
@@ -59,24 +67,9 @@ where
         disabled_targets.extend(extra_modules.split(',').map(ToOwned::to_owned));
     }
 
-    let filter = move |record: &Record<'_>| {
-        if !disabled_targets.is_empty() {
-            // The format of the returned value from module() would like this:
-            // ```
-            //  raftstore::store::fsm::store
-            //  tikv_util
-            //  tikv_util::config::check_data_dir
-            //  raft::raft
-            //  grpcio::log_util
-            //  ...
-            // ```
-            // Here get the highest level module name to check.
-            let module = record.module().split("::").next().unwrap();
-            disabled_targets.iter().all(|target| target != module)
-        } else {
-            true
-        }
-    };
+    // The module name looks like `raftstore::store::fsm::store` or
+    // `grpcio::log_util`. Filtering uses its highest-level component.
+    let filter = move |record: &Record<'_>| should_emit_log(record.module(), &disabled_targets);
 
     fn build_log_drain<I>(
         drain: I,
@@ -747,6 +740,25 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             self.0.lock().unwrap().flush()
         }
+    }
+
+    #[test]
+    fn test_filter_logs_by_disabled_root_module() {
+        let disabled_targets = vec!["azure_core".to_owned()];
+        for module in [
+            "azure_core",
+            "azure_core::policies::transport",
+            "azure_core::policies::retry_policies::retry_policy",
+        ] {
+            assert!(should_emit_log(module, &[]));
+            assert!(!should_emit_log(module, &disabled_targets));
+        }
+        assert!(should_emit_log("azure_core_extra", &disabled_targets));
+        assert!(should_emit_log("azure_storage::clients", &disabled_targets));
+        assert!(!should_emit_log(
+            "azure_storage::clients",
+            &["azure_storage".to_owned()],
+        ));
     }
 
     fn log_format_cases(logger: slog::Logger) {

@@ -6,7 +6,7 @@ use std::{
     cmp::{self, Ord, Ordering as CmpOrdering},
     collections::{
         BTreeMap,
-        Bound::{Excluded, Included, Unbounded},
+        Bound::{Excluded, Unbounded},
     },
     mem,
     ops::{Deref, DerefMut},
@@ -306,6 +306,32 @@ impl StoreMeta {
             busy_apply_peers: HashSet::default(),
             completed_apply_peers_count: Some(0),
         }
+    }
+
+    /// Release a completed source's dependency on a target snapshot.
+    pub(super) fn remove_destroyed_region_from_snapshot(
+        &mut self,
+        region_id: u64,
+        merged_by_target: bool,
+    ) -> Option<u64> {
+        let need_atomic = *self.destroyed_region_for_snap.get(&region_id)?;
+        let target_region_id = *self.targets_map.get(&region_id).unwrap();
+        let sources = self.atomic_snap_regions.get_mut(&target_region_id).unwrap();
+        let is_ready = *sources.get(&region_id).unwrap();
+        if need_atomic {
+            // Step1 can be queued behind the independent cleanup completion.
+            // A false readiness flag guarantees the target has not included
+            // this source in its snapshot's destroy_regions. Once ready, the
+            // source must finish through the atomic snapshot protocol instead.
+            assert!(
+                !merged_by_target && !is_ready,
+                "[region {}] should destroy with target region atomically",
+                region_id,
+            );
+        }
+        sources.remove(&region_id);
+        self.destroyed_region_for_snap.remove(&region_id);
+        Some(target_region_id)
     }
 
     #[inline]
@@ -733,6 +759,9 @@ where
 
     pub process_stat: Option<ProcessStat>,
     pub extra_message_full_log_limiter: ExtraMessageFullLogLimiter,
+
+    /// Attributes proposals to noisy groups. `None` without resource control.
+    pub resource_manager: Option<Arc<ResourceGroupManager>>,
 }
 
 impl<EK, ER, T> PollContext<EK, ER, T>
@@ -781,17 +810,42 @@ where
         if self.cfg.allow_unsafe_vote_after_start {
             return None;
         }
-        let deadline = TiInstant::Monotonic(self.unsafe_vote_deadline?);
-        let current_time =
-            TiInstant::Monotonic(*self.current_time.get_or_insert_with(monotonic_raw_now));
-        let remain_duration = deadline.saturating_duration_since(current_time);
-        if remain_duration > Duration::ZERO {
-            Some(remain_duration)
-        } else {
-            self.unsafe_vote_deadline.take();
-            None
+        take_unsafe_vote_remain(&mut self.unsafe_vote_deadline, || {
+            *self.current_time.get_or_insert_with(monotonic_raw_now)
+        })
+    }
+}
+
+/// Returns the remaining unsafe-vote period, or `None` once the deadline has
+/// passed.
+///
+/// The deadline is one election timeout after the node starts, so it normally
+/// passes while the store is running. That is not a backward jump of the
+/// monotonic clock, and must not be reported as one:
+/// `saturating_duration_since` logs an error whenever its receiver is earlier
+/// than its argument.
+///
+/// Both `deadline` and `now` come from `monotonic_raw_now()`
+/// (`CLOCK_MONOTONIC_RAW`), so compare `Timespec` directly rather than wrapping
+/// them in `TiInstant::Monotonic`. `now` is evaluated lazily only while a
+/// deadline is still set so callers avoid reading the clock or populating a
+/// cached batch timestamp after the window has expired.
+pub fn take_unsafe_vote_remain(
+    deadline: &mut Option<Timespec>,
+    now: impl FnOnce() -> Timespec,
+) -> Option<Duration> {
+    let current_deadline = (*deadline)?;
+    let current_time = now();
+    if current_deadline > current_time {
+        if let Some(remain) = Duration::try_from(current_deadline - current_time)
+            .ok()
+            .filter(|remain| !remain.is_zero())
+        {
+            return Some(remain);
         }
     }
+    *deadline = None;
+    None
 }
 
 impl<EK, ER, T: Transport> PollContext<EK, ER, T>
@@ -1112,6 +1166,8 @@ pub struct RaftPoller<EK: KvEngine + 'static, ER: RaftEngine + 'static, T: 'stat
     trace_event: TraceEvent,
     last_flush_time: TiInstant,
     need_flush_events: bool,
+    /// This poller's pool. Without it a demoted FSM reschedules forever.
+    priority: Priority,
 
     // previous metrics count
     previous_append: u64,
@@ -1228,6 +1284,24 @@ impl<EK: KvEngine, ER: RaftEngine, T: Transport> PollHandler<PeerFsm<EK, ER>, St
             |_| unreachable!()
         );
 
+        // Test hook: park *only* on the round whose pending Raft tick is about to start
+        // an election, so a test can let a follower campaign on its own timer and still
+        // control which messages that single round handles together.
+        fail_point!(
+            "pause_before_collect_peer_msg_on_election",
+            (self.poll_ctx.store_id() == 2 || self.poll_ctx.store_id() == 3)
+                && peer.region_id() == 1
+                && peer.peer.raft_group.raft.state == StateRole::Follower
+                && peer.peer.raft_group.raft.election_elapsed + 1
+                    >= peer.peer.raft_group.raft.randomized_election_timeout(),
+            |_| panic!("should not use return")
+        );
+
+        peer.refresh_noisy_priority(
+            self.poll_ctx.resource_manager.as_ref(),
+            self.poll_ctx.cfg.enable_noisy_tenant_demotion,
+        );
+
         while self.peer_msg_buf.len() < self.messages_per_tick {
             match peer.receiver.try_recv() {
                 // TODO: we may need a way to optimize the message copy.
@@ -1249,6 +1323,15 @@ impl<EK: KvEngine, ER: RaftEngine, T: Transport> PollHandler<PeerFsm<EK, ER>, St
                     handle_result = HandleResult::stop_at(0, false);
                     break;
                 }
+            }
+        }
+
+        if !self.peer_msg_buf.is_empty() {
+            // Thread-local and auto-flushed, like the other per-poller counters.
+            let msgs = self.peer_msg_buf.len() as u64;
+            match self.priority {
+                Priority::Normal => STORE_POOL_MSGS.normal.inc_by(msgs),
+                Priority::Low => STORE_POOL_MSGS.low.inc_by(msgs),
             }
         }
 
@@ -1404,6 +1487,10 @@ impl<EK: KvEngine, ER: RaftEngine, T: Transport> PollHandler<PeerFsm<EK, ER>, St
             }
         }
     }
+
+    fn get_priority(&self) -> Priority {
+        self.priority
+    }
 }
 
 pub struct RaftPollerBuilder<EK: KvEngine, ER: RaftEngine, T> {
@@ -1437,6 +1524,7 @@ pub struct RaftPollerBuilder<EK: KvEngine, ER: RaftEngine, T> {
     // raft and kv respectively.
     pub(crate) last_raft_append_success_at_millis: Arc<AtomicU64>,
     pub(crate) last_kv_sync_success_at_millis: Arc<AtomicU64>,
+    resource_manager: Option<Arc<ResourceGroupManager>>,
 }
 
 impl<EK: KvEngine, ER: RaftEngine, T> RaftPollerBuilder<EK, ER, T> {
@@ -1631,7 +1719,7 @@ where
 {
     type Handler = RaftPoller<EK, ER, T>;
 
-    fn build(&mut self, _: Priority) -> RaftPoller<EK, ER, T> {
+    fn build(&mut self, priority: Priority) -> RaftPoller<EK, ER, T> {
         let sync_write_worker = if self.write_senders.is_empty() {
             let (_, rx) = unbounded(None);
             Some(WriteWorker::new(
@@ -1705,6 +1793,7 @@ where
             gc_safe_point: self.gc_safe_point.clone(),
             process_stat: None,
             extra_message_full_log_limiter: ExtraMessageFullLogLimiter::default(),
+            resource_manager: self.resource_manager.clone(),
         };
         ctx.update_ticks_timeout();
         let tag = format!("[store {}]", ctx.store.get_id());
@@ -1722,6 +1811,7 @@ where
             previous_append: 0,
             previous_message: 0,
             previous_snapshot: 0,
+            priority,
         }
     }
 }
@@ -1762,6 +1852,7 @@ where
             gc_safe_point: self.gc_safe_point.clone(),
             last_raft_append_success_at_millis: self.last_raft_append_success_at_millis.clone(),
             last_kv_sync_success_at_millis: self.last_kv_sync_success_at_millis.clone(),
+            resource_manager: self.resource_manager.clone(),
         }
     }
 }
@@ -1799,6 +1890,7 @@ pub struct RaftBatchSystem<EK: KvEngine, ER: RaftEngine> {
     workers: Option<Workers<EK>>,
     store_writers: StoreWriters<EK, ER>,
     node_start_time: Timespec, // monotonic_raw_now
+    resource_manager: Option<Arc<ResourceGroupManager>>,
 }
 
 impl<EK: KvEngine, ER: RaftEngine> RaftBatchSystem<EK, ER> {
@@ -2046,6 +2138,7 @@ impl<EK: KvEngine, ER: RaftEngine> RaftBatchSystem<EK, ER> {
             last_kv_sync_success_at_millis,
             node_start_time: self.node_start_time,
             gc_safe_point,
+            resource_manager: self.resource_manager.clone(),
         };
         let region_peers = builder.init()?;
         self.start_system::<T, C>(
@@ -2112,6 +2205,9 @@ impl<EK: KvEngine, ER: RaftEngine> RaftBatchSystem<EK, ER> {
 
         let tag = format!("{}-{}", RAFTSTORE_THREAD, store.get_id());
         let coprocessor_host = builder.coprocessor_host.clone();
+        // The nice value is per thread, so it has to be set by every raftstore
+        // poller itself rather than by the thread starting the system.
+        self.system.set_thread_priority(sys_util::HIGH_PRI);
         self.system.spawn(tag, builder);
         let mut mailboxes = Vec::with_capacity(region_peers.len());
         let mut address = Vec::with_capacity(region_peers.len());
@@ -2178,9 +2274,6 @@ impl<EK: KvEngine, ER: RaftEngine> RaftBatchSystem<EK, ER> {
         );
         assert!(workers.pd_worker.start(pd_runner));
 
-        if let Err(e) = sys_util::thread::set_priority(sys_util::HIGH_PRI) {
-            warn!("set thread priority for raftstore failed"; "error" => ?e);
-        }
         self.workers = Some(workers);
         Ok(())
     }
@@ -2250,6 +2343,7 @@ pub fn create_raft_batch_system<EK: KvEngine, ER: RaftEngine>(
                 .map(|m| m.derive_controller(STORE_WRITER_THREAD.to_owned(), false)),
         ),
         node_start_time: monotonic_raw_now(),
+        resource_manager: resource_manager.clone(),
     };
     (raft_router, system)
 }
@@ -3415,18 +3509,13 @@ impl<EK: KvEngine, ER: RaftEngine, T: Transport> StoreFsmDelegate<'_, EK, ER, T>
     }
 
     fn clear_region_size_in_range(&mut self, start_key: &[u8], end_key: &[u8]) {
-        let start_key = data_key(start_key);
-        let end_key = data_end_key(end_key);
-
         let mut regions = vec![];
         {
             let meta = self.ctx.store_meta.lock().unwrap();
-            for (_, region_id) in meta
-                .region_ranges
-                .range((Excluded(start_key), Included(end_key)))
-            {
-                regions.push(*region_id);
-            }
+            // Include the Region containing `end_key`. Its boundaries may have
+            // changed since the caller looked up the range, e.g. by a merge, so
+            // it can extend past `end_key` while still covering changed data.
+            meta.search_region(start_key, end_key, |region| regions.push(region.get_id()));
         }
         for region_id in regions {
             let _ = self.ctx.router.send(
@@ -3637,13 +3726,212 @@ impl<EK: KvEngine, ER: RaftEngine, T: Transport> StoreFsmDelegate<'_, EK, ER, T>
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, time::Duration};
+    use std::{
+        collections::BTreeMap,
+        sync::{Arc, Mutex, MutexGuard},
+        thread::ThreadId,
+        time::Duration,
+    };
 
     use engine_rocks::{RangeOffsets, RangeProperties, RocksCompactedEvent};
     use engine_traits::CompactedEvent;
     use kvproto::raft_serverpb::ExtraMessageType;
+    use tikv_util::time::{Instant as TiInstant, Timespec};
 
-    use super::ExtraMessageFullLogLimiter;
+    use super::{ExtraMessageFullLogLimiter, StoreMeta, take_unsafe_vote_remain};
+
+    static GLOBAL_LOG_CAPTURE_LOCK: Mutex<()> = Mutex::new(());
+
+    struct ThreadLogCapture {
+        thread_id: ThreadId,
+        records: Arc<Mutex<Vec<(slog::Level, String)>>>,
+        prev: Arc<slog::Logger>,
+    }
+
+    impl slog::Drain for ThreadLogCapture {
+        type Ok = ();
+        type Err = slog::Never;
+
+        fn log(
+            &self,
+            record: &slog::Record<'_>,
+            values: &slog::OwnedKVList,
+        ) -> std::result::Result<Self::Ok, Self::Err> {
+            if std::thread::current().id() == self.thread_id {
+                self.records
+                    .lock()
+                    .unwrap()
+                    .push((record.level(), record.msg().to_string()));
+                return Ok(());
+            }
+            slog::Drain::log(&*self.prev, record, values)
+        }
+    }
+
+    struct GlobalLogCaptureGuard {
+        _lock: MutexGuard<'static, ()>,
+        prev: Arc<slog::Logger>,
+        records: Arc<Mutex<Vec<(slog::Level, String)>>>,
+    }
+
+    impl GlobalLogCaptureGuard {
+        fn new() -> Self {
+            let _lock = GLOBAL_LOG_CAPTURE_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = slog_global::get_global();
+            let records = Arc::new(Mutex::new(Vec::new()));
+            let drain = ThreadLogCapture {
+                thread_id: std::thread::current().id(),
+                records: Arc::clone(&records),
+                prev: Arc::clone(&prev),
+            };
+            slog_global::set_global(slog::Logger::root(drain, slog::o!()));
+            Self {
+                _lock,
+                prev,
+                records,
+            }
+        }
+
+        fn take_records(&self) -> Vec<(slog::Level, String)> {
+            std::mem::take(&mut *self.records.lock().unwrap())
+        }
+    }
+
+    impl Drop for GlobalLogCaptureGuard {
+        fn drop(&mut self) {
+            slog_global::set_global((*self.prev).clone());
+        }
+    }
+
+    fn ts(sec: i64) -> Timespec {
+        Timespec::new(sec, 0)
+    }
+
+    #[test]
+    fn test_unsafe_vote_deadline_in_the_past_is_not_a_clock_jump() {
+        let capture = GlobalLogCaptureGuard::new();
+
+        // Guard that this capture observes the error emitted by the old
+        // saturating_duration_since path, so reverting to it fails this test.
+        let _ =
+            TiInstant::Monotonic(ts(100)).saturating_duration_since(TiInstant::Monotonic(ts(110)));
+        let old_records = capture.take_records();
+        assert!(
+            old_records.iter().any(|(level, msg)| {
+                *level == slog::Level::Error && msg.contains("monotonic time jumped back")
+            }),
+            "expected capture to observe monotonic clock jump error, got: {old_records:?}"
+        );
+
+        let mut deadline = Some(ts(100));
+        assert_eq!(take_unsafe_vote_remain(&mut deadline, || ts(110)), None);
+        assert_eq!(deadline, None);
+        let records = capture.take_records();
+        assert!(
+            records.is_empty(),
+            "expired unsafe-vote deadline must not log errors, got: {records:?}"
+        );
+    }
+
+    #[test]
+    fn test_unsafe_vote_deadline_counts_down_and_then_expires() {
+        let mut deadline = Some(Timespec::new(100, 500_000_000));
+        assert_eq!(
+            take_unsafe_vote_remain(&mut deadline, || Timespec::new(99, 750_000_000)),
+            Some(Duration::from_millis(750))
+        );
+        assert_eq!(deadline, Some(Timespec::new(100, 500_000_000)));
+        assert_eq!(
+            take_unsafe_vote_remain(&mut deadline, || Timespec::new(100, 500_000_000)),
+            None
+        );
+        assert_eq!(deadline, None);
+
+        // Once expired, subsequent checks must not read the clock or populate
+        // a per-batch cached timestamp.
+        let mut current_time = None;
+        let mut clock_reads = 0;
+        assert_eq!(
+            take_unsafe_vote_remain(&mut deadline, || {
+                clock_reads += 1;
+                *current_time.get_or_insert_with(|| ts(110))
+            }),
+            None
+        );
+        assert_eq!(clock_reads, 0);
+        assert_eq!(current_time, None);
+    }
+
+    #[test]
+    fn test_unsafe_vote_deadline_absent_does_not_read_clock() {
+        let mut deadline = None;
+        let mut current_time = None;
+        let mut clock_reads = 0;
+        assert_eq!(
+            take_unsafe_vote_remain(&mut deadline, || {
+                clock_reads += 1;
+                *current_time.get_or_insert_with(|| ts(110))
+            }),
+            None
+        );
+        assert_eq!(deadline, None);
+        assert_eq!(clock_reads, 0);
+        assert_eq!(current_time, None);
+    }
+
+    fn snapshot_source_meta(is_ready: bool) -> StoreMeta {
+        let mut meta = StoreMeta::new(0);
+        meta.targets_map.insert(1, 2);
+        meta.destroyed_region_for_snap.insert(1, true);
+        meta.atomic_snap_regions
+            .entry(2)
+            .or_default()
+            .insert(1, is_ready);
+        meta
+    }
+
+    #[test]
+    fn test_remove_destroyed_region_from_snapshot() {
+        let mut meta = snapshot_source_meta(false);
+        // Another source can already be ready for atomic destruction. Removing
+        // the independently destroyed source must preserve that dependency.
+        meta.atomic_snap_regions
+            .get_mut(&2)
+            .unwrap()
+            .insert(3, true);
+        assert_eq!(
+            meta.remove_destroyed_region_from_snapshot(1, false),
+            Some(2)
+        );
+        assert!(!meta.destroyed_region_for_snap.contains_key(&1));
+        assert_eq!(meta.atomic_snap_regions[&2].len(), 1);
+        assert_eq!(meta.atomic_snap_regions[&2].get(&3), Some(&true));
+        assert_eq!(meta.remove_destroyed_region_from_snapshot(1, false), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "should destroy with target region atomically")]
+    fn test_remove_destroyed_region_from_snapshot_rejects_ready_source() {
+        let mut meta = snapshot_source_meta(true);
+        meta.remove_destroyed_region_from_snapshot(1, false);
+    }
+
+    #[test]
+    #[should_panic(expected = "should destroy with target region atomically")]
+    fn test_remove_destroyed_region_from_snapshot_rejects_atomic_cleanup() {
+        let mut meta = snapshot_source_meta(false);
+        meta.remove_destroyed_region_from_snapshot(1, true);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_remove_destroyed_region_from_snapshot_requires_source_dependency() {
+        let mut meta = snapshot_source_meta(false);
+        meta.atomic_snap_regions.get_mut(&2).unwrap().remove(&1);
+        meta.remove_destroyed_region_from_snapshot(1, false);
+    }
 
     #[test]
     fn test_extra_message_full_log_limiter() {

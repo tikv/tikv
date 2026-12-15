@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use batch_system::{BasicMailbox, Fsm, FsmType};
+use batch_system::{BasicMailbox, Fsm, FsmType, Priority};
 use collections::{HashMap, HashSet};
 use engine_traits::{
     CF_LOCK, CF_RAFT, Engines, KvEngine, RaftEngine, RaftLogBatch, SstMetaInfo, WriteBatchExt,
@@ -53,6 +53,7 @@ use raft::{
     StateRole,
     eraftpb::{self, ConfChangeType, MessageType},
 };
+use resource_control::ResourceGroupManager;
 use smallvec::SmallVec;
 use strum::{EnumCount, VariantNames};
 use tikv_alloc::trace::TraceEvent;
@@ -176,6 +177,17 @@ fn validate_split_region_for_source(
 }
 
 static SNAP_GEN_PRECHECK_RESPONSE_LOG_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Hands out a process-local unique ID for every `PeerFsm`.
+///
+/// The ID identifies the FSM instance rather than the peer. It is needed to
+/// tell apart two FSM instances that share the same region ID and peer ID,
+/// which happens when a split replaces an uninitialized peer with a newly
+/// created FSM. The value is never persisted and is reset on restart, so it
+/// must not be compared across processes.
+///
+/// `Relaxed` ordering is sufficient because the counter only has to hand out
+/// distinct values; it does not synchronize any other memory.
+static NEXT_PEER_FSM_ID: AtomicU64 = AtomicU64::new(1);
 
 pub const MAX_PROPOSAL_SIZE_RATIO: f64 = 0.4;
 
@@ -207,6 +219,14 @@ where
     ER: RaftEngine,
 {
     pub peer: Peer<EK, ER>,
+    /// Unique ID of this FSM instance, assigned from `NEXT_PEER_FSM_ID` at
+    /// creation.
+    ///
+    /// It identifies the FSM instance rather than the peer: after a split
+    /// replaces an uninitialized peer, the new FSM keeps the same region ID
+    /// and peer ID but gets a different `uid`, so stale messages and async
+    /// destroy completions cannot be applied to it.
+    uid: u64,
     /// A registry for all scheduled ticks. This can avoid scheduling ticks
     /// twice accidentally.
     tick_registry: [bool; PeerTick::VARIANT_COUNT],
@@ -238,12 +258,25 @@ where
 
     trace: PeerMemoryTrace,
 
-    /// Destroy is delayed because of some unpersisted readies in Peer.
-    /// Should call `destroy_peer` again after persisting all readies.
+    /// Destroy is waiting for persisted readies or flushed log GC. Resume it
+    /// when the corresponding completion message arrives.
     delayed_destroy: Option<DelayDestroy>,
+    /// Metadata cleanup has started. This FSM must not schedule another cleanup
+    /// while waiting for completion, even if split replaces it in the router.
+    destroy_scheduled: bool,
     /// Before actually destroying a peer, ensure all log gc tasks are finished,
     /// so we can start destroying without seeking.
     logs_gc_flushed: bool,
+
+    /// Poller pool for this FSM. `Low` when the region holds any noisy table.
+    /// Cached; the other `noisy_*` fields are the cache key.
+    noisy_priority: Priority,
+    noisy_priority_gen: u64,
+    noisy_enabled: bool,
+    /// Region epoch version, which split and merge bump, and the table ids
+    /// the region spans as of that version.
+    noisy_region_version: Option<u64>,
+    noisy_region_tables: Option<(i64, i64)>,
 }
 
 pub struct BatchRaftCmdRequestBuilder<E>
@@ -347,6 +380,7 @@ where
         Ok((
             tx,
             Box::new(PeerFsm {
+                uid: NEXT_PEER_FSM_ID.fetch_add(1, Ordering::Relaxed),
                 peer: Peer::new(
                     store_id,
                     cfg,
@@ -359,6 +393,11 @@ where
                     None,
                     raft_metrics,
                 )?,
+                noisy_priority: Priority::Normal,
+                noisy_priority_gen: 0,
+                noisy_enabled: false,
+                noisy_region_version: None,
+                noisy_region_tables: None,
                 tick_registry: [false; PeerTick::VARIANT_COUNT],
                 missing_ticks: 0,
                 hibernate_state: HibernateState::ordered(),
@@ -372,6 +411,7 @@ where
                 batch_req_builder: BatchRaftCmdRequestBuilder::new(),
                 trace: PeerMemoryTrace::default(),
                 delayed_destroy: None,
+                destroy_scheduled: false,
                 logs_gc_flushed: false,
             }),
         ))
@@ -409,6 +449,7 @@ where
         Ok((
             tx,
             Box::new(PeerFsm {
+                uid: NEXT_PEER_FSM_ID.fetch_add(1, Ordering::Relaxed),
                 peer: Peer::new(
                     store_id,
                     cfg,
@@ -421,6 +462,11 @@ where
                     Some(create_by_peer),
                     raft_metrics,
                 )?,
+                noisy_priority: Priority::Normal,
+                noisy_priority_gen: 0,
+                noisy_enabled: false,
+                noisy_region_version: None,
+                noisy_region_tables: None,
                 tick_registry: [false; PeerTick::VARIANT_COUNT],
                 missing_ticks: 0,
                 hibernate_state: HibernateState::ordered(),
@@ -434,6 +480,7 @@ where
                 batch_req_builder: BatchRaftCmdRequestBuilder::new(),
                 trace: PeerMemoryTrace::default(),
                 delayed_destroy: None,
+                destroy_scheduled: false,
                 logs_gc_flushed: false,
             }),
         ))
@@ -717,6 +764,69 @@ where
         Self: Sized,
     {
         self.mailbox.take()
+    }
+
+    /// Called on every send, so keep it a field read.
+    #[inline]
+    fn get_priority(&self) -> Priority {
+        self.noisy_priority
+    }
+}
+
+impl<EK, ER> PeerFsm<EK, ER>
+where
+    EK: KvEngine,
+    ER: RaftEngine,
+{
+    /// Re-reads this region's demotion verdict if its cache key changed.
+    /// Called once per poll round.
+    #[inline]
+    pub fn refresh_noisy_priority(
+        &mut self,
+        mgr: Option<&Arc<ResourceGroupManager>>,
+        enabled: bool,
+    ) {
+        let Some(mgr) = mgr else {
+            return;
+        };
+        let region = self.peer.region();
+        let version = Some(region.get_region_epoch().get_version());
+        let generation = mgr.noisy_tables_gen();
+        if self.noisy_priority_gen == generation
+            && self.noisy_region_version == version
+            && self.noisy_enabled == enabled
+        {
+            return;
+        }
+        // An uninitialized peer has no keys yet, so its range would cover
+        // every table and any mark would demote it. Its snapshot flow stays
+        // on the normal pool; the verdict is re-evaluated once it has a range,
+        // because applying the snapshot bumps the region version.
+        let initialized = self.peer.is_initialized();
+        // Decoded only when split or merge moved the region's bounds.
+        if self.noisy_region_version != version {
+            self.noisy_region_tables = util::region_table_range(region);
+            self.noisy_region_version = version;
+        }
+        // Evaluated even when disabled, so turning it off promotes regions back.
+        let next = match self.noisy_region_tables {
+            Some((first, last))
+                if enabled && initialized && mgr.any_noisy_table_in(first, last) =>
+            {
+                Priority::Low
+            }
+            _ => Priority::Normal,
+        };
+        self.noisy_priority_gen = generation;
+        self.noisy_enabled = enabled;
+        // Counted per transition, so idle demoted regions still show up.
+        if next != self.noisy_priority {
+            match next {
+                Priority::Low => NOISY_REGION_TO_LOW.inc(),
+                Priority::Normal => NOISY_REGION_TO_NORMAL.inc(),
+            }
+            self.noisy_priority = next;
+        }
     }
 }
 
@@ -1799,19 +1909,20 @@ where
             SignificantMsg::CheckPendingAdmin(ch) => self.on_check_pending_admin(ch),
             SignificantMsg::ReadyToDestroyPeer {
                 to_peer_id,
+                to_fsm_id,
                 merged_by_target,
                 clear_stat,
             } => {
-                if to_peer_id != self.fsm.peer_id() {
-                    // Ignore redundant or stale messages from an outdated peer for the same region.
-                    // This handles the corner case where a stale peer is being removed
-                    // asynchronously while a new peer for the region is added.
-                    // If the async cleanup thread returns a delayed message
-                    // aimed to the removed peer, skip it to avoid acting on stale state.
-                    // This is a corner case after introducing `async destroy peer` by PR#18805.
+                if to_peer_id != self.fsm.peer_id() || to_fsm_id != self.fsm.uid {
+                    // Split can replace an uninitialized FSM without changing
+                    // its Region or peer ID. Completion belongs to the FSM that
+                    // scheduled cleanup, even if another FSM now has those IDs.
                     info!("delayed destroy peer message";
                         "old_peer_id" => to_peer_id,
-                        "peer_id" => self.fsm.peer_id());
+                        "peer_id" => self.fsm.peer_id(),
+                        "old_fsm_id" => to_fsm_id,
+                        "fsm_id" => self.fsm.uid);
+                    fail_point!("on_stale_destroy_peer_completion");
                     return;
                 }
                 self.on_ready_destroy_peer(merged_by_target, clear_stat);
@@ -4175,6 +4286,9 @@ where
     }
 
     fn handle_destroy_peer(&mut self, job: DestroyPeerJob) -> bool {
+        if self.fsm.peer.pending_remove == Some(PendingRemoveReason::ReadyToDestroy) {
+            return self.fsm.destroy_scheduled;
+        }
         // The initialized flag implicitly means whether apply fsm exists or not.
         if job.initialized {
             // Destroy the apply fsm first, wait for the reply msg from apply fsm
@@ -4217,6 +4331,13 @@ where
             self.fsm.logs_gc_flushed = true;
         }
         if !self.fsm.logs_gc_flushed {
+            if self
+                .fsm
+                .delayed_destroy
+                .is_some_and(|delay| delay.reason == DelayReason::UnFlushLogGc)
+            {
+                return Some(DelayReason::UnFlushLogGc);
+            }
             let start_index = self.fsm.peer.last_compacted_idx;
             let mut end_index = start_index;
             if end_index == 0 {
@@ -4277,6 +4398,9 @@ where
     }
 
     fn on_raft_log_gc_flushed(&mut self) {
+        if self.fsm.destroy_scheduled {
+            return;
+        }
         self.fsm.logs_gc_flushed = true;
         let delay = match self.fsm.delayed_destroy {
             Some(delay) => delay,
@@ -4286,7 +4410,17 @@ where
     }
 
     fn destroy_peer(&mut self, merged_by_target: bool) -> bool {
-        self.ctx.coprocessor_host.on_destroy_peer(self.region());
+        if self.fsm.destroy_scheduled {
+            return true;
+        }
+        // Keep the original data-cleanup decision across delayed retries.
+        let merged_by_target = self
+            .fsm
+            .delayed_destroy
+            .map_or(merged_by_target, |delay| delay.merged_by_target);
+        if self.fsm.peer.pending_remove != Some(PendingRemoveReason::ReadyToDestroy) {
+            self.ctx.coprocessor_host.on_destroy_peer(self.region());
+        }
         fail_point!("destroy_peer");
         // Mark itself `PendingRemoveReason::ReadyToDestroy` to represent that this peer
         // is ready to be removed.
@@ -4303,17 +4437,12 @@ where
                 .delayed_destroy
                 .is_some_and(|delay| delay.reason == reason)
             {
-                panic!(
-                    "{} destroy peer twice with same delay reason, original {:?}, now {}",
-                    self.fsm.peer.tag, self.fsm.delayed_destroy, merged_by_target
-                );
+                return false;
             }
             self.fsm.delayed_destroy = Some(DelayDestroy {
                 merged_by_target,
                 reason,
             });
-            // TODO: The destroy process can also be asynchronous as snapshot process,
-            // if so, all write db operations are removed in store thread.
             info!(
                 "delays destroy";
                 "region_id" => self.fsm.region_id(),
@@ -4368,6 +4497,9 @@ where
             );
             return false;
         }
+
+        self.fsm.destroy_scheduled = true;
+        self.fsm.delayed_destroy = None;
 
         info!(
             "starts destroy";
@@ -4428,6 +4560,7 @@ where
         let clear_stat = self.fsm.peer.destroy(
             &self.ctx.engines,
             merged_by_target,
+            self.fsm.uid,
             self.ctx.store_meta.clone(),
             self.ctx.pending_create_peers.clone(),
         );
@@ -4461,6 +4594,27 @@ where
         let region_id = self.region_id();
         let is_peer_initialized = self.fsm.peer.is_initialized();
         let mut meta = self.ctx.store_meta.lock().unwrap();
+        // The `uid` check in `handle_msgs` only proves the completion targets
+        // this FSM instance; it cannot tell whether the FSM is still the owner
+        // here, because the parent FSM installs a replacement on another
+        // poller thread. Re-check the actual mailbox under StoreMeta, which
+        // also serializes replacement, so "check + close/remove" is atomic
+        // w.r.t. it.
+        let is_current_fsm = self.fsm.mailbox.as_ref().is_some_and(|own_mailbox| {
+            self.ctx
+                .router
+                .mailbox(region_id)
+                .is_some_and(|current| current.is_same_fsm(own_mailbox))
+        });
+        if !is_current_fsm {
+            self.fsm.stop();
+            info!("skip finalizing replaced peer";
+                "region_id" => region_id,
+                "peer_id" => self.fsm.peer_id(),
+                "fsm_id" => self.fsm.uid);
+            fail_point!("on_stale_destroy_peer_completion");
+            return true;
+        }
         // Some places use `force_send().unwrap()` if the StoreMeta lock is held.
         // So in here, it's necessary to held the StoreMeta lock when closing the
         // router.
@@ -4481,28 +4635,16 @@ where
             panic!("{} meta corruption detected", self.fsm.peer.tag)
         }
 
-        // Clear merge related structures.
-        if let Some(&need_atomic) = meta.destroyed_region_for_snap.get(&region_id) {
-            if need_atomic {
-                panic!(
-                    "{} should destroy with target region atomically",
-                    self.fsm.peer.tag
-                );
-            } else {
-                // Remove itself from atomic_snap_regions as it has cleaned both
-                // data and metadata.
-                let target_region_id = *meta.targets_map.get(&region_id).unwrap();
-                meta.atomic_snap_regions
-                    .get_mut(&target_region_id)
-                    .unwrap()
-                    .remove(&region_id);
-                meta.destroyed_region_for_snap.remove(&region_id);
-                info!("peer has destroyed, clean up for incoming overlapped snapshot";
-                    "region_id" => region_id,
-                    "peer_id" => self.fsm.peer_id(),
-                    "target_region_id" => target_region_id,
-                );
-            }
+        // Reconcile with snapshot registration under the same StoreMeta lock.
+        // Completion may precede Step1, which would otherwise clear need_atomic.
+        if let Some(target_region_id) =
+            meta.remove_destroyed_region_from_snapshot(region_id, merged_by_target)
+        {
+            info!("peer has destroyed, clean up for incoming overlapped snapshot";
+                "region_id" => region_id,
+                "peer_id" => self.fsm.peer_id(),
+                "target_region_id" => target_region_id,
+            );
         }
 
         meta.pending_merge_targets.remove(&region_id);
@@ -5334,6 +5476,9 @@ where
         }
 
         self.fsm.peer.pending_merge_state = Some(state);
+        if self.fsm.peer.pending_remove == Some(PendingRemoveReason::ReadyToDestroy) {
+            return;
+        }
         let state = self.fsm.peer.pending_merge_state.as_ref().unwrap();
 
         if let Some(ref catch_up_logs) = self.fsm.peer.catch_up_logs {
@@ -5356,6 +5501,9 @@ where
     }
 
     fn on_catch_up_logs_for_merge(&mut self, mut catch_up_logs: CatchUpLogs) {
+        if self.fsm.peer.pending_remove == Some(PendingRemoveReason::ReadyToDestroy) {
+            return;
+        }
         let region_id = self.fsm.region_id();
         assert_eq!(region_id, catch_up_logs.merge.get_source().get_id());
 
@@ -5559,6 +5707,21 @@ where
         target: metapb::Peer,
         result: MergeResultKind,
     ) {
+        // Cleanup may still be running on the region worker. Late merge messages
+        // must not replace ReadyToDestroy or start another destruction.
+        if self.fsm.peer.pending_remove == Some(PendingRemoveReason::ReadyToDestroy) {
+            if let MergeResultKind::FromTargetSnapshotStep1 = result {
+                let mut meta = self.ctx.store_meta.lock().unwrap();
+                if let Some(need_atomic) = meta.destroyed_region_for_snap.get_mut(&self.region_id())
+                {
+                    // This source is already being cleaned independently. The target
+                    // must wait for that cleanup; on_ready_destroy_peer will remove
+                    // it from atomic_snap_regions when cleanup finishes.
+                    *need_atomic = false;
+                }
+            }
+            return;
+        }
         let exists = self.fsm.peer.pending_merge_state.as_ref().is_none_or(|s| {
             s.get_target()
                 .get_peers()
@@ -5751,11 +5914,7 @@ where
         assert_eq!(prev, Some(prev_region));
         drop(meta);
 
-        self.fsm.peer.read_progress.update_leader_info(
-            self.fsm.peer.leader_id(),
-            self.fsm.peer.term(),
-            &region,
-        );
+        self.fsm.peer.read_progress.update_region(&region);
 
         for r in &persist_res.destroy_regions {
             if let Err(e) = self.ctx.router.force_send(
@@ -7846,7 +8005,7 @@ mod tests {
         atomic::{AtomicBool, Ordering},
     };
 
-    use engine_test::kv::KvTestEngine;
+    use engine_test::{kv::KvTestEngine, raft::RaftTestEngine};
     use kvproto::raft_cmdpb::{
         AdminRequest, CmdType, PutRequest, RaftCmdRequest, RaftCmdResponse, Request, Response,
         StatusRequest,
@@ -8111,5 +8270,249 @@ mod tests {
         let size = req2.compute_size();
         builder.add(RaftCommand::new(req2, Callback::None), size);
         assert!(builder.duplicate_put_on_lock_cf_detected);
+    }
+
+    /// The encoded `t{table_id}` boundary a region split on that table has.
+    fn table_boundary(table_id: i64) -> Vec<u8> {
+        use tikv_util::codec::number::NumberEncoder;
+        let mut raw = tidb_query_datatype::codec::table::TABLE_PREFIX.to_vec();
+        raw.encode_i64(table_id).unwrap();
+        txn_types::Key::from_raw(&raw).into_encoded()
+    }
+
+    /// Moves the region to `[start, end)`, bumping the epoch as split and
+    /// merge do.
+    fn move_region(fsm: &mut PeerFsm<KvTestEngine, RaftTestEngine>, start: Vec<u8>, end: Vec<u8>) {
+        let mut region = fsm.peer.region().clone();
+        region.set_start_key(start);
+        region.set_end_key(end);
+        let version = region.get_region_epoch().get_version();
+        region.mut_region_epoch().set_version(version + 1);
+        fsm.peer.mut_store().set_region(region);
+    }
+
+    /// A peer for `region_id`, holding exactly `table_id`.
+    fn test_peer_fsm(
+        region_id: u64,
+        table_id: i64,
+    ) -> (
+        tempfile::TempDir,
+        Box<PeerFsm<KvTestEngine, RaftTestEngine>>,
+    ) {
+        let dir = tempfile::Builder::new()
+            .prefix("noisy-priority")
+            .tempdir()
+            .unwrap();
+        let engines = engine_test::new_temp_engine(&dir);
+        let (region_scheduler, _region_rx) = tikv_util::worker::dummy_scheduler();
+        let (fetch_scheduler, _fetch_rx) = tikv_util::worker::dummy_scheduler();
+
+        let store_id = 1;
+        let mut region = metapb::Region::default();
+        region.set_id(region_id);
+        region.set_start_key(table_boundary(table_id));
+        region.set_end_key(table_boundary(table_id + 1));
+        region.mut_region_epoch().set_version(1);
+        let mut peer = metapb::Peer::default();
+        peer.set_id(10 + region_id);
+        peer.set_store_id(store_id);
+        region.mut_peers().push(peer);
+
+        let (_tx, fsm) = PeerFsm::create(
+            store_id,
+            &Config::default(),
+            region_scheduler,
+            fetch_scheduler,
+            engines,
+            &region,
+            false,
+            &RaftMetrics::new(true),
+        )
+        .unwrap();
+        (dir, fsm)
+    }
+
+    #[test]
+    fn test_a_regions_table_being_marked_moves_it_to_the_low_priority_pool_and_back() {
+        let manager = Arc::new(ResourceGroupManager::default());
+        let (_dir, mut fsm) = test_peer_fsm(7, 100);
+
+        // Every region starts on the normal pool.
+        assert_eq!(fsm.get_priority(), Priority::Normal);
+        fsm.refresh_noisy_priority(Some(&manager), true);
+        assert_eq!(fsm.get_priority(), Priority::Normal);
+
+        manager.mark_noisy_table_for_test(100);
+        manager.publish_noisy_tables_for_test(true);
+        fsm.refresh_noisy_priority(Some(&manager), true);
+        assert_eq!(
+            fsm.get_priority(),
+            Priority::Low,
+            "a region of a blamed table must be routed to the low-priority pollers"
+        );
+
+        // Releasing it must send it back.
+        manager.publish_noisy_tables_for_test(false);
+        fsm.refresh_noisy_priority(Some(&manager), true);
+        assert_eq!(fsm.get_priority(), Priority::Normal);
+    }
+
+    #[test]
+    fn test_demotion_disabled_leaves_a_marked_table_on_the_normal_pool() {
+        let manager = Arc::new(ResourceGroupManager::default());
+        let (_dir, mut fsm) = test_peer_fsm(7, 100);
+
+        manager.mark_noisy_table_for_test(100);
+        manager.publish_noisy_tables_for_test(true);
+
+        fsm.refresh_noisy_priority(Some(&manager), false);
+        assert_eq!(
+            fsm.get_priority(),
+            Priority::Normal,
+            "the flag gates the pool selection, not just the marking"
+        );
+
+        // The generation alone cannot see a flag flip.
+        fsm.refresh_noisy_priority(Some(&manager), true);
+        assert_eq!(fsm.get_priority(), Priority::Low);
+        fsm.refresh_noisy_priority(Some(&manager), false);
+        assert_eq!(
+            fsm.get_priority(),
+            Priority::Normal,
+            "turning demotion off must not strand regions on the low pool"
+        );
+    }
+
+    #[test]
+    fn test_only_regions_of_the_marked_table_are_demoted() {
+        let manager = Arc::new(ResourceGroupManager::default());
+        manager.mark_noisy_table_for_test(100);
+        manager.publish_noisy_tables_for_test(true);
+
+        let (_dir, mut other) = test_peer_fsm(8, 101);
+        other.refresh_noisy_priority(Some(&manager), true);
+        assert_eq!(other.get_priority(), Priority::Normal);
+    }
+
+    #[test]
+    fn test_a_region_the_group_never_proposed_to_is_still_demoted() {
+        // E.g. a freshly split child: demoted without being attributed first.
+        let manager = Arc::new(ResourceGroupManager::default());
+        manager.mark_noisy_table_for_test(100);
+        manager.publish_noisy_tables_for_test(true);
+
+        let (_dir, mut sibling) = test_peer_fsm(9, 100);
+        sibling.refresh_noisy_priority(Some(&manager), true);
+        assert_eq!(sibling.get_priority(), Priority::Low);
+    }
+
+    #[test]
+    fn test_a_region_outside_table_data_is_never_demoted() {
+        let manager = Arc::new(ResourceGroupManager::default());
+        manager.mark_noisy_table_for_test(100);
+        manager.publish_noisy_tables_for_test(true);
+
+        // Holds only keys before table data, e.g. meta.
+        let (_dir, mut fsm) = test_peer_fsm(10, 100);
+        move_region(
+            &mut fsm,
+            vec![],
+            txn_types::Key::from_raw(b"n").into_encoded(),
+        );
+        fsm.refresh_noisy_priority(Some(&manager), true);
+        assert_eq!(fsm.get_priority(), Priority::Normal);
+    }
+
+    #[test]
+    fn test_refresh_is_inert_without_a_resource_manager() {
+        let (_dir, mut fsm) = test_peer_fsm(7, 100);
+        fsm.refresh_noisy_priority(None, true);
+        assert_eq!(fsm.get_priority(), Priority::Normal);
+    }
+
+    #[test]
+    fn test_an_unchanged_generation_is_not_re_queried() {
+        let manager = Arc::new(ResourceGroupManager::default());
+        manager.mark_noisy_table_for_test(100);
+        manager.publish_noisy_tables_for_test(true);
+
+        let (_dir, mut fsm) = test_peer_fsm(7, 100);
+        fsm.refresh_noisy_priority(Some(&manager), true);
+        assert_eq!(fsm.get_priority(), Priority::Low);
+
+        // Forge a stale verdict; an unchanged generation must not re-query.
+        fsm.noisy_priority = Priority::Normal;
+        fsm.refresh_noisy_priority(Some(&manager), true);
+        assert_eq!(
+            fsm.get_priority(),
+            Priority::Normal,
+            "refresh must short-circuit on an unchanged generation"
+        );
+
+        // Republishing the same set does not bump the generation.
+        manager.mark_noisy_table_for_test(100);
+        manager.publish_noisy_tables_for_test(true);
+        fsm.refresh_noisy_priority(Some(&manager), true);
+        assert_eq!(fsm.get_priority(), Priority::Normal);
+
+        manager.publish_noisy_tables_for_test(false);
+        manager.mark_noisy_table_for_test(100);
+        manager.publish_noisy_tables_for_test(true);
+        fsm.refresh_noisy_priority(Some(&manager), true);
+        assert_eq!(
+            fsm.get_priority(),
+            Priority::Low,
+            "a changed set must invalidate the cached verdict"
+        );
+    }
+
+    #[test]
+    fn test_a_split_into_another_table_invalidates_the_cached_verdict() {
+        // Split and merge do not bump the generation.
+        let manager = Arc::new(ResourceGroupManager::default());
+        manager.mark_noisy_table_for_test(100);
+        manager.publish_noisy_tables_for_test(true);
+
+        let (_dir, mut fsm) = test_peer_fsm(7, 100);
+        fsm.refresh_noisy_priority(Some(&manager), true);
+        assert_eq!(fsm.get_priority(), Priority::Low);
+
+        move_region(&mut fsm, table_boundary(101), table_boundary(102));
+        fsm.refresh_noisy_priority(Some(&manager), true);
+        assert_eq!(
+            fsm.get_priority(),
+            Priority::Normal,
+            "a region that moved out of the blamed table must be released"
+        );
+
+        move_region(&mut fsm, table_boundary(100), table_boundary(101));
+        fsm.refresh_noisy_priority(Some(&manager), true);
+        assert_eq!(fsm.get_priority(), Priority::Low);
+    }
+
+    #[test]
+    fn test_a_region_holding_several_tables_is_demoted_if_any_is_noisy() {
+        let manager = Arc::new(ResourceGroupManager::default());
+        let (_dir, mut fsm) = test_peer_fsm(7, 100);
+        // Small tables 100..=104 merged into one region.
+        move_region(&mut fsm, table_boundary(100), table_boundary(105));
+
+        manager.mark_noisy_table_for_test(105);
+        manager.publish_noisy_tables_for_test(true);
+        fsm.refresh_noisy_priority(Some(&manager), true);
+        assert_eq!(
+            fsm.get_priority(),
+            Priority::Normal,
+            "the end key is exclusive"
+        );
+
+        manager.mark_noisy_table_for_test(103);
+        manager.publish_noisy_tables_for_test(true);
+        fsm.refresh_noisy_priority(Some(&manager), true);
+        assert_eq!(
+            fsm.get_priority(),
+            Priority::Low,
+            "a noisy table in the middle of the region must demote it"
+        );
     }
 }
