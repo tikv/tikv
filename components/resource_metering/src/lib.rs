@@ -332,10 +332,12 @@ pub struct TagInfos {
     pub store_id: u64,
     pub region_id: u64,
     pub peer_id: u64,
-    /// Read ranges used to attribute CPU time within a Region. Transactional
-    /// storage and coprocessor supply forward raw `[start, end)` bounds with
-    /// empty endpoints denoting unbounded sides. They omit single-key ranges
-    /// because those cannot be split internally. Tags with no ranges still
+    /// Forward raw `[start, end)` ranges used to attribute CPU time within a
+    /// Region. Transactional storage encodes absent bounds as empty and omits
+    /// ranges with an explicitly empty exclusive upper bound. Coprocessor
+    /// uses both bounds as supplied and requires `start < end`. Both omit raw
+    /// single-key ranges. Coprocessor also omits prefix-next point lookups on
+    /// integer-handle rows and unique indexes. Tags with no ranges still
     /// attribute CPU time to `region_id`. RawKV bounds are best-effort.
     pub raw_key_ranges: Vec<(Vec<u8>, Vec<u8>)>,
     pub extra_attachment: Arc<Vec<u8>>,

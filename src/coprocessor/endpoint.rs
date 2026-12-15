@@ -36,7 +36,7 @@ use tidb_query_common::{
     storage::{FindRegionResult, RegionStorageAccessor, Result as StorageResult},
     util::is_prefix_next,
 };
-use tidb_query_datatype::codec::table::{RECORD_ROW_KEY_LEN, check_record_key};
+use tidb_query_datatype::codec::table::{RECORD_ROW_KEY_LEN, check_index_key, check_record_key};
 use tikv_kv::{ExtraRegionOverride, SnapshotExt};
 use tikv_util::{
     DeferContext,
@@ -285,15 +285,18 @@ impl<E: Engine> Endpoint<E> {
                 box_try!(dag.merge_from(&mut input));
                 let mut table_scan = false;
                 let mut is_desc_scan = false;
-                let mut is_int_handle_table_scan = false;
+                let mut accept_point_range = false;
                 if let Some(scan) = dag.get_executors().first() {
                     table_scan = scan.get_tp() == ExecType::TypeTableScan;
                     if table_scan {
                         let table = scan.get_tbl_scan();
                         is_desc_scan = table.get_desc();
-                        is_int_handle_table_scan = table.get_primary_column_ids().is_empty();
+                        accept_point_range = table.get_primary_column_ids().is_empty();
                     } else {
-                        is_desc_scan = scan.get_idx_scan().get_desc();
+                        let index = scan.get_idx_scan();
+                        is_desc_scan = index.get_desc();
+                        accept_point_range =
+                            scan.get_tp() == ExecType::TypeIndexScan && index.get_unique();
                     }
                 }
                 if start_ts == 0 {
@@ -316,7 +319,7 @@ impl<E: Engine> Endpoint<E> {
                     self.perf_level,
                     false,
                 );
-                inner.is_int_handle_table_scan = is_int_handle_table_scan;
+                inner.accept_point_range = accept_point_range;
                 req_ctx = inner.into();
                 with_tls_tracker(|tracker| {
                     tracker.req_info.request_type = RequestType::CoprocessorDag;
@@ -1372,24 +1375,24 @@ impl<E: Engine> Endpoint<E> {
     }
 }
 
-fn is_int_handle_point(range: &coppb::KeyRange) -> bool {
+fn is_dag_point_range(range: &coppb::KeyRange) -> bool {
     let (start, end) = (range.get_start(), range.get_end());
-    let (row_start, row_end) =
+    let (key_start, key_end) =
         if matches!(ApiV2::parse_key_mode(start), KeyMode::Raw | KeyMode::Txn) {
-            let Ok((_, row_start)) = ApiV2::parse_keyspace(start) else {
+            let Ok((_, key_start)) = ApiV2::parse_keyspace(start) else {
                 return false;
             };
-            let prefix = &start[..start.len() - row_start.len()];
-            let Some(row_end) = end.strip_prefix(prefix) else {
+            let prefix = &start[..start.len() - key_start.len()];
+            let Some(key_end) = end.strip_prefix(prefix) else {
                 return false;
             };
-            (row_start, row_end)
+            (key_start, key_end)
         } else {
             (start, end)
         };
-    row_start.len() == RECORD_ROW_KEY_LEN
-        && check_record_key(row_start).is_ok()
-        && is_prefix_next(row_start, row_end)
+    ((key_start.len() == RECORD_ROW_KEY_LEN && check_record_key(key_start).is_ok())
+        || (key_start.len() > RECORD_ROW_KEY_LEN && check_index_key(key_start).is_ok()))
+        && is_prefix_next(key_start, key_end)
 }
 
 fn cop_raw_key_ranges(req_ctx: &ReqContext) -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -1398,9 +1401,9 @@ fn cop_raw_key_ranges(req_ctx: &ReqContext) -> Vec<(Vec<u8>, Vec<u8>)> {
         .iter()
         .filter_map(|range| {
             let (start, end) = (range.get_start(), range.get_end());
-            if (!start.is_empty() && !end.is_empty() && start >= end)
+            if start >= end
                 || is_raw_point_range(start, end)
-                || (req_ctx.is_int_handle_table_scan && is_int_handle_point(range))
+                || (req_ctx.accept_point_range && is_dag_point_range(range))
             {
                 return None;
             }
@@ -2439,8 +2442,12 @@ mod tests {
         use api_version::api_v2::TXN_KEY_PREFIX;
         use kvrpcpb::ApiVersion;
         use tidb_query_common::util::convert_to_prefix_next;
-        use tidb_query_datatype::codec::table::{
-            encode_common_handle, encode_index_seek_key, encode_row_key,
+        use tidb_query_datatype::{
+            codec::{
+                datum::{Datum, encode_key},
+                table::{encode_common_handle, encode_index_seek_key, encode_row_key},
+            },
+            expr::EvalContext,
         };
 
         let (copr, _read_pool) = build_future_pool_copr();
@@ -2448,19 +2455,33 @@ mod tests {
         let next_row = encode_row_key(1, 43);
         let prefix = [TXN_KEY_PREFIX, 0, 0, 7];
         let next_prefix = [TXN_KEY_PREFIX, 0, 0, 8];
-        let common = encode_common_handle(1, &[3, 0x80, 0, 0, 0, 0, 0, 0]);
+        // A ten-digit decimal encodes to eight bytes, like an integer row handle.
+        let common_handle = encode_key(
+            &mut EvalContext::default(),
+            &[Datum::Dec(1_234_567_890i64.into())],
+        )
+        .unwrap();
+        let common = encode_common_handle(1, &common_handle);
         assert_eq!(common.len(), RECORD_ROW_KEY_LEN);
         let mut common_end = common.clone();
         convert_to_prefix_next(&mut common_end);
-        let index = encode_index_seek_key(1, 1, &42u64.to_be_bytes());
+        let index_key = |value| {
+            let encoded = encode_key(&mut EvalContext::default(), &[Datum::I64(value)]).unwrap();
+            encode_index_seek_key(1, 1, &encoded)
+        };
+        let index = index_key(42);
         let mut index_end = index.clone();
         convert_to_prefix_next(&mut index_end);
+        let index_prefix = encode_index_seek_key(1, 1, &[]);
+        let index_prefix_end = encode_index_seek_key(1, 2, &[]);
+        assert_eq!(index_prefix.len(), RECORD_ROW_KEY_LEN);
+        assert_eq!(index_prefix_end.len(), RECORD_ROW_KEY_LEN);
 
-        for (version, tp, common_handle, start, end, omit) in [
+        for (version, tp, accept_point_range, start, end, omit) in [
             (
                 ApiVersion::V1,
                 ExecType::TypeTableScan,
-                false,
+                true,
                 row.clone(),
                 next_row.clone(),
                 true,
@@ -2468,7 +2489,7 @@ mod tests {
             (
                 ApiVersion::V2,
                 ExecType::TypeTableScan,
-                false,
+                true,
                 [prefix.as_slice(), row.as_slice()].concat(),
                 [prefix.as_slice(), next_row.as_slice()].concat(),
                 true,
@@ -2476,7 +2497,7 @@ mod tests {
             (
                 ApiVersion::V2,
                 ExecType::TypeTableScan,
-                false,
+                true,
                 [prefix.as_slice(), row.as_slice()].concat(),
                 [next_prefix.as_slice(), next_row.as_slice()].concat(),
                 false,
@@ -2484,7 +2505,7 @@ mod tests {
             (
                 ApiVersion::V1,
                 ExecType::TypeTableScan,
-                true,
+                false,
                 common,
                 common_end,
                 false,
@@ -2493,14 +2514,46 @@ mod tests {
                 ApiVersion::V1,
                 ExecType::TypeIndexScan,
                 false,
+                index.clone(),
+                index_end.clone(),
+                false,
+            ),
+            (
+                ApiVersion::V1,
+                ExecType::TypeIndexScan,
+                true,
+                index.clone(),
+                index_end.clone(),
+                true,
+            ),
+            (
+                ApiVersion::V2,
+                ExecType::TypeIndexScan,
+                true,
+                [prefix.as_slice(), index.as_slice()].concat(),
+                [prefix.as_slice(), index_end.as_slice()].concat(),
+                true,
+            ),
+            (
+                ApiVersion::V1,
+                ExecType::TypeIndexScan,
+                true,
+                index_prefix,
+                index_prefix_end,
+                false,
+            ),
+            (
+                ApiVersion::V1,
+                ExecType::TypeIndexScan,
+                true,
                 index,
-                index_end,
+                index_key(44),
                 false,
             ),
             (
                 ApiVersion::V1,
                 ExecType::TypeTableScan,
-                false,
+                true,
                 row,
                 encode_row_key(1, 44),
                 false,
@@ -2510,11 +2563,11 @@ mod tests {
             executor.set_tp(tp);
             if tp == ExecType::TypeTableScan {
                 let scan = executor.mut_tbl_scan();
-                if common_handle {
+                if !accept_point_range {
                     scan.mut_primary_column_ids().push(1);
                 }
             } else {
-                executor.mut_idx_scan();
+                executor.mut_idx_scan().set_unique(accept_point_range);
             }
             let mut dag = DagRequest::default();
             dag.mut_executors().push(executor);
@@ -2531,15 +2584,12 @@ mod tests {
                 .parse_request_and_check_memory_locks(req, None, false)
                 .unwrap();
 
-            assert_eq!(
-                parsed.req_ctx.is_int_handle_table_scan,
-                tp == ExecType::TypeTableScan && !common_handle
-            );
+            assert_eq!(parsed.req_ctx.accept_point_range, accept_point_range);
             let expected = if omit { vec![] } else { vec![(start, end)] };
             assert_eq!(
                 cop_raw_key_ranges(&parsed.req_ctx),
                 expected,
-                "{version:?} {tp:?} common_handle={common_handle}"
+                "{version:?} {tp:?} accept_point_range={accept_point_range}"
             );
         }
     }
@@ -2568,12 +2618,7 @@ mod tests {
 
         assert_eq!(
             cop_raw_key_ranges(&inner.into()),
-            vec![
-                (vec![], vec![]),
-                (vec![], b"a".to_vec()),
-                (b"k".to_vec(), b"l".to_vec()),
-                (b"z".to_vec(), vec![]),
-            ]
+            vec![(vec![], b"a".to_vec()), (b"k".to_vec(), b"l".to_vec())]
         );
     }
 

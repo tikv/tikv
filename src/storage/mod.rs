@@ -225,10 +225,9 @@ fn txn_raw_batch_get_command_ranges(requests: &[GetRequest]) -> Vec<(Vec<u8>, Ve
     vec![(min.to_vec(), end)]
 }
 
-// Converts transactional scan bounds to the forward raw range used by load
-// split attribution. A supplied empty raw bound denotes the Region boundary.
-// Two absent bounds, a decode error, or a range with at most one key omit
-// range attribution.
+// Normalizes transactional scan bounds to forward raw bounds for load split
+// attribution. Absent bounds are encoded as empty. An explicitly empty
+// exclusive upper bound defines an empty range and omits attribution.
 fn txn_raw_key_range(
     start_key: Option<&Key>,
     end_key: Option<&Key>,
@@ -237,22 +236,26 @@ fn txn_raw_key_range(
     if start_key.is_none() && end_key.is_none() {
         return None;
     }
-    let start_key = match start_key {
-        Some(key) => key.to_raw().ok()?,
-        None => Vec::new(),
-    };
-    let end_key = match end_key {
-        Some(key) => key.to_raw().ok()?,
-        None => Vec::new(),
-    };
     let (lower, upper) = if reverse_scan {
         (end_key, start_key)
     } else {
         (start_key, end_key)
     };
-    if (!lower.is_empty() && !upper.is_empty() && lower >= upper)
-        || is_raw_point_range(&lower, &upper)
-    {
+    let lower = match lower {
+        Some(key) => key.to_raw().ok()?,
+        None => Vec::new(),
+    };
+    let upper = match upper {
+        Some(key) => {
+            let raw = key.to_raw().ok()?;
+            if raw.is_empty() || raw <= lower {
+                return None;
+            }
+            raw
+        }
+        None => Vec::new(),
+    };
+    if is_raw_point_range(&lower, &upper) {
         return None;
     }
     Some((lower, upper))
@@ -733,9 +736,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             )
         });
         let priority_tag = get_priority_tag(priority);
-        let resource_tag = self
-            .resource_tag_factory
-            .new_tag_with_key_ranges(&ctx, Vec::new());
+        let resource_tag = self.resource_tag_factory.new_tag(&ctx);
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
         let busy_threshold = Duration::from_millis(ctx.busy_threshold_ms as u64);
@@ -7920,9 +7921,16 @@ mod tests {
             txn_raw_key_range(Some(&empty), None, false),
             Some((vec![], vec![]))
         );
+        assert_eq!(txn_raw_key_range(Some(&empty), None, true), None);
+        assert_eq!(txn_raw_key_range(Some(&empty), Some(&a), true), None);
+        assert_eq!(txn_raw_key_range(Some(&a), Some(&empty), false), None);
         assert_eq!(
-            txn_raw_key_range(Some(&a), Some(&empty), false),
+            txn_raw_key_range(Some(&a), None, false),
             Some((b"a".to_vec(), vec![]))
+        );
+        assert_eq!(
+            txn_raw_key_range(Some(&b), None, true),
+            Some((vec![], b"b".to_vec()))
         );
     }
 

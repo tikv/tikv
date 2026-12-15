@@ -213,10 +213,10 @@ collection and finalization are in `src/coprocessor/batch.rs`.
 
 - Range bounds in `ReqContext` must stay aligned with the actual request.
 - Unary and streaming resource tags preserve splittable forward raw ranges.
-  They omit bounded empty or inverted ranges and raw point ranges. They also
-  omit prefix-next intervals for integer-handle table rows, including API v2
-  rows whose endpoints share the same keyspace prefix. Common-handle and index
-  scans can cover multiple keys within a prefix-next interval.
+  They use both bounds as supplied, require `start < end`, and omit raw
+  single-key ranges. For DAG scans, they also omit prefix-next point lookups
+  on integer-handle table rows and unique indexes. API v2 endpoints must share
+  the same keyspace prefix for a prefix-next point lookup.
 - Memory-lock checks must happen before serving reads that could violate lock
   semantics.
 - Handler execution must respect request deadline and cancellation behavior.
@@ -329,7 +329,8 @@ collection and finalization are in `src/coprocessor/batch.rs`.
   timeout, and snapshot-access behavior. It is one of the most important files
   to consult when changing request admission semantics.
 - `coprocessor::endpoint::tests::test_cop_raw_key_ranges` covers range attribution
-  for API v1 and API v2 DAG scans and requests with multiple ranges.
+  for API v1 and API v2 DAG scans, including unique-index point lookups and
+  whole-index scans, and requests with multiple ranges.
 
 ## Common Failure Modes
 
