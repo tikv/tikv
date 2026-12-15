@@ -107,11 +107,11 @@ impl PtpGrant {
 
 struct Sample {
     ptp: i128,
-    lower: i128,
+    offset: i128,
 }
 
 struct Offset {
-    lower: i128,
+    value: i128,
     // RAW time of the next usable sample.
     end: u64,
 }
@@ -142,21 +142,18 @@ impl Sampler {
     }
 
     fn observe(&mut self, before: u64, ptp: i128, after: u64) {
-        // The uncertainty of this read alone would exhaust the error budget.
+        // Keep the measurement error below the margin in Config::ptp_lease_cap.
         if after - before >= self.threshold_ns {
             return;
         }
 
-        // The PTP read occurred between the two RAW readings.
-        let lower = ptp - i128::from(after);
-        let upper = ptp - i128::from(before);
-        let Some(previous) = self.last_sample.replace(Sample { ptp, lower }) else {
+        let offset = ptp - i128::from(before);
+        let Some(previous) = self.last_sample.replace(Sample { ptp, offset }) else {
             return;
         };
 
         // Several small gains can add up over the lifetime of one lease.
-        let min_lower = self.update_min_offset(previous.lower, after);
-        let gain = upper - min_lower;
+        let gain = offset - self.update_min_offset(previous.offset, after);
         let stable = ptp > previous.ptp && gain < i128::from(self.threshold_ns);
         let changed = self.clock.set_open(stable);
         if !stable {
@@ -169,20 +166,20 @@ impl Sampler {
         self.startup = false;
     }
 
-    // A lease can start anywhere between samples. Keep the preceding lower
-    // bound until a lease starting at the end of that gap would expire.
-    fn update_min_offset(&mut self, lower: i128, end: u64) -> i128 {
+    // A lease can start anywhere between samples. Keep the preceding offset
+    // until a lease starting at the end of that gap would expire.
+    fn update_min_offset(&mut self, value: i128, end: u64) -> i128 {
         let oldest = end.saturating_sub(self.lease_cap_ns);
         let offsets = &mut self.min_offsets;
         while offsets.front().is_some_and(|offset| offset.end < oldest) {
             offsets.pop_front();
         }
-        // A newer, smaller bound outlives every larger one it replaces.
-        while offsets.back().is_some_and(|offset| offset.lower >= lower) {
+        // A newer, smaller offset outlives every larger one it replaces.
+        while offsets.back().is_some_and(|offset| offset.value >= value) {
             offsets.pop_back();
         }
-        offsets.push_back(Offset { lower, end });
-        offsets[0].lower
+        offsets.push_back(Offset { value, end });
+        offsets[0].value
     }
 
     fn on_read_error(&self) {
@@ -388,8 +385,9 @@ mod tests {
             ..Default::default()
         };
         let mut sampler = Sampler::new(&cfg);
-        sampler.observe_ms(0, 0, 0);
-        sampler.observe_ms(1, 1, 1);
+        // Both baseline reads take 40 ms before PTP records the time.
+        sampler.observe_ms(0, 40, 40);
+        sampler.observe_ms(60, 100, 100);
         let sent = monotonic_raw_now();
         let max_lease = cfg.raft_store_max_leader_lease();
         let lease_at = |ts| {
@@ -401,10 +399,10 @@ mod tests {
         let (old, old_remote) = lease_at(sent);
         let (recent, recent_remote) = lease_at(sent + LeaseDuration::seconds(8));
 
-        // After 9030 ms the followers can elect. RAW lost only 40 ms, so
-        // the lease cap must protect the old read without a Store-wide fence.
-        sampler.observe_ms(8991, 9031, 8991);
-        let read = Some(sent + LeaseDuration::milliseconds(8990));
+        // PTP advances 9000 ms while RAW advances 8920 ms. The measured
+        // gain is only 80 - 40 = 40 ms, so the old lease must expire on time.
+        sampler.observe_ms(9020, 9100, 9020);
+        let read = Some(sent + LeaseDuration::milliseconds(8920));
         assert_eq!(old.inspect(read), LeaseState::Expired);
         assert_eq!(old_remote.inspect(read), LeaseState::Expired);
         assert_eq!(recent.inspect(read), LeaseState::Valid);
@@ -414,18 +412,15 @@ mod tests {
     #[test]
     fn test_ptp_drift_and_offset_step() {
         let mut sampler = Sampler::new(&Config::default());
-        // Each 20 ms gain is more than a lease apart.
+        // The two 30 ms gains are 8901 ms apart, just beyond the lease cap.
         sampler.observe_ms(0, 0, 0);
-        for i in 1..=3 {
-            let raw = i * 9000;
-            sampler.observe_ms(raw, i128::from(i) * 9020, raw);
-            assert!(sampler.clock.window().is_some());
-        }
+        sampler.observe_ms(100, 130, 100);
+        sampler.observe_ms(9001, 9061, 9001);
         let window = sampler.clock.window().unwrap();
         // RAW gains 60 ms. Only the subsequent 50 ms PTP gain fences reads.
-        sampler.observe_ms(27_100, 27_100, 27_100);
+        sampler.observe_ms(9101, 9101, 9101);
         assert_eq!(sampler.clock.window(), Some(window));
-        sampler.observe_ms(27_101, 27_151, 27_101);
+        sampler.observe_ms(9102, 9152, 9102);
         assert!(sampler.clock.window().is_none());
     }
 
@@ -452,14 +447,20 @@ mod tests {
     }
 
     #[test]
-    fn test_ptp_offset_measurement_uncertainty() {
+    fn test_ptp_read_delays_do_not_accumulate() {
         let mut sampler = Sampler::new(&Config::default());
         sampler.observe_ms(0, 0, 0);
-        sampler.observe_ms(1, 11, 21);
-        assert!(sampler.clock.window().is_some());
-        // The midpoints differ by 35 ms, but each has 10 ms of uncertainty.
-        sampler.observe_ms(25, 70, 45);
-        assert!(sampler.clock.window().is_none()); // Up to 55 ms of gain.
+        // The first delay follows the PTP timestamp. The second precedes it.
+        sampler.observe_ms(100, 100, 130);
+        let window = sampler.clock.window().unwrap();
+        sampler.observe_ms(4000, 4000, 4000);
+        sampler.observe_ms(8100, 8130, 8130);
+        assert_eq!(sampler.clock.window(), Some(window));
+
+        sampler.observe_ms(8200, 8249, 8200);
+        assert_eq!(sampler.clock.window(), Some(window));
+        sampler.observe_ms(8300, 8350, 8300);
+        assert!(sampler.clock.window().is_none());
     }
 
     #[test]

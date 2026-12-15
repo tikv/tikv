@@ -334,12 +334,12 @@ pub struct Config {
     #[online_config(skip)]
     pub enable_ptp_lease_fence: bool,
 
-    /// Leave empty to try /dev/ptp and then /dev/ptp_hyperv.
+    /// Path to the PTP clock device. Leave empty for automatic detection.
     #[doc(hidden)]
     #[online_config(hidden)]
     pub ptp_device_path: String,
-    /// Clock-error budget reserved from the election floor. Also used to report
-    /// sampling delays.
+    /// Fence on this much measured PTP gain. Also limits the duration of
+    /// each usable clock read and sets the sampling delay alert threshold.
     #[doc(hidden)]
     #[online_config(hidden)]
     pub ptp_lease_fence_threshold: ReadableDuration,
@@ -849,9 +849,11 @@ impl Config {
             .raft_base_tick_interval
             .as_millis()
             .saturating_mul(full_ticks);
-        // The leader's clock can lag by nearly the PTP threshold without
-        // triggering the fence. Reserve that margin before the earliest election.
-        Duration::from_millis(election_floor_ms).saturating_sub(self.ptp_lease_fence_threshold.0)
+        // Reserve one threshold for undetected measured gain and one for
+        // measurement error. A delay between RAW and PTP can inflate the
+        // baseline offset by up to one accepted read's duration.
+        let margin = self.ptp_lease_fence_threshold.0.saturating_mul(2);
+        Duration::from_millis(election_floor_ms).saturating_sub(margin)
     }
 
     pub fn raft_base_tick_interval(&self) -> TimeDuration {
@@ -1703,7 +1705,7 @@ mod tests {
         cfg = toml::from_str("enable-ptp-lease-fence = true\nptp-device-path = '/dev/ptp_test'")
             .unwrap();
         assert_eq!(cfg.ptp_device_path, "/dev/ptp_test");
-        assert_eq!(lease_ms(&cfg), 8950);
+        assert_eq!(lease_ms(&cfg), 8900);
         cfg.optimize_for(false);
         let validate =
             |cfg: &mut Config| cfg.validate(ReadableSize::mb(96), false, ReadableSize(0), false);
@@ -1716,7 +1718,8 @@ mod tests {
         }
         cfg.ptp_sample_interval = ReadableDuration::millis(5);
         // The configured lease can be shorter than the cap, capped, or disabled.
-        for (tick_ms, configured_ms, expected_ms) in [(1000, 5000, 5000), (10, 90, 10), (5, 45, 0)]
+        for (tick_ms, configured_ms, expected_ms) in
+            [(1000, 5000, 5000), (20, 180, 20), (10, 90, 0)]
         {
             cfg.raft_base_tick_interval = ReadableDuration::millis(tick_ms);
             cfg.raft_store_max_leader_lease = ReadableDuration::millis(configured_ms);

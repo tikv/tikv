@@ -61,24 +61,45 @@ After a VM resumes, a reader can still use an old lease until the sampler
 detects the freeze. Sharing a worker would let unrelated tasks delay that
 first sample. On shutdown the Store wakes the sampler before stopping it.
 
-The sampler waits `ptp-sample-interval` (default 1 ms) between successful
-reads. RAW readings before and after each PTP read bound the offset
-`PTP - RAW`. The current upper bound minus the smallest lower bound over
-the lease window gives the maximum possible gain, including measurement
-uncertainty. Two 30 ms gains in one lease exceed the default 50 ms threshold.
+The sampler reads RAW before and after each PTP read. It discards a sample
+if `after - before` reaches `ptp-lease-fence-threshold` (default 50 ms).
+For each usable sample it records `offset = PTP - before`. A scheduling
+delay after the device captures the timestamp leaves this offset unchanged.
+After each successful read the sampler waits `ptp-sample-interval` (default
+1 ms) before reading again.
 
-PTP stalls, backward steps and gains of at least `ptp-lease-fence-threshold`
-trigger a fence. One WARN per incident reports `reason` (`clock_stalled`,
-`clock_backward` or `offset_exceeded`), progress since the last usable sample
-(`ptp_delta_ms`) and the maximum possible gain (`offset_gain_ms`).
+The sampler subtracts the smallest offset that could still affect a live
+lease from the current offset. A lease can start between samples, so the
+previous offset counts until a lease starting at the next usable sample's
+completion would expire. A measured gain at or above the threshold triggers
+a fence, including two 30 ms gains within one lease at the default setting.
+PTP stalls and backward steps also trigger a fence. One WARN per incident
+reports `reason` (`clock_stalled`, `clock_backward` or `offset_exceeded`),
+PTP progress since the last usable sample (`ptp_delta_ms`) and the measured
+offset gain (`offset_gain_ms`).
+
+### Why the lease reserves twice the threshold
+
+Suppose the device captures the baseline timestamp 40 ms after the sampler
+reads RAW. This inflates the baseline offset by 40 ms. A lease starts just
+after that sample. If RAW then loses 80 ms and the next read is immediate,
+the sampler measures only 40 ms of gain and keeps the window open. Only
+the baseline error can hide a gain, because a delay before the current
+timestamp increases the measured gain. The read duration check keeps each
+error below one threshold.
 
 A follower can count its first election tick immediately after a heartbeat.
-With the defaults, it can start an election after 9 s. RAW can lose nearly
-50 ms without triggering the fence, so [`store/config.rs`][config] caps the
-lease at `10 s - 1 s - 50 ms = 8.95 s`. A shorter configured lease
-stays unchanged. The default lease check interval is one quarter of the
-effective lease. With Region hibernation enabled, renewal starts that far
-ahead of expiry by default. A zero cap disables sampling and lease reads.
+With ten 1 s ticks, it can start an election after 9 s. The
+[`lease cap`][config] reserves one threshold for measured gain below the
+fence and another for measurement error. With the defaults this gives
+`9 s - 2 × 50 ms = 8.90 s`. In the example, RAW has advanced 8.92 s by
+the earliest election, so the old lease has expired even though the
+sampler kept the window open.
+
+A shorter configured lease stays unchanged. The default lease check interval
+is one quarter of the effective lease. With Region hibernation enabled,
+renewal starts that far ahead of expiry by default. A zero cap disables
+sampling and lease reads.
 
 ## Device errors and slow samples
 
@@ -90,10 +111,10 @@ missing. Setting `raftstore.ptp-device-path` at startup overrides both paths.
   the current window, including an active fence. TiKV retries every 10 s
   until the first usable sample, then retries the same path every second
   on errors to keep the history tied to one clock.
-- The sampler logs one error per series of consecutive delays at or above
-  the threshold. A delay alone preserves the current window. If a PTP read
-  itself takes that long, the sampler discards it. If every read at startup
-  is too slow, the window stays closed and leader reads use ReadIndex.
+- The sampler logs one error per series of consecutive sampling intervals
+  at or above the threshold. A long gap alone preserves the current window.
+  If every read at startup is too slow, the window stays closed and leader
+  reads use ReadIndex.
 
 [`test_ptp_lease_quorum_fallback_and_recovery`][test] checks read routing
 during delays, I/O errors and a clock stall. It reuses the original batch ID
