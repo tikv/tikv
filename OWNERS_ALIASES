@@ -12,7 +12,7 @@ aliases:
     - zhangjinpeng87
   sig-critical-approvers-config-cdc:
     - likidu
-    - flowbehappy
+    - nongfushanquan
     - yudongusa
   sig-community-reviewers:
     - 0xPoe
@@ -31,7 +31,6 @@ aliases:
     - fredchenbj
     - gozssky
     - haojinming
-    - hbisheng
     - hhwyt
     - jayzhan211
     - jiadebin
@@ -70,6 +69,7 @@ aliases:
     - ekexium
     - gengliqi
     - glorv
+    - hbisheng
     - hicqu
     - hunterlxt
     - imtbkcat
