@@ -10,7 +10,7 @@ use ::tracker::{
     with_tls_tracker,
 };
 use anyhow::anyhow;
-use api_version::{KvFormat, dispatch_api_version};
+use api_version::{ApiV2, KeyMode, KvFormat, dispatch_api_version, keyspace::Keyspace};
 use async_stream::try_stream;
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::PerfLevel;
@@ -27,14 +27,16 @@ use resource_control::{
     ResourceGroupManager, ResourceLimiter, TaskMetadata, update_background_egress,
 };
 use resource_metering::{
-    FutureExt, ResourceTagFactory, StreamExt, record_logical_read_bytes, record_network_in_bytes,
-    record_network_out_bytes,
+    FutureExt, ResourceTagFactory, StreamExt, is_raw_point_range, record_logical_read_bytes,
+    record_network_in_bytes, record_network_out_bytes,
 };
 use tidb_query_common::{
     error::StorageError,
     execute_stats::ExecSummary,
     storage::{FindRegionResult, RegionStorageAccessor, Result as StorageResult},
+    util::is_prefix_next,
 };
+use tidb_query_datatype::codec::table::{RECORD_ROW_KEY_LEN, check_record_key};
 use tikv_kv::{ExtraRegionOverride, SnapshotExt};
 use tikv_util::{
     DeferContext,
@@ -283,10 +285,13 @@ impl<E: Engine> Endpoint<E> {
                 box_try!(dag.merge_from(&mut input));
                 let mut table_scan = false;
                 let mut is_desc_scan = false;
-                if let Some(scan) = dag.get_executors().iter().next() {
+                let mut is_int_handle_table_scan = false;
+                if let Some(scan) = dag.get_executors().first() {
                     table_scan = scan.get_tp() == ExecType::TypeTableScan;
                     if table_scan {
-                        is_desc_scan = scan.get_tbl_scan().get_desc();
+                        let table = scan.get_tbl_scan();
+                        is_desc_scan = table.get_desc();
+                        is_int_handle_table_scan = table.get_primary_column_ids().is_empty();
                     } else {
                         is_desc_scan = scan.get_idx_scan().get_desc();
                     }
@@ -300,7 +305,7 @@ impl<E: Engine> Endpoint<E> {
                     ReqTag::index
                 };
 
-                req_ctx = ReqContext::new(
+                let mut inner = ReqContextInner::new(
                     context,
                     ranges,
                     self.max_handle_duration,
@@ -311,6 +316,8 @@ impl<E: Engine> Endpoint<E> {
                     self.perf_level,
                     false,
                 );
+                inner.is_int_handle_table_scan = is_int_handle_table_scan;
+                req_ctx = inner.into();
                 with_tls_tracker(|tracker| {
                     tracker.req_info.request_type = RequestType::CoprocessorDag;
                     tracker.req_info.start_ts = start_ts;
@@ -696,14 +703,9 @@ impl<E: Engine> Endpoint<E> {
         } = r;
         let priority = req_ctx.context.get_priority();
         let task_id = req_ctx.build_task_id();
-        let key_ranges: Vec<_> = req_ctx
-            .ranges
-            .iter()
-            .map(|key_range| (key_range.get_start().to_vec(), key_range.get_end().to_vec()))
-            .collect();
         let resource_tag = self
             .resource_tag_factory
-            .new_tag_with_key_ranges(&req_ctx.context, key_ranges);
+            .new_tag_with_key_ranges(&req_ctx.context, cop_raw_key_ranges(&req_ctx));
         let mut allocated_bytes = resource_tag.approximate_heap_size();
 
         let metadata = TaskMetadata::from_ctx(req_ctx.context.get_resource_control_context());
@@ -1231,14 +1233,9 @@ impl<E: Engine> Endpoint<E> {
                     .get_override_priority(),
             )
         });
-        let key_ranges = req_ctx
-            .ranges
-            .iter()
-            .map(|key_range| (key_range.get_start().to_vec(), key_range.get_end().to_vec()))
-            .collect();
         let resource_tag = self
             .resource_tag_factory
-            .new_tag_with_key_ranges(&req_ctx.context, key_ranges);
+            .new_tag_with_key_ranges(&req_ctx.context, cop_raw_key_ranges(&req_ctx));
         let mut allocated_bytes = resource_tag.approximate_heap_size();
 
         let task_id = req_ctx.build_task_id();
@@ -1373,6 +1370,43 @@ impl<E: Engine> Endpoint<E> {
             task_id,
         }
     }
+}
+
+fn is_int_handle_point(range: &coppb::KeyRange) -> bool {
+    let (start, end) = (range.get_start(), range.get_end());
+    let (row_start, row_end) =
+        if matches!(ApiV2::parse_key_mode(start), KeyMode::Raw | KeyMode::Txn) {
+            let Ok((_, row_start)) = ApiV2::parse_keyspace(start) else {
+                return false;
+            };
+            let prefix = &start[..start.len() - row_start.len()];
+            let Some(row_end) = end.strip_prefix(prefix) else {
+                return false;
+            };
+            (row_start, row_end)
+        } else {
+            (start, end)
+        };
+    row_start.len() == RECORD_ROW_KEY_LEN
+        && check_record_key(row_start).is_ok()
+        && is_prefix_next(row_start, row_end)
+}
+
+fn cop_raw_key_ranges(req_ctx: &ReqContext) -> Vec<(Vec<u8>, Vec<u8>)> {
+    req_ctx
+        .ranges
+        .iter()
+        .filter_map(|range| {
+            let (start, end) = (range.get_start(), range.get_end());
+            if (!start.is_empty() && !end.is_empty() && start >= end)
+                || is_raw_point_range(start, end)
+                || (req_ctx.is_int_handle_table_scan && is_int_handle_point(range))
+            {
+                return None;
+            }
+            Some((start.to_vec(), end.to_vec()))
+        })
+        .collect()
 }
 
 fn check_memory_locks_for_ranges(
@@ -2398,6 +2432,149 @@ mod tests {
                 copr.background_limited_semaphore.as_ref().unwrap(),
             ));
         }
+    }
+
+    #[test]
+    fn test_cop_raw_key_ranges_classify_dag_scans() {
+        use api_version::api_v2::TXN_KEY_PREFIX;
+        use kvrpcpb::ApiVersion;
+        use tidb_query_common::util::convert_to_prefix_next;
+        use tidb_query_datatype::codec::table::{
+            encode_common_handle, encode_index_seek_key, encode_row_key,
+        };
+
+        let (copr, _read_pool) = build_future_pool_copr();
+        let row = encode_row_key(1, 42);
+        let next_row = encode_row_key(1, 43);
+        let prefix = [TXN_KEY_PREFIX, 0, 0, 7];
+        let next_prefix = [TXN_KEY_PREFIX, 0, 0, 8];
+        let common = encode_common_handle(1, &[3, 0x80, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(common.len(), RECORD_ROW_KEY_LEN);
+        let mut common_end = common.clone();
+        convert_to_prefix_next(&mut common_end);
+        let index = encode_index_seek_key(1, 1, &42u64.to_be_bytes());
+        let mut index_end = index.clone();
+        convert_to_prefix_next(&mut index_end);
+
+        for (version, tp, common_handle, start, end, omit) in [
+            (
+                ApiVersion::V1,
+                ExecType::TypeTableScan,
+                false,
+                row.clone(),
+                next_row.clone(),
+                true,
+            ),
+            (
+                ApiVersion::V2,
+                ExecType::TypeTableScan,
+                false,
+                [prefix.as_slice(), row.as_slice()].concat(),
+                [prefix.as_slice(), next_row.as_slice()].concat(),
+                true,
+            ),
+            (
+                ApiVersion::V2,
+                ExecType::TypeTableScan,
+                false,
+                [prefix.as_slice(), row.as_slice()].concat(),
+                [next_prefix.as_slice(), next_row.as_slice()].concat(),
+                false,
+            ),
+            (
+                ApiVersion::V1,
+                ExecType::TypeTableScan,
+                true,
+                common,
+                common_end,
+                false,
+            ),
+            (
+                ApiVersion::V1,
+                ExecType::TypeIndexScan,
+                false,
+                index,
+                index_end,
+                false,
+            ),
+            (
+                ApiVersion::V1,
+                ExecType::TypeTableScan,
+                false,
+                row,
+                encode_row_key(1, 44),
+                false,
+            ),
+        ] {
+            let mut executor = Executor::default();
+            executor.set_tp(tp);
+            if tp == ExecType::TypeTableScan {
+                let scan = executor.mut_tbl_scan();
+                if common_handle {
+                    scan.mut_primary_column_ids().push(1);
+                }
+            } else {
+                executor.mut_idx_scan();
+            }
+            let mut dag = DagRequest::default();
+            dag.mut_executors().push(executor);
+            let mut req = coppb::Request::default();
+            req.set_tp(REQ_TYPE_DAG);
+            req.set_start_ts(20);
+            req.set_data(dag.write_to_bytes().unwrap());
+            req.mut_context().set_api_version(version);
+            let mut range = coppb::KeyRange::default();
+            range.set_start(start.clone());
+            range.set_end(end.clone());
+            req.mut_ranges().push(range);
+            let parsed = copr
+                .parse_request_and_check_memory_locks(req, None, false)
+                .unwrap();
+
+            assert_eq!(
+                parsed.req_ctx.is_int_handle_table_scan,
+                tp == ExecType::TypeTableScan && !common_handle
+            );
+            let expected = if omit { vec![] } else { vec![(start, end)] };
+            assert_eq!(
+                cop_raw_key_ranges(&parsed.req_ctx),
+                expected,
+                "{version:?} {tp:?} common_handle={common_handle}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_cop_raw_key_ranges_filter_multi_range_request() {
+        let mut inner = ReqContextInner::default_for_test();
+        inner.ranges = [
+            (b"".as_slice(), b"".as_slice()),
+            (b"", b"\0"),
+            (b"", b"a"),
+            (b"k", b"k\0"),
+            (b"k", b"k"),
+            (b"l", b"k"),
+            (b"k", b"l"),
+            (b"z", b""),
+        ]
+        .into_iter()
+        .map(|(start, end)| {
+            let mut range = coppb::KeyRange::default();
+            range.set_start(start.to_vec());
+            range.set_end(end.to_vec());
+            range
+        })
+        .collect();
+
+        assert_eq!(
+            cop_raw_key_ranges(&inner.into()),
+            vec![
+                (vec![], vec![]),
+                (vec![], b"a".to_vec()),
+                (b"k".to_vec(), b"l".to_vec()),
+                (b"z".to_vec(), vec![]),
+            ]
+        );
     }
 
     #[test]

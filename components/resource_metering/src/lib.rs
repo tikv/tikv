@@ -51,6 +51,13 @@ pub(crate) mod metrics;
 
 pub const MAX_THREAD_REGISTER_RETRY: u32 = 10;
 
+/// Returns whether the raw bounds identify a single key. Two empty bounds
+/// represent an unbounded range.
+pub fn is_raw_point_range(start: &[u8], end: &[u8]) -> bool {
+    (!start.is_empty() && start == end)
+        || (end.len() == start.len() + 1 && end[start.len()] == 0 && end.starts_with(start))
+}
+
 /// This structure is used as a label to distinguish different request contexts.
 ///
 /// In order to associate `ResourceMeteringTag` with a certain piece of code
@@ -220,9 +227,7 @@ impl ResourceTagFactory {
 
     /// Creates a tag with raw key ranges for a read request.
     ///
-    /// Transactional storage and coprocessor pass forward raw `[start, end)`
-    /// ranges. RawKV callers may pass request bytes as-is and are not a
-    /// reliable CPU hottest-range input.
+    /// See [`TagInfos::raw_key_ranges`] for the range contract.
     pub fn new_tag_with_key_ranges(
         &self,
         context: &kvproto::kvrpcpb::Context,
@@ -327,10 +332,11 @@ pub struct TagInfos {
     pub store_id: u64,
     pub region_id: u64,
     pub peer_id: u64,
-    /// Forward `[start, end)` ranges in raw key form. An empty end is
-    /// unbounded. Transactional storage and coprocessor producers guarantee
-    /// this contract; RawKV producers are best-effort and are not a reliable
-    /// input for CPU hottest-range split. Only read requests contain ranges.
+    /// Read ranges used to attribute CPU time within a Region. Transactional
+    /// storage and coprocessor supply forward raw `[start, end)` bounds with
+    /// empty endpoints denoting unbounded sides. They omit single-key ranges
+    /// because those cannot be split internally. Tags with no ranges still
+    /// attribute CPU time to `region_id`. RawKV bounds are best-effort.
     pub raw_key_ranges: Vec<(Vec<u8>, Vec<u8>)>,
     pub extra_attachment: Arc<Vec<u8>>,
 }
@@ -372,6 +378,27 @@ impl HeapSize for TagInfos {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_is_raw_point_range() {
+        for (start, end, expected) in [
+            (b"".as_slice(), b"".as_slice(), false),
+            (b"", b"\0", true),
+            (b"k", b"k", true),
+            (b"k", b"k\0", true),
+            (b"k\xff", b"k\xff\0", true),
+            (b"k", b"", false),
+            (b"k", b"l", false),
+            (b"k", b"k\x01", false),
+            (b"k", b"l\0", false),
+        ] {
+            assert_eq!(
+                is_raw_point_range(start, end),
+                expected,
+                "{start:?}..{end:?}"
+            );
+        }
+    }
 
     #[test]
     fn test_attach() {

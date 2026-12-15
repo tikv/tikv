@@ -210,6 +210,9 @@ pub struct ReqContextInner {
     /// Whether the request is a descending scan (only applicable to DAG)
     pub is_desc_scan: Option<bool>,
 
+    /// Whether the first DAG executor scans a table with integer handles.
+    pub is_int_handle_table_scan: bool,
+
     /// The transaction start_ts of the request
     pub txn_start_ts: TimeStamp,
 
@@ -282,6 +285,7 @@ impl ReqContextInner {
             deadline,
             peer,
             is_desc_scan,
+            is_int_handle_table_scan: false,
             txn_start_ts,
             ranges,
             bypass_locks,
