@@ -4436,13 +4436,16 @@ where
         let now = monotonic_raw_now();
         if self.is_leader() {
             let lease_state = self.inspect_lease();
-            // `can_amend_read` allows batching even after the lease expires.
-            // With PTP, only join a batch started in the current window so
-            // a new read cannot reuse quorum replies from before a freeze.
-            if can_amend_read::<Callback<EK::Snapshot>>(
-                self.pending_reads.back().filter(|read| {
-                    poll_ctx.ptp_clock.is_none() || self.leader_lease.ptp_covers(read.propose_time)
-                }),
+            // Lease expiry clears the Region's grant. Check the Store window
+            // directly so reads can still share a round started after a freeze.
+            let pending = self.pending_reads.back().filter(|read| {
+                poll_ctx
+                    .ptp_clock
+                    .as_ref()
+                    .is_none_or(|clock| clock.grant_after(read.propose_time).is_some())
+            });
+            if can_amend_read(
+                pending,
                 &req,
                 lease_state,
                 poll_ctx.cfg.raft_store_max_leader_lease(),

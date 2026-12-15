@@ -195,22 +195,36 @@ impl Sampler {
     fn run(&mut self, stop: Receiver<()>, sample_interval: Duration, configured_path: &str) {
         let mut path = configured_path;
         let mut device = None;
-        let mut log = SamplingLog {
-            last_read_at: Some(nanos(monotonic_raw_now())),
-            delayed: false,
-        };
+        let mut last_read_at = Some(nanos(monotonic_raw_now()));
+        let mut delayed = false;
         loop {
             let before = nanos(monotonic_raw_now());
             let delay = match read_ptp(&mut path, &mut device) {
                 Ok(ptp) => {
                     let after = nanos(monotonic_raw_now());
                     self.observe(before, ptp, after);
-                    log.on_read(path, before, after, self.threshold_ns);
+                    // Report gaps between reads, excluding the retry delay after an error.
+                    let previous = last_read_at.replace(after);
+                    let interval_ns = after - previous.unwrap_or(before);
+                    let late = interval_ns >= self.threshold_ns;
+                    if late && !delayed {
+                        error!("PTP sampling delayed";
+                            "path" => path,
+                            "interval_ns" => interval_ns, "read_ns" => after - before,
+                            "threshold_ns" => self.threshold_ns);
+                    }
+                    delayed = late;
+                    if previous.is_none() {
+                        info!("resumed sampling PTP clock"; "path" => path);
+                    }
                     sample_interval
                 }
                 Err(e) => {
                     self.on_read_error();
-                    log.on_error(path, &e);
+                    if last_read_at.take().is_some() {
+                        delayed = false;
+                        error!("failed to sample PTP clock"; "path" => path, "err" => %e);
+                    }
                     device = None;
                     if self.last_sample.is_none() {
                         path = configured_path;
@@ -225,37 +239,6 @@ impl Sampler {
                 self.clock.set_open(false);
                 return;
             }
-        }
-    }
-}
-
-struct SamplingLog {
-    last_read_at: Option<u64>,
-    delayed: bool,
-}
-
-impl SamplingLog {
-    fn on_read(&mut self, path: &str, before: u64, after: u64, threshold_ns: u64) {
-        let previous = self.last_read_at.replace(after);
-        // Exclude the retry backoff after an I/O error.
-        let interval_ns = after - previous.unwrap_or(before);
-        let late = interval_ns >= threshold_ns;
-        if late && !self.delayed {
-            error!("PTP sampling delayed";
-                "path" => path,
-                "interval_ns" => interval_ns, "read_ns" => after - before,
-                "threshold_ns" => threshold_ns);
-        }
-        self.delayed = late;
-        if previous.is_none() {
-            info!("resumed sampling PTP clock"; "path" => path);
-        }
-    }
-
-    fn on_error(&mut self, path: &str, e: &io::Error) {
-        if self.last_read_at.take().is_some() {
-            self.delayed = false;
-            error!("failed to sample PTP clock"; "path" => path, "err" => %e);
         }
     }
 }
@@ -327,11 +310,11 @@ mod tests {
     use super::*;
     use crate::store::util::{Lease, LeaseState};
 
-    // Supply paired clock samples without waiting for a real VM or a scheduler
-    // tick.
-    fn sample(sampler: &mut Sampler, offset: i128) {
-        let raw = nanos(monotonic_raw_now());
-        sampler.observe(raw, i128::from(raw) + offset, raw);
+    impl Sampler {
+        // Keep the same RAW, PTP, RAW order as observe, using milliseconds.
+        fn observe_ms(&mut self, before: u64, ptp: i128, after: u64) {
+            self.observe(before * 1_000_000, ptp * 1_000_000, after * 1_000_000);
+        }
     }
 
     #[test]
@@ -340,6 +323,7 @@ mod tests {
         open_ptp(&mut path, |_| tempfile::tempfile()).unwrap();
         assert_eq!(path, "/dev/ptp");
 
+        // An already selected device must not switch clocks on retry.
         let missing = |_: &str| Err(io::ErrorKind::NotFound.into());
         open_ptp(&mut path, missing).unwrap_err();
         assert_eq!(path, "/dev/ptp");
@@ -363,31 +347,30 @@ mod tests {
         let mut sampler = Sampler::new(&Config::default());
         let clock = sampler.clock.clone();
         let lease = || Lease::new(LeaseDuration::seconds(9), LeaseDuration::seconds(1));
-        let mut a = lease();
-        let mut b = lease();
+        let (mut a, mut b) = (lease(), lease());
         let renew = |lease: &mut Lease, ts| lease.renew_in_window(ts, Some(&clock));
-        assert!(!renew(&mut a, monotonic_raw_now()));
-        sample(&mut sampler, 0);
-        sample(&mut sampler, 0);
+        sampler.observe_ms(0, 0, 0);
+        assert!(!renew(&mut a, monotonic_raw_now())); // Only a baseline.
+        sampler.observe_ms(1, 1, 1);
         let old = monotonic_raw_now();
         assert!(renew(&mut a, old));
         assert!(renew(&mut b, old));
         let cached = a.maybe_new_remote_lease(1).unwrap();
         assert_eq!(cached.inspect(Some(old)), LeaseState::Valid);
 
-        // Two increments, each below the threshold, exhaust the lease margin
-        // cumulatively.
-        sample(&mut sampler, 30_000_000);
-        sample(&mut sampler, 60_000_000);
-        assert!(!renew(&mut a, old));
+        // Two 30 ms gains within a lease exceed the 50 ms budget together.
+        sampler.observe_ms(2, 32, 2);
+        assert_eq!(a.inspect(None), LeaseState::Valid);
+        sampler.observe_ms(3, 63, 3);
         assert_eq!(a.inspect(None), LeaseState::Suspect);
-        sample(&mut sampler, 60_000_000);
+        assert!(!renew(&mut a, old));
+
+        sampler.observe_ms(4, 64, 4);
         assert!(!renew(&mut a, old));
         assert_eq!(cached.inspect(Some(old)), LeaseState::Expired);
         let fresh = monotonic_raw_now();
         assert!(renew(&mut a, fresh));
         let new_handle = a.maybe_new_remote_lease(1).unwrap();
-        assert!(!a.ptp_covers(old)); // old pending ReadIndex
         assert_eq!(new_handle.inspect(Some(old)), LeaseState::Expired); // old snapshot
         assert_eq!(new_handle.inspect(Some(fresh)), LeaseState::Valid);
         assert_eq!(cached.inspect(Some(fresh)), LeaseState::Expired);
@@ -400,128 +383,100 @@ mod tests {
 
     #[test]
     fn test_ptp_pause_near_election_expires_only_old_lease() {
-        let cfg = crate::store::Config {
+        let cfg = Config {
             enable_ptp_lease_fence: true,
             ..Default::default()
         };
         let mut sampler = Sampler::new(&cfg);
-        let clock = sampler.clock.clone();
-        let lease = || {
-            Lease::new(
-                cfg.raft_store_max_leader_lease(),
-                cfg.renew_leader_lease_advance_duration(),
-            )
-        };
-        let (mut old, mut recent) = (lease(), lease());
-        sample(&mut sampler, 0);
-        sample(&mut sampler, 0);
+        sampler.observe_ms(0, 0, 0);
+        sampler.observe_ms(1, 1, 1);
         let sent = monotonic_raw_now();
-        assert!(old.renew_in_window(sent, Some(&clock)));
-        let remote = old.maybe_new_remote_lease(1).unwrap();
+        let max_lease = cfg.raft_store_max_leader_lease();
+        let lease_at = |ts| {
+            let mut lease = Lease::new(max_lease, max_lease / 4);
+            assert!(lease.renew_in_window(ts, Some(&sampler.clock)));
+            let remote = lease.maybe_new_remote_lease(1).unwrap();
+            (lease, remote)
+        };
+        let (old, old_remote) = lease_at(sent);
+        let (recent, recent_remote) = lease_at(sent + LeaseDuration::seconds(8));
 
-        let recent_sent = sent + LeaseDuration::seconds(8);
-        let raw = nanos(recent_sent);
-        sampler.observe(raw, i128::from(raw), raw);
-        assert!(recent.renew_in_window(recent_sent, Some(&clock)));
-        let recent_remote = recent.maybe_new_remote_lease(1).unwrap();
-        // At 9030 ms the new leader can already have committed. The guest RAW
-        // clock lost 40 ms, within the store-wide 50 ms allowance.
-        let read = sent + LeaseDuration::milliseconds(8990);
-        let raw = nanos(read);
-        sampler.observe(raw, i128::from(raw) + 40_000_000, raw);
-        assert_eq!(old.inspect(Some(read)), LeaseState::Expired);
-        assert_eq!(remote.inspect(Some(read)), LeaseState::Expired);
-        assert_eq!(recent.inspect(Some(read)), LeaseState::Valid);
-        assert_eq!(recent_remote.inspect(Some(read)), LeaseState::Valid);
+        // After 9030 ms the followers can elect. RAW lost only 40 ms, so
+        // the lease cap must protect the old read without a Store-wide fence.
+        sampler.observe_ms(8991, 9031, 8991);
+        let read = Some(sent + LeaseDuration::milliseconds(8990));
+        assert_eq!(old.inspect(read), LeaseState::Expired);
+        assert_eq!(old_remote.inspect(read), LeaseState::Expired);
+        assert_eq!(recent.inspect(read), LeaseState::Valid);
+        assert_eq!(recent_remote.inspect(read), LeaseState::Valid);
     }
 
     #[test]
     fn test_ptp_drift_and_offset_step() {
         let mut sampler = Sampler::new(&Config::default());
-        let mut raw = nanos(monotonic_raw_now());
-        sampler.observe(raw, i128::from(raw), raw);
-        // Gain 20 ms per lease window, reaching 60 ms across three windows.
-        for gain_ms in [20, 40, 60] {
-            raw += sampler.lease_cap_ns;
-            sampler.observe(raw, i128::from(raw) + gain_ms * 1_000_000, raw);
+        // Each 20 ms gain is more than a lease apart.
+        sampler.observe_ms(0, 0, 0);
+        for i in 1..=3 {
+            let raw = i * 9000;
+            sampler.observe_ms(raw, i128::from(i) * 9020, raw);
             assert!(sampler.clock.window().is_some());
         }
-        // RAW advances 100 ms and PTP advances 40 ms. Keep the same lease window.
-        let window = sampler.clock.window();
-        raw += 100_000_000;
-        sampler.observe(raw, i128::from(raw), raw);
-        assert_eq!(sampler.clock.window(), window);
-        // A subsequent gain of exactly 50 ms from that new low fences the lease.
-        raw += 1_000_000;
-        sampler.observe(raw, i128::from(raw) + 50_000_000, raw);
+        let window = sampler.clock.window().unwrap();
+        // RAW gains 60 ms. Only the subsequent 50 ms PTP gain fences reads.
+        sampler.observe_ms(27_100, 27_100, 27_100);
+        assert_eq!(sampler.clock.window(), Some(window));
+        sampler.observe_ms(27_101, 27_151, 27_101);
         assert!(sampler.clock.window().is_none());
     }
 
     #[test]
-    fn test_ptp_device_outage_preserves_grants_until_observed_clock_step() {
+    fn test_ptp_device_outage() {
         let mut sampler = Sampler::new(&Config::default());
-        let clock = sampler.clock.clone();
-        let before = nanos(monotonic_raw_now());
         sampler.on_read_error(); // Device missing at startup.
-        let since = clock.window().unwrap();
-        let raw = before + sampler.threshold_ns;
-        sampler.observe(before, 0, raw); // Too slow to establish a baseline.
+        let since = sampler.clock.window().unwrap();
+        sampler.observe_ms(0, 0, 50); // Too slow to establish a baseline.
         assert!(sampler.last_sample.is_none());
-        sampler.observe(raw, i128::from(raw), raw);
-        assert_eq!(clock.window(), Some(since));
+        sampler.observe_ms(51, 51, 51);
+        sampler.observe_ms(52, 52, 52);
+        assert_eq!(sampler.clock.window(), Some(since));
 
-        // Keep the pre-gap offset even when the outage exceeds the lease window.
-        let mut later = raw;
-        for gain in [0, sampler.threshold_ns / 2] {
-            sampler.on_read_error();
-            later += sampler.lease_cap_ns * 2;
-            sampler.observe(later, i128::from(later + gain), later);
-            assert_eq!(clock.window(), Some(since));
-        }
-        later += 1;
-        sampler.observe(later, i128::from(later + sampler.threshold_ns), later);
-        assert!(clock.window().is_none());
+        // A 25 ms gain across the outage still counts toward the next 25 ms.
         sampler.on_read_error();
-        assert!(clock.window().is_none());
+        assert_eq!(sampler.clock.window(), Some(since));
+        sampler.observe_ms(20_000, 20_025, 20_000);
+        assert_eq!(sampler.clock.window(), Some(since));
+        sampler.observe_ms(20_001, 20_051, 20_001);
+        assert!(sampler.clock.window().is_none());
+        sampler.on_read_error();
+        assert!(sampler.clock.window().is_none());
     }
 
     #[test]
     fn test_ptp_offset_measurement_uncertainty() {
         let mut sampler = Sampler::new(&Config::default());
-        let start = nanos(monotonic_raw_now());
-        let ms = 1_000_000;
-        sampler.observe(start, i128::from(start), start);
-        sampler.observe(start + ms, i128::from(start + 11 * ms), start + 21 * ms);
+        sampler.observe_ms(0, 0, 0);
+        sampler.observe_ms(1, 11, 21);
         assert!(sampler.clock.window().is_some());
-        // Midpoints differ by 35 ms. Each sample has 10 ms of uncertainty,
-        // so the two actual offsets could be 55 ms apart.
-        sampler.observe(
-            start + 25 * ms,
-            i128::from(start + 70 * ms),
-            start + 45 * ms,
-        );
-        assert!(sampler.clock.window().is_none());
+        // The midpoints differ by 35 ms, but each has 10 ms of uncertainty.
+        sampler.observe_ms(25, 70, 45);
+        assert!(sampler.clock.window().is_none()); // Up to 55 ms of gain.
     }
 
     #[test]
     fn test_ptp_sampling_gap_and_backward_step() {
         let mut sampler = Sampler::new(&Config::default());
-        sample(&mut sampler, 0);
-        sample(&mut sampler, 0);
+        sampler.observe_ms(0, 0, 0);
+        sampler.observe_ms(1, 1, 1);
         let window = sampler.clock.window().unwrap();
-        let raw = nanos(monotonic_raw_now());
-        let end = raw + sampler.threshold_ns;
-        // Discard a slow read even if its value appears to go backwards.
-        sampler.observe(raw, 0, end);
-        sampler.observe(end, i128::from(end), end);
+        sampler.observe_ms(2, 0, 52); // Discard the slow read.
+        sampler.observe_ms(53, 53, 53);
         assert_eq!(sampler.clock.window(), Some(window));
 
-        let late = end + sampler.threshold_ns;
-        sampler.observe(late, i128::from(end - 1), late);
-        assert!(sampler.clock.window().is_none()); // backward
-        sampler.observe(late + 1, i128::from(end - 1), late + 1);
-        assert!(sampler.clock.window().is_none()); // stalled
-        sampler.observe(late + 2, i128::from(end), late + 2);
+        sampler.observe_ms(103, 52, 103); // Backward, even after a gap.
+        assert!(sampler.clock.window().is_none());
+        sampler.observe_ms(104, 52, 104); // Stalled.
+        assert!(sampler.clock.window().is_none());
+        sampler.observe_ms(105, 53, 105);
         assert!(sampler.clock.window().is_some());
     }
 }

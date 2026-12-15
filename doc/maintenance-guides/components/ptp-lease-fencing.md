@@ -44,9 +44,10 @@ before the leader processes the replies.
 3. **Reopening at 150 ms.** The sampler uses the sample that triggered the
    fence as its new baseline. If the next usable sample passes the clock
    checks at 150 ms, the sampler sets `since` to 150 ms. The 120 ms round
-   can still complete the original read under the usual Raft checks. Since
-   it predates the new window, it cannot renew the lease and `ptp_covers`
-   prevents new reads from joining that batch.
+   can still complete the original read, but it cannot renew the lease or
+   accept new reads. The peer checks the batch's start time against the
+   Store's `since` so concurrent reads can share a new ReadIndex round
+   even after the Region's lease expires.
 4. **Recovery.** A write proposed at 160 ms can renew this Region's lease
    once committed. The peer expires the old `RemoteLease` and publishes a new
    one. This advances the read delegate's `last_valid_ts`, forcing an older
@@ -75,7 +76,9 @@ A follower can count its first election tick immediately after a heartbeat.
 With the defaults, it can start an election after 9 s. RAW can lose nearly
 50 ms without triggering the fence, so [`store/config.rs`][config] caps the
 lease at `10 s - 1 s - 50 ms = 8.95 s`. A shorter configured lease
-stays unchanged. A zero cap disables sampling and lease reads.
+stays unchanged. The default lease check interval is one quarter of the
+effective lease. With Region hibernation enabled, renewal starts that far
+ahead of expiry by default. A zero cap disables sampling and lease reads.
 
 ## Device errors and slow samples
 

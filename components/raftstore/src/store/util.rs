@@ -575,10 +575,6 @@ impl Lease {
         self.ptp_grant.as_ref().is_some_and(|g| !g.is_current())
     }
 
-    pub(super) fn ptp_covers(&self, ts: Timespec) -> bool {
-        self.ptp_grant.as_ref().is_some_and(|g| g.covers(ts))
-    }
-
     /// Renew the lease to the bound.
     pub fn renew(&mut self, send_ts: Timespec) {
         let bound = self.next_expired_time(send_ts);

@@ -351,12 +351,10 @@ pub struct Config {
     // The lease provided by a successfully proposed and applied entry.
     pub raft_store_max_leader_lease: ReadableDuration,
 
-    // Interval of scheduling a tick to check the leader lease.
-    // It will be set to raft_store_max_leader_lease/4 by default.
+    // Check the leader lease every quarter of the effective lease by default.
     pub check_leader_lease_interval: ReadableDuration,
 
-    // Check if leader lease will expire at `current_time + renew_leader_lease_advance_duration`.
-    // It will be set to raft_store_max_leader_lease/4 by default.
+    // With hibernation, default to renewing a quarter of the effective lease before expiry.
     pub renew_leader_lease_advance_duration: ReadableDuration,
 
     // Set true to allow handling request vote messages within one election time
@@ -829,14 +827,17 @@ impl Config {
     }
 
     pub fn raft_store_max_leader_lease(&self) -> TimeDuration {
-        let configured = self.raft_store_max_leader_lease.0;
-        let effective = if self.enable_ptp_lease_fence {
+        TimeDuration::try_from(self.effective_leader_lease().0).unwrap()
+    }
+
+    fn effective_leader_lease(&self) -> ReadableDuration {
+        let configured = self.raft_store_max_leader_lease;
+        if self.enable_ptp_lease_fence {
             // A shorter configured lease already leaves the required margin.
-            configured.min(self.ptp_lease_cap())
+            configured.min(ReadableDuration(self.ptp_lease_cap()))
         } else {
             configured
-        };
-        TimeDuration::try_from(effective).unwrap()
+        }
     }
 
     pub(super) fn ptp_lease_cap(&self) -> Duration {
@@ -1194,12 +1195,13 @@ impl Config {
             ));
         }
 
+        let quarter_lease = self.effective_leader_lease() / 4;
         if self.check_leader_lease_interval.as_millis() == 0 {
-            self.check_leader_lease_interval = self.raft_store_max_leader_lease / 4;
+            self.check_leader_lease_interval = quarter_lease;
         }
 
         if self.renew_leader_lease_advance_duration.as_millis() == 0 && self.hibernate_regions {
-            self.renew_leader_lease_advance_duration = self.raft_store_max_leader_lease / 4;
+            self.renew_leader_lease_advance_duration = quarter_lease;
         }
 
         #[cfg(not(any(test, feature = "testexport")))]
@@ -1713,22 +1715,24 @@ mod tests {
             assert!(validate(&mut cfg).is_err());
         }
         cfg.ptp_sample_interval = ReadableDuration::millis(5);
-        cfg.raft_store_max_leader_lease = ReadableDuration::secs(5);
-        assert_eq!(lease_ms(&cfg), 5000);
-        for (tick_ms, configured_ms, expected_ms) in [(10, 90, 10), (5, 45, 0)] {
+        // The configured lease can be shorter than the cap, capped, or disabled.
+        for (tick_ms, configured_ms, expected_ms) in [(1000, 5000, 5000), (10, 90, 10), (5, 45, 0)]
+        {
             cfg.raft_base_tick_interval = ReadableDuration::millis(tick_ms);
             cfg.raft_store_max_leader_lease = ReadableDuration::millis(configured_ms);
+            cfg.check_leader_lease_interval = ReadableDuration::ZERO;
+            cfg.renew_leader_lease_advance_duration = ReadableDuration::ZERO;
             validate(&mut cfg).unwrap();
             assert_eq!(lease_ms(&cfg), expected_ms);
+            let quarter = cfg.raft_store_max_leader_lease() / 4;
+            assert_eq!(cfg.check_leader_lease_interval(), quarter);
+            assert_eq!(cfg.renew_leader_lease_advance_duration(), quarter);
         }
         let mut hooks = Vec::new();
         let clock = crate::store::ptp::PtpClock::start(&cfg, &mut hooks).unwrap();
         assert!(hooks.is_empty());
-        assert!(
-            clock
-                .grant_after(tikv_util::time::monotonic_raw_now())
-                .is_none()
-        );
+        let now = tikv_util::time::monotonic_raw_now();
+        assert!(clock.grant_after(now).is_none());
     }
 
     #[test]
