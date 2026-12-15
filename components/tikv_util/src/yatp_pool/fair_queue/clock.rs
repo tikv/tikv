@@ -27,6 +27,11 @@ struct Demand {
 }
 
 impl FairClock {
+    #[cfg(test)]
+    pub(super) fn active_count(&self) -> usize {
+        self.active.len()
+    }
+
     pub(super) fn set_weight(&mut self, id: u64, old: u64, new: u64) {
         if old == new {
             return;

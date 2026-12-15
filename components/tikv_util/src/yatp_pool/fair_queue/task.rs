@@ -13,11 +13,11 @@ use std::{
 };
 
 use futures::task::AtomicWaker;
-use yatp::queue::multilevel::TaskLevelManager;
 
 use super::{
-    GroupPolicy, Shared,
+    Shared,
     execution::{self, PollChargeGuard},
+    scheduler::GroupHandle,
 };
 use crate::resource_control::TaskMetadata;
 
@@ -25,8 +25,7 @@ use crate::resource_control::TaskMetadata;
 /// stay weak; cancellation must still drop IO futures to break waker cycles.
 pub(super) struct TaskRecord {
     pub(super) id: u64,
-    pub(super) group: Arc<GroupPolicy>,
-    pub(super) history: Arc<TaskLevelManager>,
+    pub(super) group: Arc<GroupHandle>,
     pub(super) override_priority: u32,
     shared: Weak<Shared>,
     pub(super) cancelled: AtomicBool,
@@ -43,8 +42,7 @@ pub(super) struct TaskRecord {
 impl TaskRecord {
     pub(super) fn new(
         id: u64,
-        group: Arc<GroupPolicy>,
-        history: Arc<TaskLevelManager>,
+        group: Arc<GroupHandle>,
         override_priority: u32,
         shared: Weak<Shared>,
         counted: bool,
@@ -52,7 +50,6 @@ impl TaskRecord {
         Arc::new(Self {
             id,
             group,
-            history,
             override_priority,
             shared,
             counted,
@@ -181,7 +178,7 @@ impl FairCancellation {
         let entry = record
             .shared
             .upgrade()
-            .and_then(|shared| shared.scheduler.remove_queued(record.id));
+            .and_then(|shared| shared.scheduler.remove_queued(&record));
         record.cancel();
         drop(entry);
     }

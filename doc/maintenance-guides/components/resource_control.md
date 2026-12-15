@@ -150,23 +150,26 @@ The provider returns an `Arc<GroupPolicy>` containing canonical name, identity,
 configured priority, positive weight, and retirement state. The fair queue
 owns scheduling VT and the pool-wide CPU gate.
 
-`State::groups` stores one `GroupState` per RG generation. All priorities in
-the group share its committed VT, outstanding reservations, active dispatch
-count, live admission count, and task history. A request priority override
-selects its queue while preserving the group's accumulated service.
-Each business priority has its own lazily allocated `TaskQueues`, a three-level
-MLFQ with FIFO ordering within each level. `QueueKey = (priority, group_id)`
-identifies this queue for task lookup and cancellation. `FairTaskCell` wraps
-the YATP task cell and its task record.
+`Registry` owns the physical queues and `State` owns the service ledger.
+Both use the stable RG generation ID. A `GroupHandle` holds the policy, YATP
+task history, live-task count and dispatch count. It owns no queued tasks.
+A task record keeps its original admission handle. A dispatch holds the
+handle of the group serving the task, which can change to default after
+retirement. All priorities of a group share committed VT and reservations.
+
+Each RG has a mutex for its `GroupTasks`. Each business priority gets a lazy
+three-level MLFQ with FIFO ordering within a level. `QueueKey` identifies a
+priority and group. The group maps each queued task ID to its priority,
+level and sequence for immediate cancellation. `FairTaskCell` wraps the
+YATP task cell and its task record.
 
 Read the implementation under `components/tikv_util/src/yatp_pool/fair_queue/`
 in this order:
 
 - `mod.rs`: public interfaces and the YATP push/pop adapter.
-- `scheduler.rs` owns locked state transitions, placement, capacity and ready indexes.
+- `scheduler.rs` coordinates admission, publication, claims and service accounting.
 - `clock.rs` redistributes unused service at each effective priority.
-- `task_queues.rs`: `TaskQueues` orders tasks within one RG and business priority;
-  task history stays with the resource group's `TaskLevelManager`.
+- `task_queues.rs` owns each RG's MLFQs and cancellation positions.
 - `task.rs`: TaskRecord, permit, future slot and cancellation ownership.
 - `execution.rs`: TLS dispatch context, per-poll accounting and checkpoints.
 - `cpu_budget.rs`: the mutex-protected CPU bucket and cached dispatch decision.
@@ -246,7 +249,7 @@ Group-fair read admission and accounting:
   Both are fixed at pool startup.
 - YATP prestarts surplus physical workers for online growth, and its Custom
   queue can be popped before those workers park. The fair queue therefore
-  bounds active dispatches under its existing scheduler lock. The bound is
+  claims a slot under the scheduling lock. The limit is
   installed before workers start and updated by `scale_pool_size`. Only
   `Dispatch::drop` releases a slot; inline repolls and cancellation of a running
   task do not release it early. Lowering the bound lets current dispatches
@@ -256,7 +259,7 @@ Group-fair read admission and accounting:
   behavior: new submissions or worker turnover activate the additional threads.
 - Dispatch picks the highest runnable business priority, then the group with
   the lowest local position plus reservations and remote penalty. Each nonempty
-  `(priority, group_id)` has a ready-index entry. Selecting a task and reserving
+  `(priority, group_id)` has a ready-index entry. Selecting a level and reserving
   its slice update every runnable priority of that group under one lock, so the
   next worker sees the reservation even if it selects a different priority.
   Lower-priority work remains visible to eviction when its group also has
@@ -301,9 +304,8 @@ Group-fair read admission and accounting:
   temporary empty state of a retirement transfer. While CPU limited, `pop` can
   return a timed Pending on a positive hint. Always confirm Empty under the
   lock, including during parking validation, to avoid an indefinite sleep.
-  Derive empty/nonempty transitions from locked task locations, without an
-  atomic read on each queue operation. The publication helpers assume one
-  successful insertion/removal; reconsider their conditions for batch changes.
+  The hint follows the number of published, unclaimed entries in `State`.
+  A single publication can add several entries. A migration preserves depth.
 - A synchronous requeue may reuse its TaskRecord from ACTIVE only when both the
   scheduler ID and pool identity match. Release TLS borrows before touching
   wakers/history; the final locked enqueue still checks closed, cancelled and
@@ -318,8 +320,36 @@ Group-fair read admission and accounting:
   that bypass `pop`, and fallback accounting for internal tasks and early
   cancellation.
 
-Cancellation ownership lives in `tikv_util::yatp_pool::fair_queue`. The queue
-registry owns TaskRecords, permits weakly reference TaskRecords, and a TaskRecord weakly
+Queue concurrency in `tikv_util::yatp_pool::fair_queue`
+
+- Hold a registry read guard across insertion and publication, or across
+  selection and physical removal. Release the group mutex before locking
+  the scheduler. Consumers release the scheduler mutex before taking the
+  group mutex. This lets unrelated queues progress concurrently.
+- An insertion gets a sequence under its group mutex. Each priority and
+  level has a separate sequence. Publishing sequence N covers all earlier
+  insertions in the same FIFO. A slower producer that arrives later at
+  the scheduling lock cannot publish the same task twice. Never reset the
+  sequence on empty. Cancellation removes an entry without rewinding it.
+- Each worker claims one published entry from one level when it reserves
+  service. It takes the oldest remaining entry at that level under the
+  group mutex. Concurrent claims on the same level may finish in either
+  order. The service clock starts at the claim, so the projected interval
+  can include contention for physical removal.
+- Cancellation, eviction, retirement transfer and drain take the registry
+  write lock. They see neither pending publications nor incomplete claims.
+  Use exclusive access to edit queues directly. Destroy tasks after releasing
+  the locks. Never call an RG provider or task destructor during parking.
+- Admission reserves the group slot first and rolls it back if the global
+  reservation fails. An eviction can only free a strictly lower priority
+  admitted task charged against the limiting cap. After a shrink, skip
+  eviction if removing one task would still leave no capacity.
+- Task records are sharded by scheduler ID. A record remains reachable
+  across I/O. Lookup releases its shard lock before queue operations.
+  Snapshot depth and reservation totals are maintained incrementally.
+  Live tasks and active dispatches are independently sampled counters.
+
+Permits weakly reference task records. Each task record weakly
 references the task's `FutureSlot`. A slot owns a boxed pinned future behind a
 per-task mutex. Cancel uses `try_lock`, never waits for a running poll, and
 drops extracted futures outside locks to break IO-waker retention cycles.

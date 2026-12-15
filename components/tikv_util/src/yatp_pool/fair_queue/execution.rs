@@ -16,8 +16,8 @@ use yatp::{
 };
 
 use super::{
-    GroupPolicy, Shared,
-    scheduler::{QueueKey, ScheduledTask, weighted_vt},
+    Shared,
+    scheduler::{GroupHandle, QueueKey, ScheduledTask, weighted_vt},
     task::TaskRecord,
 };
 use crate::{task_reschedule::PollRescheduleContextGuard, time::LazyInstant};
@@ -42,7 +42,7 @@ pub(super) fn with_active_for_test<R>(
 // Exposed fields support white-box scheduler tests. Production code accesses
 // dispatch state through this module's execution APIs.
 pub(super) struct Dispatch {
-    pub(super) policy: Arc<GroupPolicy>,
+    pub(super) group: Arc<GroupHandle>,
     pub(super) shared: Arc<Shared>,
     pub(super) record: Arc<TaskRecord>,
     pub(super) queue_key: QueueKey,
@@ -76,7 +76,7 @@ pub(super) fn prepare_dispatch(shared: &Arc<Shared>, scheduled: ScheduledTask) -
         *p.borrow_mut() = Some(Dispatch {
             shared: shared.clone(),
             record: entry.record,
-            policy: scheduled.policy,
+            group: scheduled.group,
             queue_key: scheduled.queue_key,
             weight: scheduled.weight,
             reserved_vt: scheduled.reserved_vt,
@@ -132,7 +132,7 @@ impl Dispatch {
         if !self.needs_settlement {
             // FutureRunner can repoll inline. Capture a new slice weight while
             // retaining the dispatch group queue, including after a metadata update.
-            self.weight = self.policy.weight();
+            self.weight = self.group.policy.weight();
             self.reserved_vt = weighted_vt(self.shared.config.slice_precharge, self.weight);
             self.reserved_at = self
                 .shared
@@ -149,11 +149,8 @@ impl Dispatch {
 impl Drop for Dispatch {
     fn drop(&mut self) {
         self.settle();
-        let release = self
-            .shared
-            .scheduler
-            .finish_dispatch(self.queue_key, &self.record);
-        if release {
+        self.shared.scheduler.finish_dispatch(&self.group);
+        if !self.record.counted {
             self.record.release();
         }
     }

@@ -146,7 +146,6 @@ pub struct FairQueueStats {
 
 struct Shared {
     provider: Arc<dyn GroupProvider>,
-    default_policy: Arc<GroupPolicy>,
     config: FairQueueConfig,
     scheduler: Scheduler,
     cpu_budget: CpuBudget,
@@ -163,11 +162,10 @@ impl FairQueue {
         assert!(config.cpu_ratio.is_finite() && config.cpu_ratio > 0.0 && config.cpu_ratio <= 1.0);
         assert!(config.max_tasks > 0 && config.max_tasks_per_group > 0);
         let default_policy = provider.group("default");
-        let scheduler = Scheduler::new(&default_policy, config);
+        let scheduler = Scheduler::new(default_policy, config);
         Arc::new(Self {
             shared: Arc::new(Shared {
                 provider,
-                default_policy,
                 config,
                 scheduler,
                 cpu_budget: CpuBudget::new(
@@ -207,9 +205,7 @@ impl FairQueue {
     /// Remote service affects ordering only, independently of local fairness
     /// and CPU accounting.
     pub fn charge_remote_penalty(&self, policy: &Arc<GroupPolicy>, cost: Duration) {
-        self.shared
-            .scheduler
-            .charge_remote_penalty(policy, &self.shared.default_policy, cost);
+        self.shared.scheduler.charge_remote_penalty(policy, cost);
     }
 
     /// The permit covers the entire future, including asynchronous waiting.
@@ -221,7 +217,7 @@ impl FairQueue {
             .group(std::str::from_utf8(metadata.group_name()).unwrap_or("default"));
         self.shared
             .scheduler
-            .try_acquire(&self.shared, policy, metadata.override_priority())
+            .try_acquire(&self.shared, &policy, metadata.override_priority())
     }
 }
 
@@ -258,25 +254,22 @@ impl TaskQueue<TaskCell> for FairQueue {
                     .shared
                     .provider
                     .group(std::str::from_utf8(metadata.group_name()).unwrap_or("default"));
-                self.shared.scheduler.create_internal_record(
+                let Some(record) = self.shared.scheduler.create_internal_record(
                     &self.shared,
-                    policy,
+                    &policy,
                     metadata.override_priority(),
-                )
+                ) else {
+                    return;
+                };
+                record
             }
         };
         // TLS borrows and scheduler guards have ended before any reentrant
         // destruction or task-history work.
         drop(record.waker.take());
-        let policy = if record.group.is_retired() {
-            self.shared.default_policy.clone()
-        } else {
-            record.group.clone()
-        };
-        record.history.adjust_task_level(&mut task);
+        record.group.history.adjust_task_level(&mut task);
         let level = task.mut_extras().current_level() as usize;
         if let Err(entry) = self.shared.scheduler.enqueue(
-            &policy,
             level,
             FairTaskCell {
                 task_cell: task,
@@ -295,11 +288,11 @@ impl TaskQueue<TaskCell> for FairQueue {
         // even after the scheduler mutex has been released.
         loop {
             let retry_at = self.shared.cpu_budget.retry_at();
-            let scheduled = match self.shared.scheduler.pop(
-                retry_at,
-                &self.shared.default_policy,
-                self.shared.config.slice_precharge,
-            ) {
+            let scheduled = match self
+                .shared
+                .scheduler
+                .pop(retry_at, self.shared.config.slice_precharge)
+            {
                 Selection::Empty => return PopResult::Empty,
                 Selection::Pending {
                     retry_at,

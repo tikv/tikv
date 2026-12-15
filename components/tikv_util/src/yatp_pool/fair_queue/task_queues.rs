@@ -1,11 +1,17 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::Duration,
+};
 
 use rand::Rng;
 use yatp::queue::multilevel::LEVEL_NUM;
 
-use super::scheduler::FairTaskCell;
+use super::{MAX_PRIORITY, scheduler::FairTaskCell, task::TaskRecord};
+
+// Index directly by business priority. Slot zero is unused.
+pub(super) const PRIORITY_SLOTS: usize = MAX_PRIORITY as usize + 1;
 
 /// Accumulated running-time thresholds used by YATP's task history to select
 /// levels 1 and 2. These do not set the duration of a worker's dispatch slice.
@@ -20,6 +26,83 @@ const LEVEL0_CHANCE: u32 = 80;
 const LEVEL1_CHANCE: u32 = 16;
 const LEVEL1_CUMULATIVE_CHANCE: u32 = LEVEL0_CHANCE + LEVEL1_CHANCE;
 
+/// Physical queues and exact cancellation positions belong to one RG. The
+/// scheduler only needs per-level counts to issue a dequeue claim.
+#[derive(Default)]
+pub(super) struct GroupTasks {
+    queues: [Option<Box<TaskQueues>>; PRIORITY_SLOTS],
+    positions: HashMap<u64, (u32, usize, u64)>,
+}
+
+impl GroupTasks {
+    pub(super) fn push(&mut self, p: u32, level: usize, entry: FairTaskCell) -> u64 {
+        let queue = self.queues[p as usize].get_or_insert_with(Default::default);
+        let id = entry.record.id;
+        let seq = queue.append(level, entry);
+        assert!(
+            self.positions.insert(id, (p, level, seq)).is_none(),
+            "task enqueued twice"
+        );
+        seq
+    }
+
+    pub(super) fn take(&mut self, p: u32, level: usize) -> FairTaskCell {
+        let entry = self.queues[p as usize].as_mut().unwrap().take(level);
+        self.positions.remove(&entry.record.id);
+        entry
+    }
+
+    pub(super) fn remove(&mut self, id: u64) -> Option<(u32, usize, FairTaskCell)> {
+        let (p, level, seq) = self.positions.remove(&id)?;
+        let entry = self.queues[p as usize]
+            .as_mut()
+            .unwrap()
+            .remove(level, seq)
+            .unwrap();
+        Some((p, level, entry))
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.positions.is_empty()
+    }
+
+    pub(super) fn eviction_candidate(&self, p: u32, owner: Option<u64>) -> Option<u64> {
+        self.queues[p as usize].as_ref()?.eviction_candidate(|rec| {
+            rec.counted && owner.is_none_or(|id| rec.group.policy.id() == id)
+        })
+    }
+
+    pub(super) fn drain_into(&mut self, entries: &mut Vec<FairTaskCell>) {
+        self.positions.clear();
+        for queue in self.queues.iter_mut().flatten() {
+            entries.extend(queue.drain());
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn issued(&self, p: u32) -> u64 {
+        self.queues[p as usize]
+            .as_ref()
+            .unwrap()
+            .sequence
+            .iter()
+            .sum()
+    }
+
+    /// Picks an initial level with probabilities 80%, 16%, and 4%, then
+    /// searches subsequent levels cyclically when the selected level is
+    /// empty. These probabilities do not specify CPU shares or a wait bound.
+    pub(super) fn choose_level(queued: &[usize; LEVEL_NUM]) -> usize {
+        if queued[1] == 0 && queued[2] == 0 {
+            debug_assert!(queued[0] > 0);
+            return 0;
+        }
+        let first =
+            TaskQueues::level_for_roll(rand::thread_rng().gen_range(0..LEVEL_SELECTION_TOTAL));
+        TaskQueues::choose_from(first, queued).unwrap()
+    }
+}
+
 /// Multilevel task ordering within one group queue. The scheduler owns
 /// synchronization and assigns task levels; this queue preserves sequence
 /// order within each level.
@@ -27,48 +110,58 @@ const LEVEL1_CUMULATIVE_CHANCE: u32 = LEVEL0_CHANCE + LEVEL1_CHANCE;
 /// Ordered maps also allow immediate cancellation by the scheduler's stored
 /// (level, sequence) key and tail selection for admission eviction.
 #[derive(Default)]
-pub(super) struct TaskQueues {
+struct TaskQueues {
     levels: [BTreeMap<u64, FairTaskCell>; LEVEL_NUM],
+    sequence: [u64; LEVEL_NUM],
 }
 
 impl TaskQueues {
-    /// Inserts a task using the scheduler's unique enqueue sequence.
-    pub(super) fn push(&mut self, level: usize, sequence: u64, entry: FairTaskCell) {
+    fn append(&mut self, level: usize, entry: FairTaskCell) -> u64 {
+        let seq = self.sequence[level]
+            .checked_add(1)
+            .expect("fair queue sequence exhausted");
+        self.sequence[level] = seq;
+        self.push(level, seq, entry);
+        seq
+    }
+
+    fn push(&mut self, level: usize, sequence: u64, entry: FairTaskCell) {
         self.levels[level].insert(sequence, entry);
     }
 
-    /// Picks an initial level with probabilities 80%, 16%, and 4%, then
-    /// searches subsequent levels cyclically when the selected level is
-    /// empty. These probabilities do not specify CPU shares or a wait bound.
-    pub(super) fn pop(&mut self) -> Option<(usize, FairTaskCell)> {
-        let first = Self::level_for_roll(rand::thread_rng().gen_range(0..LEVEL_SELECTION_TOTAL));
-        self.pop_from(first)
+    fn choose_from(first: usize, queued: &[usize; LEVEL_NUM]) -> Option<usize> {
+        (0..LEVEL_NUM)
+            .map(|offset| (first + offset) % LEVEL_NUM)
+            .find(|&level| queued[level] != 0)
     }
 
-    pub(super) fn remove(&mut self, level: usize, sequence: u64) -> Option<FairTaskCell> {
+    fn take(&mut self, level: usize) -> FairTaskCell {
+        self.levels[level].pop_first().unwrap().1
+    }
+
+    fn remove(&mut self, level: usize, sequence: u64) -> Option<FairTaskCell> {
         self.levels[level].remove(&sequence)
     }
 
     /// Returns the newest task in the lowest-priority nonempty level. Evicting
     /// its tail preserves older queued work that has already waited for
     /// service.
-    pub(super) fn eviction_candidate(&self) -> Option<u64> {
+    fn eviction_candidate(&self, eligible: impl Fn(&TaskRecord) -> bool) -> Option<u64> {
         self.levels
             .iter()
             .rev()
-            .find_map(|queue| queue.last_key_value().map(|(_, entry)| entry.record.id))
+            .flat_map(|level| level.values().rev())
+            .find(|entry| eligible(&entry.record))
+            .map(|entry| entry.record.id)
     }
 
-    pub(super) fn len(&self) -> usize {
-        self.levels.iter().map(BTreeMap::len).sum()
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
         self.levels.iter().all(BTreeMap::is_empty)
     }
 
     /// Transfers ownership so callers can destroy tasks after releasing locks.
-    pub(super) fn drain(&mut self) -> impl Iterator<Item = FairTaskCell> + use<> {
+    fn drain(&mut self) -> impl Iterator<Item = FairTaskCell> + use<> {
         std::mem::take(&mut self.levels)
             .into_iter()
             .flat_map(BTreeMap::into_values)
@@ -84,44 +177,32 @@ impl TaskQueues {
             LEVEL_NUM - 1
         }
     }
-
-    fn pop_from(&mut self, first: usize) -> Option<(usize, FairTaskCell)> {
-        (0..LEVEL_NUM).find_map(|offset| {
-            let level = (first + offset) % LEVEL_NUM;
-            self.levels[level]
-                .pop_first()
-                .map(|(_, entry)| (level, entry))
-        })
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Weak};
 
-    use yatp::{
-        queue::{Extras, multilevel::TaskLevelManager},
-        task::future::TaskCell,
-    };
+    use yatp::{queue::Extras, task::future::TaskCell};
 
     use super::{
-        super::{GroupPolicy, task::TaskRecord},
+        super::{GroupPolicy, scheduler::GroupHandle},
         *,
     };
 
     fn entry(id: u64) -> FairTaskCell {
         let policy = Arc::new(GroupPolicy::new(0, "default".into(), 8, 10_000));
-        let history = Arc::new(TaskLevelManager::new(LEVEL_TIME_THRESHOLDS, None));
+        let group = Arc::new(GroupHandle::new(policy));
         FairTaskCell {
             task_cell: TaskCell::new(async {}, Extras::new_multilevel(id, None)),
-            record: TaskRecord::new(id, policy, history, 0, Weak::new(), false),
+            record: TaskRecord::new(id, group, 0, Weak::new(), false),
         }
     }
 
     fn pop_id(queue: &mut TaskQueues, first: usize) -> Option<(usize, u64)> {
-        queue
-            .pop_from(first)
-            .map(|(level, entry)| (level, entry.record.id))
+        let counts = std::array::from_fn(|i| queue.levels[i].len());
+        let level = TaskQueues::choose_from(first, &counts)?;
+        Some((level, queue.take(level).record.id))
     }
 
     #[test]
@@ -135,7 +216,7 @@ mod tests {
                 assert_eq!(pop_id(&mut queue, level), Some((level, id)));
             }
             assert!(queue.is_empty());
-            assert!(queue.pop().is_none());
+            assert!(pop_id(&mut queue, level).is_none());
         }
     }
 
@@ -176,15 +257,15 @@ mod tests {
         queue.push(1, 1, entry(2));
         queue.push(2, 10, entry(3));
         queue.push(2, 20, entry(4));
-        assert_eq!(queue.eviction_candidate(), Some(4));
+        assert_eq!(queue.eviction_candidate(|_| true), Some(4));
         assert_eq!(queue.remove(2, 20).unwrap().record.id, 4);
-        assert_eq!(queue.eviction_candidate(), Some(3));
+        assert_eq!(queue.eviction_candidate(|_| true), Some(3));
         queue.remove(2, 10);
-        assert_eq!(queue.eviction_candidate(), Some(2));
+        assert_eq!(queue.eviction_candidate(|_| true), Some(2));
         queue.remove(1, 1);
-        assert_eq!(queue.eviction_candidate(), Some(1));
+        assert_eq!(queue.eviction_candidate(|_| true), Some(1));
         queue.remove(0, 30);
-        assert_eq!(queue.eviction_candidate(), None);
+        assert_eq!(queue.eviction_candidate(|_| true), None);
     }
 
     #[test]
