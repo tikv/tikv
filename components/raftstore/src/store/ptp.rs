@@ -68,7 +68,7 @@ impl PtpClock {
         }
         let mut sampler = Sampler::new(cfg);
         let clock = sampler.clock.clone();
-        if cfg.ptp_lease_cap().is_zero() {
+        if sampler.lease_cap_ns == 0 {
             warn!("using quorum reads because the PTP margin leaves no time for a local lease");
         } else {
             let interval = cfg.ptp_sample_interval.0;
@@ -108,7 +108,7 @@ impl PtpGrant {
 struct Sampler {
     clock: Arc<PtpClock>,
     threshold_ns: u64,
-    history_ns: u64,
+    lease_cap_ns: u64,
     // Increasing lower bounds on PTP - RAW over the lease window.
     min_offsets: VecDeque<(u64, i128)>,
     last_ptp: Option<i128>,
@@ -123,7 +123,7 @@ impl Sampler {
         Self {
             clock: Arc::default(),
             threshold_ns: u64::try_from(threshold.as_nanos()).unwrap_or(u64::MAX),
-            history_ns: u64::try_from(cfg.ptp_lease_cap().as_nanos()).unwrap_or(u64::MAX),
+            lease_cap_ns: u64::try_from(cfg.ptp_lease_cap().as_nanos()).unwrap_or(u64::MAX),
             min_offsets: VecDeque::new(),
             last_ptp: None,
             startup: true,
@@ -134,7 +134,7 @@ impl Sampler {
         if after - before >= self.threshold_ns {
             return;
         }
-        let oldest = after.saturating_sub(self.history_ns);
+        let oldest = after.saturating_sub(self.lease_cap_ns);
         let offsets = &mut self.min_offsets;
         // A quorum round can start between samples. Keep the preceding offset
         // until leases from the end of that gap expire.
@@ -406,7 +406,7 @@ mod tests {
         sampler.observe(raw, i128::from(raw), raw);
         // Gain 20 ms per lease window, reaching 60 ms across three windows.
         for gain_ms in [20, 40, 60] {
-            raw += sampler.history_ns;
+            raw += sampler.lease_cap_ns;
             sampler.observe(raw, i128::from(raw) + gain_ms * 1_000_000, raw);
             assert!(sampler.clock.window().is_some());
         }
@@ -438,7 +438,7 @@ mod tests {
         let mut later = raw;
         for gain in [0, sampler.threshold_ns / 2] {
             sampler.on_read_error();
-            later += sampler.history_ns * 2;
+            later += sampler.lease_cap_ns * 2;
             sampler.observe(later, i128::from(later + gain), later);
             assert_eq!(clock.window(), Some(since));
         }

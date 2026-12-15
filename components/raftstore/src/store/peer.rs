@@ -2555,10 +2555,13 @@ where
                     // should be updated to
                     //   send_to_quorum_ts + max_lease
                     // as the comments in `Lease` explain.
-                    // Without PTP, election initializes the lease immediately. With
-                    // PTP, only a quorum round started in the current window can grant it.
                     let progress_term = ReadProgress::term(self.term());
                     self.update_read_progress(ctx, progress_term);
+                    // The VM may freeze after we win the election but before we
+                    // handle this role change. Using the current time could grant
+                    // a fresh lease based on pre-freeze votes. With PTP, wait
+                    // for quorum confirmation of a write or ReadIndex started
+                    // in the current PTP window.
                     if ctx.ptp_clock.is_none() {
                         self.maybe_renew_leader_lease(monotonic_raw_now(), ctx);
                     }
@@ -4433,6 +4436,9 @@ where
         let now = monotonic_raw_now();
         if self.is_leader() {
             let lease_state = self.inspect_lease();
+            // `can_amend_read` allows batching even after the lease expires.
+            // With PTP, only join a batch started in the current window so
+            // a new read cannot reuse quorum replies from before a freeze.
             if can_amend_read::<Callback<EK::Snapshot>>(
                 self.pending_reads.back().filter(|read| {
                     poll_ctx.ptp_clock.is_none() || self.leader_lease.ptp_covers(read.propose_time)
