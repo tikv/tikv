@@ -906,6 +906,8 @@ impl AutoSplitController {
             LOAD_BASE_SPLIT_REGION_LOAD_VEC.with_label_values(&["bytes_kib"]);
         self.recorders
             .retain(|region_id, _| !split_validator.is_disabled(*region_id));
+        self.cpu_top_fallback_suppressions
+            .retain(|region_id, _| !split_validator.is_disabled(*region_id));
         for (region_id, region_infos) in region_infos_map {
             if split_validator.is_disabled(region_id) {
                 continue;
@@ -2239,6 +2241,9 @@ mod tests {
         auto_split_controller
             .recorders
             .insert(2, Recorder::new(auto_split_controller.cfg.detect_times));
+        let hottest_key_range = build_key_range(b"a", b"m", false);
+        auto_split_controller.record_cpu_top_fallback(1, &hottest_key_range);
+        auto_split_controller.record_cpu_top_fallback(2, &hottest_key_range);
         let split_validator = SplitValidator::new();
         split_validator.disable(1);
         let (mut ctx, read_stats_receiver, cpu_stats_receiver) =
@@ -2254,6 +2259,16 @@ mod tests {
 
         assert!(!auto_split_controller.recorders.contains_key(&1));
         assert!(auto_split_controller.recorders.contains_key(&2));
+        assert!(
+            !auto_split_controller
+                .cpu_top_fallback_suppressions
+                .contains_key(&1)
+        );
+        assert!(
+            auto_split_controller
+                .cpu_top_fallback_suppressions
+                .contains_key(&2)
+        );
     }
 
     fn dispatch_split_cfg_change(

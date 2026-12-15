@@ -152,7 +152,7 @@ Load-based split accounting and state:
   region numerator and hottest-range ranking must use unified-read CPU time.
 - Disabling CPU-based detection still drains queued resource-metering records.
   Split-config changes and per-region split-validator disables discard prior
-  controller detection history.
+  recorder history and CPU-top fallback suppressions.
 - Unified-read-pool capacity is published after each applied resize and shared
   as authoritative current state rather than queued resize events. The current
   busy gate reloads that state without interrupting normal QPS and byte
