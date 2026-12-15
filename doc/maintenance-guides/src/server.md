@@ -157,6 +157,15 @@ High-risk service contracts:
   `mvcc-read-aware-enabled` is set, the final score adds
   `mvcc_versions_scanned * mvcc-read-weight` to the base score of any Region
   with tombstones or discardable versions, so it can raise a zero base score.
+  Candidates with measured reclaimable bytes rank above candidates without
+  them, whatever their scores: a version-count score is in different units and
+  orders of magnitude larger, so comparing the two directly lets unmeasured
+  Regions fill the bounded candidate heap. The score, including the MVCC-read
+  term, orders candidates within each group. After each compaction the Region
+  is scored again. If the score is still at least 80% of what it was, the
+  compaction made no progress, and the Region is skipped for one check
+  interval, doubling on each further compaction without progress up to one
+  hour, so it can't take a slot every round.
   The default byte threshold is 384 MiB, aligned with the default
   `coprocessor.region-max-size`; it remains an independent GC setting and
   should be tuned separately for custom Region sizes. Candidates admitted through
@@ -195,7 +204,8 @@ High-risk service contracts:
   counts include keys outside the Region and are in different units. The
   version-count fallback is only for SSTs without range properties, SSTs with
   only tombstones, or an unavailable default-CF size, and only when no
-  reclaimable bytes were measured.
+  reclaimable bytes were measured. A version-count score must never outrank a
+  measured byte score.
 
 ## Observability And Operational Signals
 

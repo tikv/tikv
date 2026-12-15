@@ -11,6 +11,7 @@ use std::{
     vec::Vec,
 };
 
+use collections::HashMap;
 use engine_traits::{
     CF_DEFAULT, CF_WRITE, KvEngine, ManualCompactionOptions, MvccProperties, Range,
     TableProperties, TablePropertiesCollection, UserCollectedProperties,
@@ -101,6 +102,11 @@ lazy_static::lazy_static! {
         exponential_buckets(1024.0 * 1024.0, 2.0, 20).unwrap()
     ).unwrap();
 
+    pub static ref AUTO_COMPACTION_NO_PROGRESS_TOTAL: IntCounter = register_int_counter!(
+        "tikv_auto_compaction_no_progress_total",
+        "Number of auto compactions that left the Region's score almost unchanged"
+    ).unwrap();
+
     pub static ref AUTO_COMPACTION_SPLIT_FAILURE_HINTS_TOTAL: IntCounter = register_int_counter!(
         "tikv_auto_compaction_split_failure_hints_total",
         "Number of no-valid-split-key hints received by auto compaction"
@@ -151,6 +157,14 @@ const RECLAIMABLE_BYTES_PER_SCORE: f64 = 1024.0 * 1024.0;
 /// It equals the score of one reclaimable byte, so the Region stays a candidate
 /// but ranks below every Region with a larger measured estimate.
 const UNMEASURED_RECLAIMABLE_SCORE: f64 = 1.0 / RECLAIMABLE_BYTES_PER_SCORE;
+
+/// A compaction that leaves a candidate with at least this fraction of its
+/// score made no progress.
+const NO_PROGRESS_SCORE_RATIO: f64 = 0.8;
+
+/// Longest time a Region that makes no progress is skipped, unless the check
+/// interval is longer.
+const MAX_NO_PROGRESS_BACKOFF: Duration = Duration::from_secs(60 * 60);
 
 /// Minimum interval between split-failure-triggered full-store scans. Hints are
 /// coalesced, but this cooldown still bounds the metadata work caused by a
@@ -399,6 +413,15 @@ fn estimate_reclaimable_bytes(
     write_bytes.saturating_add(default_bytes)
 }
 
+impl CompactionCandidate {
+    /// Whether the score is in reclaimable-byte units. Without measured bytes
+    /// the score is a version count taken from whole SSTs, which includes keys
+    /// outside the Region and is in different units.
+    fn is_measured(&self) -> bool {
+        self.estimated_reclaimable_bytes > 0
+    }
+}
+
 impl PartialEq for CompactionCandidate {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other) == std::cmp::Ordering::Equal
@@ -414,12 +437,44 @@ impl PartialOrd for CompactionCandidate {
 }
 
 impl Ord for CompactionCandidate {
+    /// Measured candidates rank above unmeasured ones whatever their scores.
+    /// A version-count score is orders of magnitude larger than a byte score
+    /// for the same garbage, so comparing them directly lets unmeasured Regions
+    /// fill the bounded heap and starve the measured ones.
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.score
-            .partial_cmp(&other.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        self.is_measured()
+            .cmp(&other.is_measured())
+            .then_with(|| {
+                self.score
+                    .partial_cmp(&other.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
             .then_with(|| self.tiebreak.cmp(&other.tiebreak))
     }
+}
+
+/// Skips a Region whose compactions keep leaving its score almost unchanged.
+/// Its garbage is then out of the compaction's reach, e.g. counted from keys
+/// that other Regions own in a shared SST, and compacting it every round would
+/// take a slot from Regions that can be cleaned.
+struct NoProgressBackoff {
+    /// Consecutive compactions without progress.
+    strikes: u32,
+    retry_at: Instant,
+}
+
+/// Whether a compaction left a candidate about as dirty as it was. A change of
+/// score units counts as progress, because the two scores can't be compared.
+fn compaction_made_no_progress(before: &CompactionCandidate, after: &CompactionCandidate) -> bool {
+    before.is_measured() == after.is_measured()
+        && after.score >= before.score * NO_PROGRESS_SCORE_RATIO
+}
+
+/// The first strike skips one round and each further strike doubles the wait.
+fn no_progress_backoff(strikes: u32, check_interval: Duration) -> Duration {
+    check_interval
+        .saturating_mul(1u32 << strikes.saturating_sub(1).min(16))
+        .min(MAX_NO_PROGRESS_BACKOFF.max(check_interval))
 }
 
 /// Keeps the `capacity` highest-ranked candidates in `heap`.
@@ -474,6 +529,8 @@ pub struct CompactionRunner<S: GcSafePointProvider, R: RegionInfoProvider, E: Kv
     control: Arc<CompactionControl>,
     cfg_tracker: GcWorkerConfigManager,
     region_size_change_hint: RegionSizeChangeHint,
+    /// Keyed by Region ID.
+    no_progress: HashMap<u64, NoProgressBackoff>,
 }
 
 /// Calculates compaction score based on tombstones, estimated reclaimable
@@ -613,6 +670,7 @@ impl<S: GcSafePointProvider, R: RegionInfoProvider + 'static, E: KvEngine>
             control,
             cfg_tracker,
             region_size_change_hint,
+            no_progress: HashMap::default(),
         }
     }
 
@@ -781,7 +839,7 @@ impl<S: GcSafePointProvider, R: RegionInfoProvider + 'static, E: KvEngine>
 
     /// Collects all compaction candidates from all regions
     fn collect_compaction_candidates(
-        &self,
+        &mut self,
         gc_safe_point: u64,
         config: &GcConfig,
     ) -> Result<Vec<CompactionCandidate>> {
@@ -804,6 +862,11 @@ impl<S: GcSafePointProvider, R: RegionInfoProvider + 'static, E: KvEngine>
             BinaryHeap::with_capacity(heap_capacity);
         let mut current_key = b"".to_vec();
         let mut regions_meeting_threshold = 0;
+        // Rebuilt from the Regions that are still candidates, which drops
+        // Regions that were cleaned or no longer exist.
+        let mut no_progress = HashMap::default();
+        let mut backed_off = 0;
+        let now = Instant::now();
 
         while let Some(region) = self.get_next_region_context(&current_key)? {
             // Evaluate this region as a compaction candidate
@@ -811,7 +874,17 @@ impl<S: GcSafePointProvider, R: RegionInfoProvider + 'static, E: KvEngine>
             match self.evaluate_range_candidate(&region, gc_safe_point, config) {
                 Ok(Some(candidate)) => {
                     regions_meeting_threshold += 1;
-                    push_bounded_candidate(&mut candidates_heap, candidate, heap_capacity);
+                    let region_id = candidate.region.get_id();
+                    let retry_at = self.no_progress.remove(&region_id).map(|backoff| {
+                        let retry_at = backoff.retry_at;
+                        no_progress.insert(region_id, backoff);
+                        retry_at
+                    });
+                    if retry_at.is_some_and(|retry_at| now < retry_at) {
+                        backed_off += 1;
+                    } else {
+                        push_bounded_candidate(&mut candidates_heap, candidate, heap_capacity);
+                    }
                 }
                 Ok(None) => {} // No compaction needed
                 Err(e) => {
@@ -862,6 +935,10 @@ impl<S: GcSafePointProvider, R: RegionInfoProvider + 'static, E: KvEngine>
         AUTO_COMPACTION_REGIONS_MEET_THRESHOLD_GAUGE.set(regions_meeting_threshold as i64);
         AUTO_COMPACTION_PENDING_CANDIDATES_GAUGE.set(candidates.len() as i64);
 
+        self.no_progress = no_progress;
+        if backed_off > 0 {
+            info!("skipped compaction candidates that made no progress"; "count" => backed_off);
+        }
         info!("collected {} compaction candidates", candidates.len());
         fail_point!("gc_worker_auto_compaction_candidates_collected");
         Ok(candidates)
@@ -954,11 +1031,60 @@ impl<S: GcSafePointProvider, R: RegionInfoProvider + 'static, E: KvEngine>
                   "region_id" => current_candidate.region.get_id(),
                   "score" => current_candidate.score,
                   "estimated_reclaimable_bytes" => current_candidate.estimated_reclaimable_bytes,
+                  "tikv_estimated_discardable" => current_candidate.num_discardable,
+                  "rocksdb_tombstones" => current_candidate.num_tombstones,
                   "processed_count" => processed_count,
                   "duration_ms" => compact_duration.as_millis());
+
+            self.update_no_progress_backoff(&current_candidate, current_gc_safe_point, config);
         }
 
         Some(start_time.elapsed())
+    }
+
+    /// Scores a Region again after its compaction and backs it off when the
+    /// score barely moved.
+    fn update_no_progress_backoff(
+        &mut self,
+        before: &CompactionCandidate,
+        gc_safe_point: u64,
+        config: &GcConfig,
+    ) {
+        let region_id = before.region.get_id();
+        let after = match self.evaluate_range_candidate(&before.region, gc_safe_point, config) {
+            Ok(Some(after)) if compaction_made_no_progress(before, &after) => after,
+            Ok(_) => {
+                self.no_progress.remove(&region_id);
+                return;
+            }
+            Err(e) => {
+                warn!(
+                    "failed to score region {} after compaction: {:?}",
+                    region_id, e
+                );
+                return;
+            }
+        };
+
+        let strikes = self
+            .no_progress
+            .get(&region_id)
+            .map_or(1, |backoff| backoff.strikes.saturating_add(1));
+        let backoff = no_progress_backoff(strikes, config.auto_compaction.check_interval.0);
+        self.no_progress.insert(
+            region_id,
+            NoProgressBackoff {
+                strikes,
+                retry_at: Instant::now() + backoff,
+            },
+        );
+        AUTO_COMPACTION_NO_PROGRESS_TOTAL.inc();
+        info!("compaction made no progress, backing off region";
+              "region_id" => region_id,
+              "score_before" => before.score,
+              "score_after" => after.score,
+              "strikes" => strikes,
+              "backoff_secs" => backoff.as_secs());
     }
 
     /// Compacts a single candidate
@@ -1616,6 +1742,80 @@ mod tests {
         assert_eq!(heap.peek().unwrap().0.region.get_id(), 4);
         push_bounded_candidate(&mut heap, test_candidate(5, 0.5, u64::MAX), 1);
         assert_eq!(heap.peek().unwrap().0.region.get_id(), 4);
+    }
+
+    #[test]
+    fn test_measured_candidates_rank_above_unmeasured() {
+        // Region 1 is scored by a version count and Region 2 by MiB. The count
+        // is far larger, but only the byte score describes the Region itself.
+        let unmeasured = test_candidate(1, 300_000.0, u64::MAX);
+        let mut measured = test_candidate(2, 60.0, 0);
+        measured.estimated_reclaimable_bytes = 60 * 1024 * 1024;
+        assert!(measured > unmeasured);
+
+        let mut heap = BinaryHeap::new();
+        for candidate in [
+            unmeasured,
+            measured.clone(),
+            test_candidate(3, 400_000.0, 0),
+        ] {
+            push_bounded_candidate(&mut heap, candidate, 1);
+        }
+        assert_eq!(heap.peek().unwrap().0.region.get_id(), 2);
+
+        // Between two measured candidates the score still decides.
+        let mut larger = test_candidate(4, 61.0, 0);
+        larger.estimated_reclaimable_bytes = 61 * 1024 * 1024;
+        assert!(larger > measured);
+    }
+
+    #[test]
+    fn test_compaction_made_no_progress() {
+        let before = test_candidate(1, 100.0, 0);
+        assert!(compaction_made_no_progress(
+            &before,
+            &test_candidate(1, 100.0, 0)
+        ));
+        // New garbage can raise the score between the two evaluations.
+        assert!(compaction_made_no_progress(
+            &before,
+            &test_candidate(1, 250.0, 0)
+        ));
+        assert!(compaction_made_no_progress(
+            &before,
+            &test_candidate(1, 90.0, 0)
+        ));
+        assert!(!compaction_made_no_progress(
+            &before,
+            &test_candidate(1, 70.0, 0)
+        ));
+
+        // A version count can't be compared with a byte score.
+        let mut measured = test_candidate(1, 100.0, 0);
+        measured.estimated_reclaimable_bytes = 100 * 1024 * 1024;
+        assert!(!compaction_made_no_progress(&before, &measured));
+        assert!(!compaction_made_no_progress(&measured, &before));
+    }
+
+    #[test]
+    fn test_no_progress_backoff() {
+        let check_interval = Duration::from_secs(300);
+        assert_eq!(no_progress_backoff(1, check_interval), check_interval);
+        assert_eq!(no_progress_backoff(2, check_interval), check_interval * 2);
+        assert_eq!(no_progress_backoff(3, check_interval), check_interval * 4);
+        assert_eq!(
+            no_progress_backoff(5, check_interval),
+            MAX_NO_PROGRESS_BACKOFF
+        );
+        assert_eq!(
+            no_progress_backoff(u32::MAX, check_interval),
+            MAX_NO_PROGRESS_BACKOFF
+        );
+
+        // A check interval above the cap still skips one round.
+        let check_interval = MAX_NO_PROGRESS_BACKOFF * 2;
+        assert_eq!(no_progress_backoff(1, check_interval), check_interval);
+        assert_eq!(no_progress_backoff(4, check_interval), check_interval);
     }
 
     #[test]
