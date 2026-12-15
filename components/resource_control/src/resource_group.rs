@@ -975,6 +975,10 @@ impl ResourceGroupManager {
     pub fn new_fair_queue(&self, config: FairQueueConfig) -> Option<Arc<FairQueue>> {
         let groups = self.fair_read_groups.as_ref()?;
         let queue = FairQueue::new(groups.clone(), config);
+        // Keep the same config snapshot through publication. A concurrent
+        // refresh either sees this setting or can reach the registered queue.
+        let settings = self.config.value();
+        queue.set_remote_penalty_enabled(settings.enable_read_pool_remote_penalty);
         groups.0.write().queue = Arc::downgrade(&queue);
         Some(queue)
     }
@@ -1001,8 +1005,8 @@ impl ResourceGroupManager {
                 ResourceConsumeType::IoBytes(write_bytes),
             );
         }
-        // Match the legacy VT charge: whole CPU microseconds plus one microsecond
-        // per write byte. A wire delta belongs to the group, once per incoming RPC.
+        // Match the legacy cost conversion, once per RPC. Group-fair bounds
+        // its effect on ordering separately from local service.
         let cost_us = (cpu_ns / 1_000).saturating_add(write_bytes);
         if cost_us != 0
             && charge_read_pool
@@ -1020,11 +1024,7 @@ impl ResourceGroupManager {
                 })
             };
             if let Some((queue, policy)) = target {
-                queue.charge_remote_penalty(
-                    &policy,
-                    ctx.override_priority as u32,
-                    Duration::from_micros(cost_us),
-                );
+                queue.charge_remote_penalty(&policy, Duration::from_micros(cost_us));
             }
         }
         // The one place that runs once per request, before admission control.
@@ -1081,6 +1081,16 @@ impl ResourceGroupManager {
         let config = self.config.value();
         self.request_base_cost_micros
             .store(config.request_base_cost_micros, Ordering::Relaxed);
+        // Release the policy lock before entering the scheduler. Set the
+        // queue's gate before publishing the RPC fast path. In-flight RPCs
+        // that saw the old flag are checked again under the scheduler lock.
+        if let Some(queue) = self
+            .fair_read_groups
+            .as_ref()
+            .and_then(|groups| groups.0.read().queue.upgrade())
+        {
+            queue.set_remote_penalty_enabled(config.enable_read_pool_remote_penalty);
+        }
         self.enable_read_pool_remote_penalty
             .store(config.enable_read_pool_remote_penalty, Ordering::Relaxed);
         self.reports_noisy_groups
@@ -2473,7 +2483,24 @@ pub(crate) mod tests {
         }
         let write = manager.derive_controller("write".to_owned(), false);
 
-        let first_dispatched = |name: &str, cpu_ms: f64, bytes: f64| {
+        let set_enabled = |enabled: bool| {
+            manager
+                .get_config()
+                .update::<_, _, ()>(|cfg| {
+                    cfg.enable_read_pool_remote_penalty = enabled;
+                    Ok(())
+                })
+                .unwrap();
+            manager.refresh_cached_config();
+        };
+        let charge = |name: &str, cpu_ms: f64, bytes: f64| {
+            let mut ctx = ResourceControlContext::default();
+            ctx.set_resource_group_name(name.to_owned());
+            ctx.mut_penalty().total_cpu_time_ms = cpu_ms;
+            ctx.mut_penalty().write_bytes = bytes;
+            manager.consume_penalty(&ctx, "");
+        };
+        let first_dispatched = |before_dispatch: &dyn Fn(&FairQueue)| {
             let queue = manager
                 .new_fair_queue(FairQueueConfig {
                     max_tasks: 8,
@@ -2497,11 +2524,7 @@ pub(crate) mod tests {
                     extras,
                 ));
             }
-            let mut ctx = ResourceControlContext::default();
-            ctx.set_resource_group_name(name.to_owned());
-            ctx.mut_penalty().total_cpu_time_ms = cpu_ms;
-            ctx.mut_penalty().write_bytes = bytes;
-            manager.consume_penalty(&ctx, "");
+            before_dispatch(&queue);
             // Start the sole worker after charging, so both RGs are runnable
             // at its first dispatch. At equal VT the default RG's ID wins.
             let pool = YatpPoolBuilder::new(DefaultTicker::default())
@@ -2512,24 +2535,52 @@ pub(crate) mod tests {
             pool.shutdown();
             first
         };
-        assert_eq!(first_dispatched("default", 0.0009, 0.9), "default");
-        assert_eq!(first_dispatched("default", 0.001, 0.0), "tenant");
+        assert_eq!(
+            first_dispatched(&|_| charge("default", 0.0009, 0.9)),
+            "default"
+        );
+        assert_eq!(
+            first_dispatched(&|_| charge("default", 0.001, 0.0)),
+            "tenant"
+        );
         // The master's wire lookup is case sensitive. Unknown names charge
         // default, even when a lowercase version of the RG exists.
-        assert_eq!(first_dispatched("TENANT", 0.0, 1.0), "tenant");
+        assert_eq!(first_dispatched(&|_| charge("TENANT", 0.0, 1.0)), "tenant");
 
-        manager
-            .get_config()
-            .update::<_, _, ()>(|cfg| {
-                cfg.enable_read_pool_remote_penalty = false;
-                Ok(())
-            })
-            .unwrap();
-        manager.refresh_cached_config();
+        // Disabling clears the ordering penalty on the existing queue. It
+        // must not reappear when the gate is enabled again.
+        assert_eq!(
+            first_dispatched(&|_| {
+                charge("default", 1.0, 0.0);
+                set_enabled(false);
+                set_enabled(true);
+            }),
+            "default"
+        );
+        set_enabled(false);
         let old_write_vt = write.resource_group(b"default").current_vt();
-        assert_eq!(first_dispatched("default", 0.002, 3.0), "default");
+        assert_eq!(
+            first_dispatched(&|queue| {
+                charge("default", 0.002, 3.0);
+                // Simulate an RPC that saw the old flag before registration.
+                let default = manager.fair_read_groups.as_ref().unwrap().group("default");
+                queue.charge_remote_penalty(&default, Duration::from_millis(1));
+            }),
+            "default"
+        );
         let tracker = write.resource_group(b"default");
         assert_eq!(tracker.current_vt() - old_write_vt, 5 * tracker.weight);
+        drop(tracker);
+
+        // A queue constructed with the gate off accepts fresh charges on
+        // the next refresh without disturbing either queued task.
+        assert_eq!(
+            first_dispatched(&|_| {
+                set_enabled(true);
+                charge("default", 1.0, 0.0);
+            }),
+            "tenant"
+        );
     }
 
     #[test]

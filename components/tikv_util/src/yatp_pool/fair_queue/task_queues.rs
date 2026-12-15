@@ -59,6 +59,10 @@ impl TaskQueues {
             .find_map(|queue| queue.last_key_value().map(|(_, entry)| entry.record.id))
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.levels.iter().map(BTreeMap::len).sum()
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.levels.iter().all(BTreeMap::is_empty)
     }

@@ -139,7 +139,7 @@ With resource control enabled, TiKV constructs one pool at startup according to
 
 Without resource control, the existing unified multilevel pool remains in use.
 Both RC modes honor `resource-control.enable-read-pool-remote-penalty`
-(default `true`). The active scheduler applies an incoming report to its own VT.
+(default `true`). Legacy charges VT. Group-fair uses a bounded ordering penalty.
 Background limiters and write admission keep their own policy in either mode.
 
 ### Group-fair implementation
@@ -163,7 +163,8 @@ Read the implementation under `components/tikv_util/src/yatp_pool/fair_queue/`
 in this order:
 
 - `mod.rs`: public interfaces and the YATP push/pop adapter.
-- `scheduler.rs`: locked state transitions, VT, capacity and ready indexes.
+- `scheduler.rs` owns locked state transitions, placement, capacity and ready indexes.
+- `clock.rs` redistributes unused service at each effective priority.
 - `task_queues.rs`: `TaskQueues` orders tasks within one RG and business priority;
   task history stays with the resource group's `TaskLevelManager`.
 - `task.rs`: TaskRecord, permit, future slot and cancellation ownership.
@@ -226,19 +227,16 @@ Group-fair read admission and accounting:
   once per incoming request (per subrequest in BatchCommands), before admission.
   It uses the legacy conversion of whole CPU microseconds plus one microsecond
   per whole write byte. For example, 1.5 ms and 200 bytes give 1,700 µs of
-  equivalent service. The fair queue applies the group's current weight to
-  this service and advances its shared committed VT. Subsequent yields,
-  wakeups and repolls account only for local service.
-- Clients normally send canonical RG names. The remote charge follows the
-  legacy byte-exact lookup, falling back to default for an unknown name.
-  An idle group adds the weighted remote cost to its saved committed VT
-  before applying the placement rule below for the RPC's effective priority.
-  Charging a runnable group immediately updates its rank at every queued priority.
-- `resource-control.enable-read-pool-remote-penalty` defaults to `true`,
-  preserving remote-service accounting across modes. An online change
-  applies to future reports after the cached setting refreshes. Disabling it
-  preserves accumulated VT and leaves the other pools' legacy controllers,
-  foreground arrival accounting, local CPU budget and admission limits intact.
+  equivalent service. Group-fair caps the outstanding penalty at one
+  cooperative slice (currently 1 ms). Poll wall time pays it down. Applying
+  the current weight converts the balance to an ordering offset at every
+  queued priority. It cannot advance the local clock, consume CPU budget
+  or change a group's saved service credit.
+- Remote reports retain byte-exact lookup and fall back to default for
+  unknown names. A control tick disabling the feature clears outstanding
+  group-fair penalties and reindexes queued groups. Legacy stops accepting
+  new charges and retains previously accumulated VT. Write accounting,
+  foreground base costs and admission limits are independent.
 - The global CPU gate and live-task limits belong to the unified read pool.
   There is no Phase bit, historical read-pool CPU floor, pressure-driven
   target, or recovery-to-core release signal. Group-fair pools keep their
@@ -257,26 +255,40 @@ Group-fair read admission and accounting:
   to the current runner for preemption. Online growth retains YATP's wake
   behavior: new submissions or worker turnover activate the additional threads.
 - Dispatch picks the highest runnable business priority, then the group with
-  the lowest committed-plus-reserved VT at that priority. Each nonempty
+  the lowest local position plus reservations and remote penalty. Each nonempty
   `(priority, group_id)` has a ready-index entry. Selecting a task and reserving
   its slice update every runnable priority of that group under one lock, so the
   next worker sees the reservation even if it selects a different priority.
   Lower-priority work remains visible to eviction when its group also has
   queued higher-priority work.
-- Each priority advances its reference VT to the minimum committed VT among
-  groups with queued work or an outstanding dispatch at that priority.
-  A worker taking the last queued task keeps the group in that minimum until
-  its dispatch finishes. The reference never decreases and keeps its last
-  value while the priority has no work.
-  Before its first dispatch in this pool, an idle group starts at least at
-  the current reference. On later arrivals an idle group can retain up to
-  `readpool.unified.max-idle-service-lag` of equivalent service, converted to
-  VT at its current weight. The default is `1s`. Setting `0ms` brings the
-  group up to the reference after accounting for remote service.
-  The window is independent of the cooperative time slice and of how long the
-  group was idle. The group must have no queued work at any priority and no active
-  dispatch. Enqueue rechecks the reference after admission. Synchronous
-  continuations skip placement. Refundable precharges do not advance the reference.
+- For each priority, demand is queued tasks plus unsettled polls. A
+  dispatch still owns its physical slot between polls. It contributes to
+  running demand from pop or inline reservation to settlement only. Advance
+  the clock before a demand change. A synchronous requeue counts once.
+- Let `m` be the running poll count and `w` the active weights. Solve
+  `sum(min(demand, rate * w)) = m`. The clock advances by `rate * dt`.
+  Only demand-limited groups need an offset adjustment of
+  `(rate - demand / w) * dt`. A group receiving at most one worker can
+  always use its share. If the highest weight passes that check, no demand
+  lookup is needed. Otherwise examine at most the heaviest m groups in
+  order of increasing `demand / w`. The index never restricts dispatch.
+  No running polls means no clock advance, including when the CPU gate
+  prevents dispatch.
+- Local position is the RG's measured, weighted service plus an offset
+  per priority. Service is shared across concurrently active priorities.
+  On deactivation save `(clock - position) * weight` in signed service units.
+  Apply the current weight on return. Idle time earns no credit or debt.
+  Only positive credit is capped by `readpool.unified.max-idle-service-lag`
+  (default 1 s). A new queue starts at the clock. Inline repolls, synchronous
+  requeues to the same queue and live reweighting retain the full difference.
+  Weight updates take effect at the next transition for that queue.
+- The clock projects measured poll duration from reservation time, without
+  an extra scheduler lock at poll entry. If a concurrent transition already
+  observed the poll in flight beyond this projection, the clock cannot go
+  back. Use the observed interval on both sides of that priority's ledger.
+  This approximation can include setup or delayed settlement in the local
+  position. Shared VT and poll metrics always use measured poll wall time,
+  sampled before CPU accounting. Reservations contribute only to ordering.
 - The internal scheduler task ID identifies one live task for lookup and
   cancellation. The reusable MLFQ history task ID tracks accumulated task time
   across priorities of the same group.

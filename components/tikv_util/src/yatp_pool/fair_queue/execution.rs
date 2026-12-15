@@ -51,6 +51,7 @@ pub(super) struct Dispatch {
     pub(super) weight: u64,
     pub(super) reserved_vt: u128,
     // Wall time charges group VT; thread CPU time charges the shared budget.
+    pub(super) reserved_at: Instant,
     wall_start: Instant,
     cpu_start: ThreadTime,
     // CPU already charged since cpu_start, excluding it from subsequent
@@ -79,6 +80,7 @@ pub(super) fn prepare_dispatch(shared: &Arc<Shared>, scheduled: ScheduledTask) -
             queue_key: scheduled.queue_key,
             weight: scheduled.weight,
             reserved_vt: scheduled.reserved_vt,
+            reserved_at: scheduled.started,
             // Account from pop when no PollChargeGuard starts: internal tasks or
             // early cancellation. begin_poll resets these fallback clocks at
             // the wrapped poll's accounting boundary.
@@ -119,7 +121,9 @@ impl Dispatch {
         self.shared.scheduler.settle(
             self.queue_key,
             self.reserved_vt,
-            weighted_vt(wall, self.weight),
+            self.weight,
+            self.reserved_at,
+            wall,
         );
         self.reserved_vt = 0;
         self.needs_settlement = false;
@@ -130,7 +134,8 @@ impl Dispatch {
             // retaining the dispatch group queue, including after a metadata update.
             self.weight = self.policy.weight();
             self.reserved_vt = weighted_vt(self.shared.config.slice_precharge, self.weight);
-            self.shared
+            self.reserved_at = self
+                .shared
                 .scheduler
                 .reserve(self.queue_key, self.reserved_vt);
         }
@@ -254,12 +259,15 @@ pub async fn yield_if_fair_cpu_exhausted(now: &mut LazyInstant) -> bool {
 
 /// Resolve only the task being requeued by this pool's current runner.
 /// Release all TLS borrows before a caller drops a waker or consults history.
-pub(super) fn continuation_record(shared: &Arc<Shared>, id: u64) -> Option<Arc<TaskRecord>> {
+pub(super) fn continuation_record(
+    shared: &Arc<Shared>,
+    id: u64,
+) -> Option<(Arc<TaskRecord>, QueueKey)> {
     ACTIVE.with(|active| {
         let active = active.borrow();
         let dispatch = active.as_ref()?.borrow();
         (dispatch.record.id == id && Arc::ptr_eq(&dispatch.shared, shared))
-            .then(|| dispatch.record.clone())
+            .then(|| (dispatch.record.clone(), dispatch.queue_key))
     })
 }
 

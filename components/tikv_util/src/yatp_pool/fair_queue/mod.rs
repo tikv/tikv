@@ -3,9 +3,10 @@
 //! Strict business priority and weighted scheduling across resource groups.
 //!
 //! A dispatch first chooses the highest business priority with queued work,
-//! then the eligible group with the least committed + reserved VT. Every
-//! priority of a group shares that VT. The selected group's MLFQ for the
-//! chosen priority supplies the task.
+//! then the group with the lowest local position plus reservations and
+//! optional remote penalty. Positions are relative to each priority's fair
+//! clock. Actual local service and reservations are shared across priorities.
+//! The group's MLFQ at the chosen priority supplies the task.
 //! Selection and VT precharge share one scheduler lock so concurrent workers
 //! see each other's reservations. Poll completion replaces the reservation
 //! with weighted wall time; the separate CPU budget charges thread CPU time.
@@ -16,6 +17,7 @@
 //! in `task`; per-poll/dispatch accounting in `execution`. The YATP adapter
 //! must keep provider/history/destructors outside scheduler and parking locks.
 
+mod clock;
 mod cpu_budget;
 mod execution;
 mod scheduler;
@@ -197,21 +199,17 @@ impl FairQueue {
         self.shared.scheduler.snapshot()
     }
 
-    /// Account for service reported by another store at RPC arrival. Like
-    /// local service it advances this RG's weighted VT across all priorities.
-    /// Only local execution consumes read-pool CPU tokens.
-    pub fn charge_remote_penalty(
-        &self,
-        policy: &Arc<GroupPolicy>,
-        override_priority: u32,
-        cost: Duration,
-    ) {
-        self.shared.scheduler.charge_remote_penalty(
-            policy,
-            &self.shared.default_policy,
-            override_priority,
-            cost,
-        );
+    /// Disabling also removes any outstanding remote scheduling bias.
+    pub fn set_remote_penalty_enabled(&self, enabled: bool) {
+        self.shared.scheduler.set_remote_penalty_enabled(enabled);
+    }
+
+    /// Remote service affects ordering only, independently of local fairness
+    /// and CPU accounting.
+    pub fn charge_remote_penalty(&self, policy: &Arc<GroupPolicy>, cost: Duration) {
+        self.shared
+            .scheduler
+            .charge_remote_penalty(policy, &self.shared.default_policy, cost);
     }
 
     /// The permit covers the entire future, including asynchronous waiting.
@@ -242,8 +240,10 @@ impl TaskQueue<TaskCell> for FairQueue {
         // A synchronous requeue already owns the same live TaskRecord. Pool
         // identity is essential: different pools can allocate the same task ID.
         let continuation = id.and_then(|id| execution::continuation_record(&self.shared, id));
-        let is_continuation = continuation.is_some();
-        let record = continuation.or_else(|| id.and_then(|id| self.shared.scheduler.record(id)));
+        let (record, previous_queue) = match continuation {
+            Some((record, key)) => (Some(record), Some(key)),
+            None => (id.and_then(|id| self.shared.scheduler.record(id)), None),
+        };
         let record = match record {
             Some(record) => record,
             None if id.is_some() => {
@@ -282,7 +282,7 @@ impl TaskQueue<TaskCell> for FairQueue {
                 task_cell: task,
                 record,
             },
-            is_continuation,
+            previous_queue,
         ) {
             entry.record.cancel();
             drop(entry);

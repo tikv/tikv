@@ -141,9 +141,9 @@
 ## consumed CPU. Set to "0us" to disable precharge; maximum is "10ms".
 # slice-precharge = "500us"
 
-## Maximum equivalent service time a previously dispatched resource group may
-## lag behind the reference when it becomes runnable again. Set to "0ms" to
-## bring it up to the reference after accounting for remote service.
+## Maximum credit a group can retain when it becomes runnable again, measured
+## in equivalent service time. Only service missed while competing earns
+## credit. Idle time earns none. Set to "0ms" to discard credit on return.
 # max-idle-service-lag = "1s"
 
 [readpool.storage]
@@ -208,9 +208,12 @@
 ## In legacy mode, apply historical CPU admission control to foreground reads.
 # enable-read-admission-control = false
 
-## Include CPU time and write bytes from other TiKV stores, reported by clients,
-## in the unified read pool's per-resource-group virtual time. Online changes
-## apply to new arrivals after the next control tick and preserve accumulated VT.
+## Use client-reported CPU time and write bytes from other TiKV stores when
+## scheduling unified reads. Legacy adds the cost to group virtual time.
+## Group-fair applies a separate ordering penalty capped at 1ms of equivalent
+## service per group. Local execution reduces the penalty. Changes take
+## effect at the next control tick. Disabling clears the group-fair penalty
+## and leaves accumulated legacy virtual time intact.
 # enable-read-pool-remote-penalty = true
 
 ## Configures the control strategy of low-priority tasks.
