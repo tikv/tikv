@@ -105,13 +105,24 @@ impl PtpGrant {
     }
 }
 
+struct Sample {
+    ptp: i128,
+    lower: i128,
+}
+
+struct Offset {
+    lower: i128,
+    // RAW time of the next usable sample.
+    end: u64,
+}
+
 struct Sampler {
     clock: Arc<PtpClock>,
     threshold_ns: u64,
     lease_cap_ns: u64,
-    // Increasing lower bounds on PTP - RAW over the lease window.
-    min_offsets: VecDeque<(u64, i128)>,
-    last_ptp: Option<i128>,
+    min_offsets: VecDeque<Offset>,
+    last_sample: Option<Sample>,
+    // After the first comparison, an I/O error must preserve an active fence.
     startup: bool,
 }
 
@@ -125,45 +136,53 @@ impl Sampler {
             threshold_ns: u64::try_from(threshold.as_nanos()).unwrap_or(u64::MAX),
             lease_cap_ns: u64::try_from(cfg.ptp_lease_cap().as_nanos()).unwrap_or(u64::MAX),
             min_offsets: VecDeque::new(),
-            last_ptp: None,
+            last_sample: None,
             startup: true,
         }
     }
 
     fn observe(&mut self, before: u64, ptp: i128, after: u64) {
+        // The uncertainty of this read alone would exhaust the error budget.
         if after - before >= self.threshold_ns {
             return;
         }
-        let oldest = after.saturating_sub(self.lease_cap_ns);
-        let offsets = &mut self.min_offsets;
-        // A quorum round can start between samples. Keep the preceding offset
-        // until leases from the end of that gap expire.
-        if let Some(last) = offsets.back_mut() {
-            last.0 = after;
+
+        // The PTP read occurred between the two RAW readings.
+        let lower = ptp - i128::from(after);
+        let upper = ptp - i128::from(before);
+        let Some(previous) = self.last_sample.replace(Sample { ptp, lower }) else {
+            return;
+        };
+
+        // Several small gains can add up over the lifetime of one lease.
+        let min_lower = self.update_min_offset(previous.lower, after);
+        let gain = upper - min_lower;
+        let stable = ptp > previous.ptp && gain < i128::from(self.threshold_ns);
+        let changed = self.clock.set_open(stable);
+        if !stable {
+            // Keep only the current sample as the baseline for recovery.
+            self.min_offsets.clear();
+            if changed || self.startup {
+                log_clock_anomaly(ptp - previous.ptp, gain, self.threshold_ns);
+            }
         }
-        while offsets.front().is_some_and(|&(end, _)| end < oldest) {
+        self.startup = false;
+    }
+
+    // A lease can start anywhere between samples. Keep the preceding lower
+    // bound until a lease starting at the end of that gap would expire.
+    fn update_min_offset(&mut self, lower: i128, end: u64) -> i128 {
+        let oldest = end.saturating_sub(self.lease_cap_ns);
+        let offsets = &mut self.min_offsets;
+        while offsets.front().is_some_and(|offset| offset.end < oldest) {
             offsets.pop_front();
         }
-        if let Some(previous) = self.last_ptp.replace(ptp) {
-            // PTP was read between the RAW timestamps. Its current upper bound
-            // and the lowest earlier bound give the largest possible gain.
-            let gain = ptp - i128::from(before) - offsets[0].1;
-            let stable = ptp > previous && gain < i128::from(self.threshold_ns);
-            let changed = self.clock.set_open(stable);
-            if !stable {
-                offsets.clear();
-                // The first comparison can detect an anomaly while still closed.
-                if changed || self.startup {
-                    log_clock_anomaly(ptp - previous, gain, self.threshold_ns);
-                }
-            }
-            self.startup = false;
-        }
-        let low = ptp - i128::from(after);
-        while offsets.back().is_some_and(|&(_, min)| min >= low) {
+        // A newer, smaller bound outlives every larger one it replaces.
+        while offsets.back().is_some_and(|offset| offset.lower >= lower) {
             offsets.pop_back();
         }
-        offsets.push_back((after, low));
+        offsets.push_back(Offset { lower, end });
+        offsets[0].lower
     }
 
     fn on_read_error(&self) {
@@ -176,38 +195,24 @@ impl Sampler {
     fn run(&mut self, stop: Receiver<()>, sample_interval: Duration, configured_path: &str) {
         let mut path = configured_path;
         let mut device = None;
-        let mut last_read = Some(nanos(monotonic_raw_now()));
-        let mut delayed = false;
+        let mut log = SamplingLog {
+            last_read_at: Some(nanos(monotonic_raw_now())),
+            delayed: false,
+        };
         loop {
             let before = nanos(monotonic_raw_now());
             let delay = match read_ptp(&mut path, &mut device) {
                 Ok(ptp) => {
                     let after = nanos(monotonic_raw_now());
                     self.observe(before, ptp, after);
-                    let previous = last_read.replace(after);
-                    // Exclude the retry backoff after an I/O error.
-                    let interval_ns = after - previous.unwrap_or(before);
-                    let late = interval_ns >= self.threshold_ns;
-                    if late && !delayed {
-                        error!("PTP sampling delayed";
-                            "path" => path,
-                            "interval_ns" => interval_ns, "read_ns" => after - before,
-                            "threshold_ns" => self.threshold_ns);
-                    }
-                    delayed = late;
-                    if previous.is_none() {
-                        info!("resumed sampling PTP clock"; "path" => path);
-                    }
+                    log.on_read(path, before, after, self.threshold_ns);
                     sample_interval
                 }
                 Err(e) => {
                     self.on_read_error();
-                    if last_read.take().is_some() {
-                        delayed = false;
-                        error!("failed to sample PTP clock"; "path" => path, "err" => %e);
-                    }
+                    log.on_error(path, &e);
                     device = None;
-                    if self.last_ptp.is_none() {
+                    if self.last_sample.is_none() {
                         path = configured_path;
                         Duration::from_secs(10)
                     } else {
@@ -220,6 +225,37 @@ impl Sampler {
                 self.clock.set_open(false);
                 return;
             }
+        }
+    }
+}
+
+struct SamplingLog {
+    last_read_at: Option<u64>,
+    delayed: bool,
+}
+
+impl SamplingLog {
+    fn on_read(&mut self, path: &str, before: u64, after: u64, threshold_ns: u64) {
+        let previous = self.last_read_at.replace(after);
+        // Exclude the retry backoff after an I/O error.
+        let interval_ns = after - previous.unwrap_or(before);
+        let late = interval_ns >= threshold_ns;
+        if late && !self.delayed {
+            error!("PTP sampling delayed";
+                "path" => path,
+                "interval_ns" => interval_ns, "read_ns" => after - before,
+                "threshold_ns" => threshold_ns);
+        }
+        self.delayed = late;
+        if previous.is_none() {
+            info!("resumed sampling PTP clock"; "path" => path);
+        }
+    }
+
+    fn on_error(&mut self, path: &str, e: &io::Error) {
+        if self.last_read_at.take().is_some() {
+            self.delayed = false;
+            error!("failed to sample PTP clock"; "path" => path, "err" => %e);
         }
     }
 }
@@ -430,7 +466,7 @@ mod tests {
         let since = clock.window().unwrap();
         let raw = before + sampler.threshold_ns;
         sampler.observe(before, 0, raw); // Too slow to establish a baseline.
-        assert!(sampler.last_ptp.is_none());
+        assert!(sampler.last_sample.is_none());
         sampler.observe(raw, i128::from(raw), raw);
         assert_eq!(clock.window(), Some(since));
 
