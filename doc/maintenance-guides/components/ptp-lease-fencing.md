@@ -45,9 +45,9 @@ before the leader processes the replies.
    fence as its new baseline. If the next usable sample passes the clock
    checks at 150 ms, the sampler sets `since` to 150 ms. The 120 ms round
    can still complete the original read, but it cannot renew the lease or
-   accept new reads. The peer checks the batch's start time against the
-   Store's `since` so concurrent reads can share a new ReadIndex round
-   even after the Region's lease expires.
+   accept new reads. The peer treats the revoked lease as `Expired`, so
+   concurrent reads can share a ReadIndex round started after 150 ms.
+   A lease marked `Suspect` during leader transfer still prevents batching.
 4. **Recovery.** A write proposed at 160 ms can renew this Region's lease
    once committed. The peer expires the old `RemoteLease` and publishes a new
    one. This advances the read delegate's `last_valid_ts`, forcing an older

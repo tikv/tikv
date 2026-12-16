@@ -359,7 +359,7 @@ mod tests {
         sampler.observe_ms(2, 32, 2);
         assert_eq!(a.inspect(None), LeaseState::Valid);
         sampler.observe_ms(3, 63, 3);
-        assert_eq!(a.inspect(None), LeaseState::Suspect);
+        assert_eq!(a.inspect(None), LeaseState::Expired);
         assert!(!renew(&mut a, old));
 
         sampler.observe_ms(4, 64, 4);
@@ -371,9 +371,10 @@ mod tests {
         assert_eq!(new_handle.inspect(Some(old)), LeaseState::Expired); // old snapshot
         assert_eq!(new_handle.inspect(Some(fresh)), LeaseState::Valid);
         assert_eq!(cached.inspect(Some(fresh)), LeaseState::Expired);
-        assert_eq!(b.inspect(None), LeaseState::Suspect);
+        assert_eq!(b.inspect(None), LeaseState::Expired);
 
         b.suspect(fresh + LeaseDuration::seconds(1));
+        assert_eq!(b.inspect(None), LeaseState::Suspect);
         assert!(renew(&mut b, fresh));
         assert_eq!(b.inspect(None), LeaseState::Suspect); // leader transfer
     }

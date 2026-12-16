@@ -614,13 +614,10 @@ impl Lease {
 
     /// Inspect the lease state for the ts or now.
     pub fn inspect(&self, ts: Option<Timespec>) -> LeaseState {
-        if self.ptp_fenced() {
-            return LeaseState::Suspect;
-        }
         match self.bound {
             Some(Either::Left(_)) => LeaseState::Suspect,
             Some(Either::Right(bound)) => {
-                if ts.unwrap_or_else(monotonic_raw_now) < bound {
+                if ts.unwrap_or_else(monotonic_raw_now) < bound && !self.ptp_fenced() {
                     LeaseState::Valid
                 } else {
                     LeaseState::Expired
