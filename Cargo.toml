@@ -383,7 +383,7 @@ grpcio-health = { version = "0.10.4", default-features = false, features = [
   "protobuf-codec",
 ] }
 tipb = { git = "https://github.com/pingcap/tipb.git" }
-kvproto = { git = "https://github.com/pingcap/kvproto.git", rev = "86bba307c9639b06ac8c53fa04c70786bf95fa46" }
+kvproto = { git = "https://github.com/pingcap/kvproto.git", rev = "03e1fddda784e74f20d5d3ac650e940ccbc6609e" }
 yatp = { git = "https://github.com/tikv/yatp.git", branch = "master" }
 tokio-timer = { git = "https://github.com/tikv/tokio", branch = "tokio-timer-hotfix" }
 tokio-executor = { git = "https://github.com/tikv/tokio", branch = "tokio-timer-hotfix" }

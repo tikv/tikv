@@ -111,6 +111,13 @@ High-risk contracts:
 - `mvcc/mod.rs` defines MVCC errors and public surface.
 - `mvcc/reader/*` owns reads, scanners, point getters, and conflict detection.
 - `mvcc/txn.rs` owns write-side MVCC mutation handling.
+- A mutation with `expected_row_version` checks the last committed data
+  version at lock acquisition or prewrite. A missing row has version zero.
+  Prewrite can reuse the result when `skip_if_locked` is set and this transaction
+  holds the pessimistic lock. A missing lock requires comparison during amendment.
+- Keep the value and its commit timestamp together through lock waits. The
+  `return_value_commit_ts` flag controls response encoding and the estimated
+  network bytes in `AcquirePessimisticLock`, independently of version checks.
 
 ### Raw KV
 

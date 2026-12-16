@@ -989,6 +989,7 @@ fn test_async_apply_prewrite_impl<E: Engine, F: KvFormat>(
             .sched_txn_command(
                 commands::AcquirePessimisticLock::new(
                     vec![],
+                    false,
                     vec![(Key::from_raw(key), false, false)],
                     key.to_vec(),
                     start_ts,
@@ -1344,6 +1345,7 @@ fn test_async_apply_prewrite_1pc_impl<E: Engine, F: KvFormat>(
             .sched_txn_command(
                 commands::AcquirePessimisticLock::new(
                     vec![],
+                    false,
                     vec![(Key::from_raw(key), false, false)],
                     key.to_vec(),
                     start_ts,

@@ -4239,6 +4239,7 @@ pub mod test_util {
         let for_update_ts: TimeStamp = for_update_ts.into();
         commands::AcquirePessimisticLock::new(
             vec![],
+            false,
             keys,
             primary,
             start_ts.into(),
@@ -8545,6 +8546,7 @@ mod tests {
                 .sched_txn_command(
                     commands::AcquirePessimisticLock::new(
                         vec![],
+                        false,
                         vec![
                             (Key::from_raw(b"a"), false, false),
                             (Key::from_raw(b"b"), false, false),
@@ -10682,6 +10684,7 @@ mod tests {
             .sched_txn_command(
                 commands::AcquirePessimisticLock::new(
                     vec![],
+                    false,
                     vec![
                         (Key::from_raw(b"foo"), false, false),
                         (Key::from_raw(&k), false, false),
@@ -10778,6 +10781,7 @@ mod tests {
                     .sched_txn_command(
                         commands::AcquirePessimisticLock::new(
                             vec![],
+                            false,
                             vec![(k.clone(), false, false)],
                             k.to_raw().unwrap(),
                             lock_ts.into(),
@@ -11372,6 +11376,7 @@ mod tests {
             .sched_txn_command(
                 commands::AcquirePessimisticLock::new(
                     vec![],
+                    false,
                     vec![(key1.clone(), false, false)],
                     k1.to_vec(),
                     1.into(),
@@ -11396,6 +11401,7 @@ mod tests {
             .sched_txn_command(
                 commands::AcquirePessimisticLock::new(
                     vec![],
+                    false,
                     vec![(key2.clone(), false, false)],
                     k2.to_vec(),
                     10.into(),
@@ -11631,6 +11637,7 @@ mod tests {
 
             command: AcquirePessimisticLock::new(
                 vec![],
+                false,
                 keys.iter()
                     .map(|&it| (Key::from_raw(it), true, false))
                     .collect(),
@@ -11660,6 +11667,7 @@ mod tests {
 
             command: AcquirePessimisticLock::new(
                 vec![],
+                false,
                 keys.iter()
                     .map(|&it| (Key::from_raw(it), true, false))
                     .collect(),

@@ -241,6 +241,7 @@ impl From<PessimisticLockRequest> for TypedCommand<StorageResult<PessimisticLock
 
         AcquirePessimisticLock::new(
             expected_versions,
+            req.get_return_value_commit_ts(),
             keys,
             req.take_primary_lock(),
             req.get_start_version().into(),
@@ -1138,6 +1139,7 @@ pub mod test_util {
         let concurrency_manager = ConcurrencyManager::new_for_test(start_ts.into());
         let cmd = AcquirePessimisticLock::new(
             vec![],
+            false,
             keys.into_iter()
                 .map(|key| (Key::from_raw(key.0), key.1, false))
                 .collect(),

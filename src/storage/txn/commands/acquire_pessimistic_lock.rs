@@ -36,6 +36,8 @@ command! {
         content => {
             /// Expected row versions indexed by their position in the request.
             expected_versions: Vec<(usize, TimeStamp)>,
+            /// Include the optional commit timestamps in response size accounting.
+            return_value_commit_ts: bool,
             /// The set of keys to lock.
             /// (Key, bool, bool) means (key, should_not_exist, is_shared_lock)
             keys: Vec<(Key, bool, bool)>,
@@ -209,7 +211,10 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock 
 
         let rows = if res.is_ok() { total_keys } else { 0 };
 
-        record_network_out_bytes(res.as_ref().map_or(0, |v| v.estimate_resp_size()));
+        record_network_out_bytes(
+            res.as_ref()
+                .map_or(0, |v| v.estimate_resp_size(self.return_value_commit_ts)),
+        );
         let pr = ProcessResult::PessimisticLockRes { res };
 
         let to_be_write = make_write_data(modifies, old_values);
@@ -529,6 +534,7 @@ mod tests {
         let concurrency_manager = ConcurrencyManager::new_for_test(start_ts.into());
         let cmd = AcquirePessimisticLock::new(
             vec![],
+            false,
             vec![(Key::from_raw(key), false, shared)],
             pk.to_vec(),
             start_ts.into(),

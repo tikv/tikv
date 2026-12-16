@@ -334,7 +334,10 @@ impl PessimisticLockResults {
         self.0.push(key_res);
     }
 
-    pub fn into_pb(self) -> (Vec<kvrpcpb::PessimisticLockKeyResult>, Option<SharedError>) {
+    pub fn into_pb(
+        self,
+        return_value_commit_ts: bool,
+    ) -> (Vec<kvrpcpb::PessimisticLockKeyResult>, Option<SharedError>) {
         let mut error = None;
         let res = self
             .0
@@ -346,7 +349,9 @@ impl PessimisticLockResults {
                         res_pb.set_type(kvrpcpb::PessimisticLockKeyResultType::LockResultNormal)
                     }
                     PessimisticLockKeyResult::Value(v, ts) => {
-                        res_pb.set_value_commit_ts(ts.into_inner());
+                        if return_value_commit_ts {
+                            res_pb.set_value_commit_ts(ts.into_inner());
+                        }
                         res_pb.set_type(kvrpcpb::PessimisticLockKeyResultType::LockResultNormal);
                         res_pb.set_existence(v.is_some());
                         res_pb.set_value(v.unwrap_or_default());
@@ -360,7 +365,9 @@ impl PessimisticLockResults {
                         conflict_ts,
                         value_commit_ts,
                     } => {
-                        res_pb.set_value_commit_ts(value_commit_ts.into_inner());
+                        if return_value_commit_ts {
+                            res_pb.set_value_commit_ts(value_commit_ts.into_inner());
+                        }
                         res_pb.set_type(
                             kvrpcpb::PessimisticLockKeyResultType::LockResultLockedWithConflict,
                         );
@@ -382,7 +389,10 @@ impl PessimisticLockResults {
         (res, error)
     }
 
-    pub fn into_legacy_values(self) -> (Vec<Value>, Vec<bool>, Vec<u64>) {
+    pub fn into_legacy_values(
+        self,
+        return_value_commit_ts: bool,
+    ) -> (Vec<Value>, Vec<bool>, Vec<u64>) {
         if self.0.is_empty() {
             return (vec![], vec![], vec![]);
         }
@@ -397,14 +407,20 @@ impl PessimisticLockResults {
                 (vec![], not_founds, vec![])
             }
             PessimisticLockKeyResult::Value(..) => {
-                let mut versions = Vec::with_capacity(self.0.len());
+                let mut versions = if return_value_commit_ts {
+                    Vec::with_capacity(self.0.len())
+                } else {
+                    Vec::new()
+                };
                 let mut not_founds = Vec::with_capacity(self.0.len());
                 let mut values = Vec::with_capacity(self.0.len());
                 self.0.into_iter().for_each(|x| {
                     let PessimisticLockKeyResult::Value(v, ts) = x else {
                         unreachable!()
                     };
-                    versions.push(ts.into_inner());
+                    if return_value_commit_ts {
+                        versions.push(ts.into_inner());
+                    }
                     match v {
                         Some(v) => {
                             not_founds.push(false);
@@ -422,20 +438,22 @@ impl PessimisticLockResults {
         }
     }
 
-    pub fn estimate_resp_size(&self) -> u64 {
+    pub fn estimate_resp_size(&self, return_value_commit_ts: bool) -> u64 {
+        let version_bytes = if return_value_commit_ts { 8 } else { 0 };
         AsRef::<Vec<PessimisticLockKeyResult>>::as_ref(&self.0)
             .iter()
             .map(|res| {
                 match res {
                     PessimisticLockKeyResult::Empty => 1,
                     PessimisticLockKeyResult::Value(v, _) => {
-                        8 + v.as_ref().map_or(0, |v| v.len() as u64)
+                        version_bytes + v.as_ref().map_or(0, |v| v.len() as u64)
                     }
                     PessimisticLockKeyResult::Existence(_) => {
                         2 // type + bool
                     }
                     PessimisticLockKeyResult::LockedWithConflict { value, .. } => {
-                        18 + value.as_ref().map_or(0, |v| v.len() as u64) // 10 stands for type + bool + conflict_ts
+                        // Type, existence, conflict timestamp, optional value timestamp and value.
+                        10 + version_bytes + value.as_ref().map_or(0, |v| v.len() as u64)
                     }
                     PessimisticLockKeyResult::Waiting => {
                         1 // for test only 
@@ -507,4 +525,53 @@ storage_callback! {
 
 pub trait StorageCallbackType: Sized {
     fn callback(cb: Callback<Self>) -> StorageCallback;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pessimistic_lock_optional_value_commit_ts() {
+        use PessimisticLockKeyResult::{LockedWithConflict, Value};
+        let normal = PessimisticLockResults(vec![
+            Value(Some(vec![1]), 90.into()),
+            Value(None, TimeStamp::zero()),
+        ]);
+        // Force Lock can return a value even when return_values was false.
+        let force = PessimisticLockResults(vec![
+            Value(Some(vec![1]), 90.into()),
+            LockedWithConflict {
+                value: Some(vec![2]),
+                conflict_ts: 120.into(),
+                value_commit_ts: 110.into(),
+            },
+        ]);
+        for enabled in [false, true] {
+            let (values, missing, versions) = normal.clone().into_legacy_values(enabled);
+            assert_eq!(values, vec![vec![1], vec![]]);
+            assert_eq!(missing, vec![false, true]);
+            assert_eq!(versions, if enabled { vec![90, 0] } else { vec![] });
+            assert_eq!(
+                normal.estimate_resp_size(enabled),
+                if enabled { 17 } else { 1 }
+            );
+            let (results, err) = force.clone().into_pb(enabled);
+            assert!(err.is_none());
+            assert_eq!(
+                results[0].get_value_commit_ts(),
+                if enabled { 90 } else { 0 }
+            );
+            assert_eq!(
+                results[1].get_value_commit_ts(),
+                if enabled { 110 } else { 0 }
+            );
+            assert_eq!(results[1].get_value(), &[2]);
+            assert_eq!(results[1].get_locked_with_conflict_ts(), 120);
+            assert_eq!(
+                force.estimate_resp_size(enabled),
+                if enabled { 28 } else { 12 }
+            );
+        }
+    }
 }
