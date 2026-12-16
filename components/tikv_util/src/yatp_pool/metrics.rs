@@ -45,16 +45,6 @@ lazy_static! {
         "Actual thread CPU time in the fair read pool, including checkpoint charges exactly once."
     )
     .unwrap();
-    static ref FAIR_POOL_EARLY_POLLS: IntCounter = register_int_counter!(
-        "tikv_yatp_fair_pool_early_polls_total",
-        "Polls that used response credit to run ahead of another resource group."
-    )
-    .unwrap();
-    static ref FAIR_POOL_EARLY_WALL_NANOS: IntCounter = register_int_counter!(
-        "tikv_yatp_fair_pool_early_wall_nanoseconds_total",
-        "Actual wall time of polls that used response credit to run ahead of another resource group."
-    )
-    .unwrap();
     static ref FAIR_POOL_GATE_PENDING: IntCounter = register_int_counter!(
         "tikv_yatp_fair_pool_gate_pending_total",
         "Dispatch attempts paused by the fair read pool CPU gate."
@@ -92,8 +82,6 @@ lazy_static! {
 pub struct FairQueueMetrics {
     pub wall_nanos: IntCounter,
     pub cpu_nanos: IntCounter,
-    pub early_polls: IntCounter,
-    pub early_wall_nanos: IntCounter,
     pub gate_pending: IntCounter,
     pub rejected_global: IntCounter,
     pub rejected_group: IntCounter,
@@ -106,8 +94,6 @@ impl Default for FairQueueMetrics {
         Self {
             wall_nanos: FAIR_POOL_WALL_NANOS.clone(),
             cpu_nanos: FAIR_POOL_CPU_NANOS.clone(),
-            early_polls: FAIR_POOL_EARLY_POLLS.clone(),
-            early_wall_nanos: FAIR_POOL_EARLY_WALL_NANOS.clone(),
             gate_pending: FAIR_POOL_GATE_PENDING.clone(),
             rejected_global: FAIR_POOL_REJECTED_GLOBAL.clone(),
             rejected_group: FAIR_POOL_REJECTED_GROUP.clone(),
@@ -136,8 +122,6 @@ struct LocalWorkerMetrics {
 struct LocalPollMetrics {
     wall_nanos: LocalIntCounter,
     cpu_nanos: LocalIntCounter,
-    early_polls: LocalIntCounter,
-    early_wall_nanos: LocalIntCounter,
     poll_duration: LocalHistogram,
 }
 
@@ -146,8 +130,6 @@ impl LocalWorkerMetrics {
         if let Some(polls) = self.polls.get() {
             polls.wall_nanos.flush();
             polls.cpu_nanos.flush();
-            polls.early_polls.flush();
-            polls.early_wall_nanos.flush();
             polls.poll_duration.flush();
         }
         if let Some(counter) = self.gate_pending.get() {
@@ -188,21 +170,16 @@ impl FairQueueMetrics {
         }
     }
 
-    pub(super) fn record_worker_poll(&self, wall: Duration, cpu: Duration, early: bool) {
-        let wall_nanos = wall.as_nanos().min(u64::MAX as u128) as u64;
+    pub(super) fn record_worker_poll(&self, wall: Duration, cpu: Duration) {
         let recorded = WORKER_METRICS.try_with(|local| {
             let local = local.polls.get_or_init(|| LocalPollMetrics {
                 wall_nanos: self.wall_nanos.local(),
                 cpu_nanos: self.cpu_nanos.local(),
-                early_polls: self.early_polls.local(),
-                early_wall_nanos: self.early_wall_nanos.local(),
                 poll_duration: self.poll_duration.local(),
             });
-            local.wall_nanos.inc_by(wall_nanos);
-            if early {
-                local.early_polls.inc();
-                local.early_wall_nanos.inc_by(wall_nanos);
-            }
+            local
+                .wall_nanos
+                .inc_by(wall.as_nanos().min(u64::MAX as u128) as u64);
             local
                 .cpu_nanos
                 .inc_by(cpu.as_nanos().min(u64::MAX as u128) as u64);
@@ -212,10 +189,6 @@ impl FairQueueMetrics {
             // A prepared dispatch can settle during TLS destruction, after
             // this worker has already flushed and dropped its local metrics.
             self.record_poll(wall, cpu);
-            if early {
-                self.early_polls.inc();
-                self.early_wall_nanos.inc_by(wall_nanos);
-            }
         }
     }
 }
@@ -235,7 +208,7 @@ mod tests {
             fn drop(&mut self) {
                 self.0.record_gate_pending();
                 self.0
-                    .record_worker_poll(Duration::from_millis(1), Duration::from_millis(1), true);
+                    .record_worker_poll(Duration::from_millis(1), Duration::from_millis(1));
             }
         }
         thread_local! { static FINAL_POLL: OnceCell<FinalPoll> = const { OnceCell::new() }; }
@@ -244,15 +217,11 @@ mod tests {
         // contribute to the totals checked here.
         let wall = IntCounter::new("wall", "wall").unwrap();
         let cpu = IntCounter::new("cpu", "cpu").unwrap();
-        let early = IntCounter::new("early", "early").unwrap();
-        let early_wall = IntCounter::new("early_wall", "early_wall").unwrap();
         let gate = IntCounter::new("gate", "gate").unwrap();
         let histogram = Histogram::with_opts(HistogramOpts::new("poll", "poll")).unwrap();
         let metrics = FairQueueMetrics {
             wall_nanos: wall.clone(),
             cpu_nanos: cpu.clone(),
-            early_polls: early.clone(),
-            early_wall_nanos: early_wall.clone(),
             gate_pending: gate.clone(),
             poll_duration: histogram.clone(),
             ..FairQueueMetrics::default()
@@ -268,10 +237,7 @@ mod tests {
                 metrics.record_gate_pending();
                 assert_eq!(gate.get(), 0);
                 WORKER_METRICS.with(|local| assert!(local.polls.get().is_none()));
-                let ms = Duration::from_millis(1);
-                metrics.record_worker_poll(ms, ms, false);
-                metrics.record_worker_poll(3 * ms, ms, true);
-                assert_eq!((early.get(), early_wall.get()), (0, 0));
+                metrics.record_worker_poll(Duration::from_millis(4), Duration::from_millis(2));
                 assert_eq!(
                     (wall.get(), cpu.get(), histogram.get_sample_count()),
                     (0, 0, 0)
@@ -279,23 +245,21 @@ mod tests {
                 flush_worker_metrics();
                 flush_worker_metrics();
                 assert_eq!(gate.get(), 2);
-                assert_eq!((early.get(), early_wall.get()), (1, 3_000_000));
                 assert_eq!(
                     (wall.get(), cpu.get(), histogram.get_sample_count()),
-                    (4_000_000, 2_000_000, 2)
+                    (4_000_000, 2_000_000, 1)
                 );
                 // Leave a partial batch when the worker exits before its next tick.
                 metrics.record_gate_pending();
-                metrics.record_worker_poll(8 * ms, 3 * ms, true);
+                metrics.record_worker_poll(Duration::from_millis(8), Duration::from_millis(3));
             });
             // The implicit scoped join can return before TLS destructors run.
             worker.join().unwrap();
         });
         assert_eq!(gate.get(), 4);
-        assert_eq!((early.get(), early_wall.get()), (3, 12_000_000));
         assert_eq!(
             (wall.get(), cpu.get(), histogram.get_sample_count()),
-            (13_000_000, 6_000_000, 4)
+            (13_000_000, 6_000_000, 3)
         );
         assert!((histogram.get_sample_sum() - 0.013).abs() < f64::EPSILON);
     }

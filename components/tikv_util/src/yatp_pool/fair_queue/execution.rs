@@ -109,18 +109,18 @@ impl Dispatch {
         self.charge_cpu();
         self.shared
             .metrics
-            .record_worker_poll(wall, self.cpu_charged, reservation.early);
+            .record_worker_poll(wall, self.cpu_charged);
         self.shared
             .scheduler
             .settle(self.queue_key, reservation, wall);
     }
     pub(super) fn begin_poll(&mut self) {
         if self.reservation.is_none() {
-            self.reservation = Some(self.shared.scheduler.reserve_inline(
-                self.queue_key,
-                self.group.policy.weight(),
-                self.shared.config.slice_precharge,
-            ));
+            self.reservation = Some(
+                self.shared
+                    .scheduler
+                    .reserve_inline(self.queue_key, self.shared.config.slice_precharge),
+            );
         }
         self.wall_start = Instant::now();
         self.cpu_start = ThreadTime::now();
@@ -138,8 +138,7 @@ impl Drop for Dispatch {
     }
 }
 
-/// Owns one runner dispatch across inline repolls and synchronous re-enqueue,
-/// so a cooperative yield is not mistaken for an idle-group wakeup.
+/// Owns one runner dispatch across inline repolls and synchronous re-enqueue.
 /// PollChargeGuard settles each poll; Dispatch drop releases the
 /// parallelism slot.
 pub(in crate::yatp_pool) struct DispatchGuard {
@@ -238,15 +237,12 @@ pub async fn yield_if_fair_cpu_exhausted(now: &mut LazyInstant) -> bool {
 
 /// Resolve only the task being requeued by this pool's current runner.
 /// Release all TLS borrows before a caller drops a waker or consults history.
-pub(super) fn continuation_record(
-    shared: &Arc<Shared>,
-    id: u64,
-) -> Option<(Arc<TaskRecord>, QueueKey)> {
+pub(super) fn continuation_record(shared: &Arc<Shared>, id: u64) -> Option<Arc<TaskRecord>> {
     ACTIVE.with(|active| {
         let active = active.borrow();
         let dispatch = active.as_ref()?.borrow();
         (dispatch.record.id == id && Arc::ptr_eq(&dispatch.shared, shared))
-            .then(|| (dispatch.record.clone(), dispatch.queue_key))
+            .then(|| dispatch.record.clone())
     })
 }
 

@@ -3,11 +3,10 @@
 //! Strict business priority and weighted scheduling across resource groups.
 //!
 //! A dispatch first chooses the highest business priority with queued work,
-//! then ranks groups by local position, reservations and optional remote
-//! penalty. An idle group can repay local debt as its priority's fair clock
-//! advances and earn a bounded preference on return. Early polls still pay
-//! the full service charge. Actual service and reservations are shared
-//! across priorities.
+//! then ranks groups by weighted service, reservations and optional remote
+//! penalty. A common window bounds catch-up relative to the highest settled
+//! VT. During contention it protects against a single large weighted poll.
+//! Service and reservations span all business priorities.
 //! The group's MLFQ at the chosen priority supplies the task.
 //! Selection and VT precharge share one scheduler lock so concurrent workers
 //! see each other's reservations. Poll completion replaces the reservation
@@ -19,7 +18,6 @@
 //! in `task`; per-poll/dispatch accounting in `execution`. The YATP adapter
 //! must keep provider/history/destructors outside scheduler and parking locks.
 
-mod clock;
 mod cpu_budget;
 mod execution;
 mod scheduler;
@@ -54,7 +52,6 @@ const MIN_PRIORITY: u32 = 1;
 const MAX_PRIORITY: u32 = 16;
 
 pub const DEFAULT_MAX_IDLE_SERVICE_LAG: Duration = Duration::from_secs(1);
-pub const DEFAULT_MAX_EARLY_SERVICE: Duration = Duration::from_millis(4);
 
 /// Stable identity provided by resource control. Metadata reloads update in
 /// place; deleting and recreating a group must allocate a new identity.
@@ -129,11 +126,9 @@ pub struct FairQueueConfig {
     /// Wall time reserved in VT at selection, reconciled at poll completion.
     /// This reservation does not consume CPU tokens.
     pub slice_precharge: Duration,
-    /// Maximum missed service retained on waking. Idle repayment stops at zero.
+    /// Service window below the pool's maximum settled VT, converted
+    /// using the group's weight on enqueue, dispatch and settlement.
     pub max_idle_service_lag: Duration,
-    /// Maximum ordering preference earned while idle, in service time.
-    /// Zero disables early dispatch and keeps idle debt repayment.
-    pub max_early_service: Duration,
 }
 
 #[derive(Debug, Default)]
@@ -241,11 +236,10 @@ impl TaskQueue<TaskCell> for FairQueue {
         let id = metadata.scheduler_id();
         // A synchronous requeue already owns the same live TaskRecord. Pool
         // identity is essential: different pools can allocate the same task ID.
-        let continuation = id.and_then(|id| execution::continuation_record(&self.shared, id));
-        let (record, previous_queue) = match continuation {
-            Some((record, key)) => (Some(record), Some(key)),
-            None => (id.and_then(|id| self.shared.scheduler.record(id)), None),
-        };
+        let record = id.and_then(|id| {
+            execution::continuation_record(&self.shared, id)
+                .or_else(|| self.shared.scheduler.record(id))
+        });
         let record = match record {
             Some(record) => record,
             None if id.is_some() => {
@@ -281,7 +275,6 @@ impl TaskQueue<TaskCell> for FairQueue {
                 task_cell: task,
                 record,
             },
-            previous_queue,
         ) {
             entry.record.cancel();
             drop(entry);

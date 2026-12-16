@@ -168,7 +168,6 @@ in this order:
 
 - `mod.rs`: public interfaces and the YATP push/pop adapter.
 - `scheduler.rs` coordinates admission, publication, claims and service accounting.
-- `clock.rs` redistributes unused service at each effective priority.
 - `task_queues.rs` owns each RG's MLFQs and cancellation positions.
 - `task.rs`: TaskRecord, permit, future slot and cancellation ownership.
 - `execution.rs`: TLS dispatch context, per-poll accounting and checkpoints.
@@ -234,8 +233,8 @@ Group-fair read admission and accounting:
   equivalent service. Group-fair caps the outstanding penalty at one
   cooperative slice (currently 1 ms). Poll wall time pays it down. Applying
   the current weight converts the balance to an ordering offset at every
-  queued priority. It cannot advance the local clock, consume CPU budget
-  or change a group's saved service credit.
+  queued priority. It cannot advance the pool maximum, consume CPU budget
+  or change a group's committed VT.
 - Remote reports retain byte-exact lookup and fall back to default for
   unknown names. A control tick disabling the feature clears outstanding
   group-fair penalties and reindexes queued groups. Legacy stops accepting
@@ -258,69 +257,47 @@ Group-fair read admission and accounting:
   `Pending` with a 1ms retry, while `has_ready_task` still signals queued work
   to the current runner for preemption. Online growth retains YATP's wake
   behavior: new submissions or worker turnover activate the additional threads.
-- Dispatch picks the highest runnable business priority. The ordinary winner
-  minimizes local position plus reservations and remote penalty. Each nonempty
+- Dispatch picks the highest runnable business priority. The winner minimizes
+  published committed VT plus reservations and remote penalty. Each nonempty
   `(priority, group_id)` has a ready-index entry. Selecting a level and reserving
   its slice update every runnable priority of that group under one lock, so the
   next worker sees the reservation even if it selects a different priority.
   Lower-priority work remains visible to eviction when its group also has
   queued higher-priority work.
-- For each priority, demand is queued tasks plus unsettled polls. A
-  dispatch still owns its physical slot between polls. It contributes to
-  running demand from pop or inline reservation to settlement only. Advance
-  the clock before a demand change. A synchronous requeue counts once.
-- Let `m` be the running poll count, `w` the active weights and `D` the
-  combined departure weight of sleeping local debtors. Use zero for `D`
-  when there is no net local shortfall in the active set. Solve
-  `sum(min(demand, rate * w)) + min(1, rate * D) = m`. The clock advances
-  by `rate * dt`. The last term adjusts entitlement only. It never holds
-  a worker or enters either ready index. Split intervals at debt expiry
-  and exhaustion of active credit. Remove a deadline on early return,
-  group reclamation or shutdown. This is an aggregate correction. It can
-  redistribute shortfall among active peers when membership changes.
-  Only demand-limited groups need an offset adjustment of
-  `(rate - demand / w) * dt`. A group receiving at most one worker can
-  always use its share. If the highest weight passes that check, no demand
-  lookup is needed. Otherwise examine at most the heaviest m groups in
-  order of increasing `demand / w`. The index never restricts dispatch.
-  No running polls means no clock advance, including when the CPU gate
-  prevents dispatch.
-- Local position is the RG's measured, weighted service plus an offset
-  per priority. Service is shared across concurrently active priorities.
-  On deactivation save `(clock - position) * weight` in signed service units.
-  Track each priority's own position separately. Only excess service common
-  to both positions is repayable. Other priorities and remote charges cannot
-  create repayment demand. Apply the returning weight to the remaining debt
-  and retained credit. Cap only positive credit on return at
-  `readpool.unified.max-idle-service-lag` (default 1 s). A new queue starts
-  at the clock. Same-queue continuations and live reweighting skip this cap.
-  At the last departure use the net active credit for the local difference.
-  Keep sub-nanosecond rounding tails on the signed ledger so a stalled
-  repayment clock cannot indefinitely suppress eligibility for early service.
-- After local repayment, a fully idle RG returning at its last priority can
-  earn up to `readpool.unified.max-early-service` (default 4 ms, zero disables
-  only this preference). All measured poll wall time spends it. The extra
-  index stores at most one entry per RG, at its highest ready priority and
-  only with no unsettled poll. It cannot change the eviction candidate.
-  Allow a strictly better discounted key to bypass the ordinary winner only
-  within the same priority and below 1 worker-ms of winner shortfall.
-  Revalidate both candidates' weights before reserving a bypass. On a stale
-  weight refresh the affected queue and select again. Metadata updates
-  remain lazy for other queues.
-  The per-priority allowance earns one ns per ordinary poll ns, costs four
-  per bypass ns and retains overdrafts. Reserve 500 µs of bypass service per
-  claim, independently of the VT precharge. Actual service always counts in full.
-- The clock projects measured poll duration from reservation time, without
-  an extra scheduler lock at poll entry. If a concurrent transition already
-  observed the poll in flight beyond this projection, the clock cannot go
-  back. Use the observed interval on both sides of that priority's ledger.
-  This approximation can include setup or delayed settlement in the local
-  position. Shared VT and poll metrics always use measured poll wall time,
-  sampled before CPU accounting. Reservations contribute only to ordering.
+- The pool tracks the largest committed VT reached by a settled poll.
+  All business priorities share this maximum and each RG's VT. Retiring
+  a group never moves the maximum backwards. Work at a higher priority
+  can advance the floor for other groups at lower priorities.
+- On publication, selection (including inline repolls) and settlement,
+  clamp committed VT from below. The usual floor is
+  `max(0, max_vt - lag / weight)`. The lag is configured by
+  `readpool.unified.max-idle-service-lag` and defaults to 1 s of service.
+  As in CSE, select by published rank before clamping the winner. Other
+  groups keep their keys until touched.
+- A single poll of a light group can advance VT by more than another
+  group's entire lag. Limit the floor for all groups, including arrivals,
+  to preserve their turns. Only a new maximum updates this limit. For the
+  poll that set it, take the larger of its starting committed VT and
+  `max_vt - MAX_TIME_SLICE / charging_weight`. Keep the limit monotonic.
+  A poll still catching up must never raise the limit for a peer.
+  With equal weights and lag of at least a slice the usual floor always
+  applies. With zero lag the one-slice safeguard still applies during
+  contention. Reset the limit to the maximum on the first publication
+  after the queue and all dispatches have drained.
+- A reservation changes ordering only. Settle each poll by removing its own
+  reservation, clamping committed service, adding measured wall time divided
+  by the weight captured at dispatch, then advancing the pool maximum.
+  Sample wall time before CPU accounting. Keep all other reservations intact
+  even if the floor moved during the poll. Cache the weighted lag and refresh
+  it on weight changes without repricing past service.
+- The window limits historical catch-up. Multiple returning groups can
+  still consume their individual allowances together. Check mixed weights
+  and concurrent returns separately from equal-weight latency tests. The
+  policy gives no hard delay bound or exact quota guarantee.
 - The internal scheduler task ID identifies one live task for lookup and
   cancellation. The reusable MLFQ history task ID tracks accumulated task time
   across priorities of the same group.
-- CPU ratio, per-RG base capacity, precharge, idle lag and early service are startup
+- CPU ratio, per-RG base capacity, precharge and lag are startup
   settings. Global capacity follows configured workers times tasks per worker, and
   online changes update the queue shared by existing handles.
 - `has_ready_task` reads only the atomic queued-nonempty hint. It may request
@@ -359,8 +336,8 @@ Queue concurrency in `tikv_util::yatp_pool::fair_queue`
 - Each worker claims one published entry from one level when it reserves
   service. It takes the oldest remaining entry at that level under the
   group mutex. Concurrent claims on the same level may finish in either
-  order. The service clock starts at the claim, so the projected interval
-  can include contention for physical removal.
+  order. Selection reserves VT before physical removal. The wrapped poll
+  measures service from poll entry.
 - Cancellation, eviction, retirement transfer and drain take the registry
   write lock. They see neither pending publications nor incomplete claims.
   Use exclusive access to edit queues directly. Destroy tasks after releasing
@@ -583,9 +560,7 @@ Signals:
   `tikv_util/src/yatp_pool/metrics.rs` report actual poll CPU/wall time, poll
   duration, CPU-gate Pending attempts, global/group capacity rejections, and
   eviction. They have no RG labels and do not report precharge as consumed CPU.
-  `early_polls_total` and `early_wall_nanoseconds_total` count only actual
-  bypasses, excluding ordinary wins and subsequent inline repolls.
-  Workers buffer poll CPU, wall time, duration, bypass and CPU-gate counts locally,
+  Workers buffer poll CPU, wall time, duration and CPU-gate counts locally,
   flushing on the runner's one-second activity tick, before parking, and at thread exit.
   Budget debits and VT settlement remain immediate.
 - `READ_POOL_CPU_VEC` publishes measured CPU and the configured CPU-budget

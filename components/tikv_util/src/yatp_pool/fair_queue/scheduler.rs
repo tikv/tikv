@@ -24,16 +24,15 @@ use yatp::{
 };
 
 use super::{
-    FairQueueConfig, FairQueueStats, GroupPolicy, Shared,
-    clock::{Change, FairClock},
-    effective_priority,
+    FairQueueConfig, FairQueueStats, GroupPolicy, Shared, effective_priority,
     task::{FairTaskPermit, TaskRecord},
     task_queues::{GroupTasks, LEVEL_TIME_THRESHOLDS, PRIORITY_SLOTS},
 };
+use crate::task_reschedule::MAX_TIME_SLICE;
 
 // Fixed-point weighted nanoseconds, separate from the CPU gate's token units.
 // Scaling preserves small charges even when a group has a very large weight.
-pub(super) const VT_SCALE: u128 = 1 << 32;
+const VT_SCALE: u128 = 1 << 32;
 // A group at this weight receives the configured base task cap. Smaller
 // weights scale it down, subject to the floor and the configured maximum.
 const GROUP_CAP_BASE_WEIGHT: u128 = 10_000;
@@ -46,38 +45,7 @@ const PARALLELISM_RETRY_INTERVAL: Duration = Duration::from_millis(1);
 // (Effective business priority, stable resource-group identity).
 // One resource group can participate in multiple priority domains.
 pub(super) type QueueKey = (u32, u64);
-type ReadyKey = (Reverse<u32>, i128, u64);
-
-// At most one capacity-limited early ordering per RG at a time. An early
-// poll costs four times its wall time, a normal poll earns its wall time.
-// This targets 1/5 of service per priority, with 1 ms burst allowance.
-// Keep outstanding claims separate so capping a refill never loses one.
-const EARLY_COST: i128 = 4;
-const EARLY_BURST_NS: i128 = 1_000_000;
-const EARLY_CLAIM_NS: i128 = 500_000;
-const PROTECTED_LAG: i128 = 1_000_000 * VT_SCALE as i128;
-
-#[derive(Default)]
-struct EarlyBudget {
-    balance: i128,
-    reserved: i128,
-}
-
-impl EarlyBudget {
-    fn available(&self) -> bool {
-        self.balance >= (self.reserved + EARLY_CLAIM_NS) * EARLY_COST
-    }
-
-    fn settle(&mut self, early: bool, ns: i128) {
-        if early {
-            self.reserved -= EARLY_CLAIM_NS;
-            // A non-preemptible poll can overdraw the budget. Keep the debt.
-            self.balance -= EARLY_COST * ns;
-        } else if self.balance < EARLY_BURST_NS * EARLY_COST {
-            self.balance = (self.balance + ns).min(EARLY_BURST_NS * EARLY_COST);
-        }
-    }
-}
+type ReadyKey = (Reverse<u32>, u128, u64);
 
 // Reservation and settlement use the same captured weight even if
 // resource-group metadata changes during execution.
@@ -85,74 +53,42 @@ fn weighted_vt(cost: Duration, weight: u64) -> u128 {
     cost.as_nanos() * VT_SCALE / weight.max(1) as u128
 }
 
-/// A dormant queue either owes local service or can start accumulating
-/// response credit. Each timestamp belongs to a different virtual clock.
-enum Idle {
-    Repaying(u128),
-    Since { vt: i128, busy: u128 },
+// All groups share the same high-water mark and the same protection
+// against a single, disproportionately large weighted poll.
+#[derive(Default)]
+struct VtWindow {
+    max_vt: u128,
+    floor_cap_vt: u128,
+}
+
+impl VtWindow {
+    fn floor(&self, lag_vt: u128) -> u128 {
+        self.max_vt.saturating_sub(lag_vt).min(self.floor_cap_vt)
+    }
+
+    fn observe(&mut self, start: u128, end: u128, wall: Duration, weight: u64) {
+        // A peer still catching up must not raise the floor for other
+        // groups with outstanding polls.
+        if end <= self.max_vt {
+            return;
+        }
+        self.max_vt = end;
+        // One light group's poll can exceed a heavy peer's entire lag in
+        // VT units. Preserve that turn, up to one cooperative slice of
+        // the charging group. A stalled poll cannot extend the allowance.
+        let before_step = if wall <= MAX_TIME_SLICE {
+            start
+        } else {
+            end - weighted_vt(MAX_TIME_SLICE, weight)
+        };
+        self.floor_cap_vt = self.floor_cap_vt.max(before_step);
+    }
 }
 
 #[derive(Default)]
 struct GroupQueue {
     queued: [usize; LEVEL_NUM],
     published: [u64; LEVEL_NUM],
-    running: usize,
-    weight: u64,
-    offset_vt: i128,
-    // Same position without charges from concurrently active priorities.
-    // Only debt incurred at this priority may dilute its future entitlement.
-    local_vt: i128,
-    idle: Option<Idle>,
-    saved_credit: i128,
-    saved_local_credit: i128,
-}
-
-impl GroupQueue {
-    fn demand(&self) -> usize {
-        self.running + self.queued.iter().sum::<usize>()
-    }
-
-    fn leave(&mut self, id: u64, clock: &mut FairClock, service: u128) {
-        let local_credit_vt = clock.departure_credit_vt(self.local_vt, self.weight);
-        let other_service_vt = service as i128 + self.offset_vt - self.local_vt;
-        let credit_vt = local_credit_vt - other_service_vt;
-        let mut debt_vt = (-local_credit_vt).min(-credit_vt).max(0);
-        let weight = i128::from(self.weight);
-        // A sub-ns discrepancy can arise even with a single uncontested
-        // poll. Preserve it in both positions without blocking idle credit.
-        if debt_vt * weight < VT_SCALE as i128 {
-            debt_vt = 0;
-        }
-        self.saved_credit = (credit_vt + debt_vt).saturating_mul(weight);
-        self.saved_local_credit = (local_credit_vt + debt_vt).saturating_mul(weight);
-        self.idle = Some(if debt_vt > 0 {
-            Idle::Repaying(clock.defer(id, self.weight, debt_vt as u128))
-        } else {
-            Idle::Since {
-                vt: clock.vt,
-                busy: clock.busy,
-            }
-        });
-    }
-
-    fn enter(&mut self, id: u64, clock: &mut FairClock, service: u128, weight: u64, limit: i128) {
-        let debt = match self.idle.take() {
-            Some(Idle::Repaying(deadline)) => clock.withdraw(id, self.weight, deadline),
-            _ => 0,
-        };
-        let credit = self.saved_credit.min(limit);
-        self.offset_vt = clock.vt - service as i128 - (credit - debt) / i128::from(weight);
-        self.local_vt = clock.vt - (self.saved_local_credit.min(limit) - debt) / i128::from(weight);
-    }
-
-    // Keep both differences in service units across a live quota change.
-    fn reweight(&mut self, clock: i128, service: u128, weight: u64) {
-        let convert =
-            |delta: i128| delta.saturating_mul(i128::from(self.weight)) / i128::from(weight);
-        self.offset_vt =
-            clock - service as i128 - convert(clock - service as i128 - self.offset_vt);
-        self.local_vt = clock - convert(clock - self.local_vt);
-    }
 }
 
 struct GroupState {
@@ -160,16 +96,12 @@ struct GroupState {
     committed_vt: u128,
     reserved_vt: u128,
     remote: Duration,
-    // Weight used for the published key. Reading a concurrently updated
-    // policy when removing that key could leave a stale ready entry.
-    remote_weight: u64,
+    // Cache the weight used by the published key. Metadata can change
+    // concurrently, so recomputing that key from the policy is unsafe.
+    weight: u64,
+    lag_vt: u128,
     queues: [Option<Box<GroupQueue>>; PRIORITY_SLOTS],
     ready_priorities: u32,
-    running: usize,
-    // A single balance in Q32 ns for the entire RG, including overrides.
-    // Refill only when returning to the priority where the group went idle.
-    last_service_priority: u32,
-    early_credit: u128,
 }
 
 impl GroupState {
@@ -181,44 +113,40 @@ impl GroupState {
         self.queues[priority as usize].as_deref_mut().unwrap()
     }
 
-    fn rank(&self) -> i128 {
+    fn rank(&self) -> u128 {
         let remote = if self.remote.is_zero() {
             0
         } else {
-            weighted_vt(self.remote, self.remote_weight)
+            weighted_vt(self.remote, self.weight)
         };
-        (self.committed_vt + self.reserved_vt + remote) as i128
+        self.committed_vt + self.reserved_vt + remote
     }
 
-    // Only the highest ready priority can win. A poll in flight claims
-    // the entire preference until settlement, even with zero VT precharge.
-    fn early_key(&self) -> Option<ReadyKey> {
-        if self.early_credit == 0 || self.running != 0 || self.ready_priorities == 0 {
-            return None;
-        }
-        let p = self.ready_priorities.ilog2();
-        let q = self.queue(p);
-        let discount = self.early_credit / u128::from(q.weight);
-        Some((
-            Reverse(p),
-            self.rank() + q.offset_vt - discount as i128,
-            self.handle.policy.id(),
-        ))
-    }
-
-    fn reindex_early(&self, index: &mut BTreeSet<ReadyKey>, old: Option<ReadyKey>) {
-        let new = self.early_key();
-        if old != new {
-            if let Some(key) = old {
-                assert!(index.remove(&key));
-            }
-            if let Some(key) = new {
-                assert!(index.insert(key));
-            }
+    fn refresh_weight(&mut self, lag: Duration) {
+        let weight = self.handle.policy.weight();
+        if self.weight != weight {
+            self.weight = weight;
+            self.lag_vt = weighted_vt(lag, weight);
         }
     }
 
-    fn reindex(&self, ready: &mut BTreeSet<ReadyKey>, old: i128, new: i128) {
+    // Clamp only committed service. Outstanding reservations can be
+    // refunded in any order without consuming another poll's catch-up.
+    fn clamp_vt(&mut self, window: &VtWindow) {
+        self.committed_vt = self.committed_vt.max(window.floor(self.lag_vt));
+    }
+
+    fn reserve(&mut self, window: &VtWindow, precharge: Duration) -> PollReservation {
+        self.clamp_vt(window);
+        let reserved_vt = weighted_vt(precharge, self.weight);
+        self.reserved_vt += reserved_vt;
+        PollReservation {
+            weight: self.weight,
+            reserved_vt,
+        }
+    }
+
+    fn reindex(&self, ready: &mut BTreeSet<ReadyKey>, old: u128, new: u128) {
         if old == new {
             return;
         }
@@ -226,10 +154,9 @@ impl GroupState {
         while priorities != 0 {
             let p = priorities.trailing_zeros();
             priorities &= priorities - 1;
-            let offset = self.queue(p).offset_vt;
             let id = self.handle.policy.id();
-            assert!(ready.remove(&(Reverse(p), old + offset, id)));
-            ready.insert((Reverse(p), new + offset, id));
+            assert!(ready.remove(&(Reverse(p), old, id)));
+            ready.insert((Reverse(p), new, id));
         }
     }
 }
@@ -285,7 +212,7 @@ impl Registry {
         if self.groups.len() >= self.next_sweep {
             self.groups.retain(|id, group| {
                 if *id != default_id && group.handle.policy.is_retired() && group.idle() {
-                    state.remove_group(*id);
+                    state.groups.remove(id);
                     return false;
                 }
                 true
@@ -300,6 +227,7 @@ impl Registry {
                 tasks: Mutex::default(),
             },
         );
+        let weight = policy.weight();
         state.groups.insert(
             policy.id(),
             GroupState {
@@ -307,12 +235,10 @@ impl Registry {
                 committed_vt: 0,
                 reserved_vt: 0,
                 remote: Duration::ZERO,
-                remote_weight: policy.weight(),
+                weight,
+                lag_vt: weighted_vt(state.lag, weight),
                 queues: Default::default(),
                 ready_priorities: 0,
-                running: 0,
-                last_service_priority: 0,
-                early_credit: 0,
             },
         );
     }
@@ -333,13 +259,8 @@ struct State {
     // One entry per nonempty business priority, including priorities hidden
     // behind higher-priority work from the same RG (needed for eviction).
     ready: BTreeSet<ReadyKey>,
-    // Keep the unmodified winner available for fairness protection and
-    // eviction. The second index contains only eligible returning groups.
-    early: BTreeSet<ReadyKey>,
-    early_limit: u128,
-    budgets: [EarlyBudget; PRIORITY_SLOTS],
-    clocks: [FairClock; PRIORITY_SLOTS],
-    idle_credit_limit: i128,
+    window: VtWindow,
+    lag: Duration,
     remote_enabled: bool,
     queued: usize,
     reserved_vt: u128,
@@ -349,211 +270,53 @@ struct State {
 }
 
 impl State {
-    // A retired, empty generation can still have outstanding deadlines.
-    fn remove_group(&mut self, id: u64) {
-        if !self.closed {
-            let now = Instant::now();
-            for p in 1..PRIORITY_SLOTS {
-                if self.groups[&id].queues[p]
-                    .as_ref()
-                    .is_some_and(|q| matches!(q.idle, Some(Idle::Repaying(_))))
-                {
-                    self.advance(p as u32, now);
-                    let q = self.groups[&id].queue(p as u32);
-                    if let Some(Idle::Repaying(deadline)) = q.idle {
-                        self.clocks[p].withdraw(id, q.weight, deadline);
-                    }
-                }
-            }
-        }
-        self.groups.remove(&id);
-    }
-
-    fn select(&self) -> (u64, bool) {
-        let &(Reverse(p), rank, id) = self.ready.first().unwrap();
-        let Some(&(Reverse(priority), discounted, candidate)) = self.early.first() else {
-            return (id, false);
-        };
-        if p != priority
-            || candidate == id
-            || discounted >= rank
-            || !self.budgets[p as usize].available()
-        {
-            return (id, false);
-        }
-        // A materially underserved winner cannot be bypassed. Exclude the
-        // remote ordering bias and account for work already assigned.
-        let g = &self.groups[&id];
-        let q = g.queue(p);
-        let position = (g.committed_vt + g.reserved_vt) as i128 + q.offset_vt;
-        let lag = (self.clocks[p as usize].vt - position).saturating_mul(i128::from(q.weight));
-        if lag >= PROTECTED_LAG {
-            (id, false)
-        } else {
-            (candidate, true)
-        }
-    }
-
-    /// Split service at demand changes. Never distribute an entire long
-    /// poll using only the competitors present at the end of the poll.
-    fn advance(&mut self, p: u32, now: Instant) -> Instant {
-        if self.closed {
-            return now;
-        }
-        let clock = &mut self.clocks[p as usize];
-        let now = clock.observed_time(now);
-        let groups = &mut self.groups;
-        for &change in clock.advance(now, |id| groups[&id].queue(p).demand()) {
-            let (id, correction) = match change {
-                Change::Repaid {
-                    id,
-                    vt,
-                    busy,
-                    residual,
-                } => {
-                    let queue = groups.get_mut(&id).unwrap().queue_mut(p);
-                    queue.saved_credit -= residual;
-                    queue.saved_local_credit -= residual;
-                    queue.idle = Some(Idle::Since { vt, busy });
-                    continue;
-                }
-                Change::Limited(id, delta) => (id, delta),
-            };
-            let g = groups.get_mut(&id).unwrap();
-            let rank = g.rank();
-            let old_early = g.early_key();
-            let q = g.queue_mut(p);
-            if q.queued != [0; LEVEL_NUM] {
-                assert!(self.ready.remove(&(Reverse(p), rank + q.offset_vt, id)));
-                self.ready
-                    .insert((Reverse(p), rank + q.offset_vt + correction, id));
-            }
-            q.offset_vt += correction;
-            q.local_vt += correction;
-            g.reindex_early(&mut self.early, old_early);
-        }
-        now
-    }
-
-    /// Change exactly one queue and optionally the group's shared rank.
-    /// The caller advances this priority first. All index changes, including
-    /// publication of reservations to other workers, are serialized here.
+    // Edit one priority, then refresh the shared rank at every ready
+    // priority. A membership change only affects this priority's entry.
     fn update_queue<T>(
         &mut self,
         (p, id): QueueKey,
-        continuation: bool,
-        edit: impl FnOnce(&mut GroupState) -> T,
+        edit: impl FnOnce(&mut GroupState, &mut VtWindow) -> T,
     ) -> T {
         let g = self.groups.get_mut(&id).unwrap();
         let bit = 1 << p;
         let old_rank = g.rank();
-        let old_early = g.early_key();
-        let was_ready = g.ready_priorities & bit != 0;
-        let q = g.queues[p as usize].get_or_insert_with(Default::default);
-        let old_key = old_rank + q.offset_vt;
-        let old_running = q.running;
-        let was_active = was_ready || old_running > 0;
         let old_reserved = g.reserved_vt;
-        let result = edit(g);
+        let was_ready = g.ready_priorities & bit != 0;
+        g.refresh_weight(self.lag);
+        let result = edit(g, &mut self.window);
         self.reserved_vt = self.reserved_vt - old_reserved + g.reserved_vt;
-        if !self.closed {
-            let clock = &mut self.clocks[p as usize];
-            let weight = g.handle.policy.weight();
-            g.remote_weight = weight;
-            let new_rank = g.rank();
-            let q = g.queues[p as usize].as_mut().unwrap();
-            let is_ready = q.queued != [0; LEVEL_NUM];
-            let active = is_ready || q.running > 0;
-            if was_active && !active {
-                q.leave(id, clock, g.committed_vt);
-            } else if !was_active && active {
-                // A synchronous yield, an inline repoll, or switching to an
-                // inactive priority cannot mint extra response credit.
-                if !continuation
-                    && g.last_service_priority == p
-                    && g.running == 0
-                    && g.ready_priorities == 0
-                    && self.early_limit != 0
-                    && let Some(Idle::Since { vt, busy }) = q.idle
-                {
-                    // Cap refill at one worker even for a very large weight.
-                    // Neither an idle pool nor a quota increase mints credit.
-                    let earned = ((clock.vt - vt) as u128)
-                        .saturating_mul(u128::from(q.weight.min(weight)))
-                        .min(clock.busy - busy);
-                    g.early_credit = g.early_credit.saturating_add(earned).min(self.early_limit);
-                }
-                g.last_service_priority = 0;
-                let limit = if continuation {
-                    i128::MAX
-                } else {
-                    self.idle_credit_limit
-                };
-                q.enter(id, clock, g.committed_vt, weight, limit);
-            } else if active && q.weight != weight {
-                q.reweight(clock.vt, g.committed_vt, weight);
-            }
-            g.running = g.running - old_running + q.running;
-            clock.running = clock.running - old_running + q.running;
-            // A late publication may add zero tasks. Preserve the frozen
-            // departure weight while waiting for a repayment deadline.
-            if was_active != active || (active && q.weight != weight) {
-                clock.set_weight(
-                    id,
-                    if was_active { q.weight } else { 0 },
-                    if active { weight } else { 0 },
-                    q.local_vt,
-                );
-                if active {
-                    q.weight = weight;
-                }
-            }
 
-            let new_key = new_rank + q.offset_vt;
-            if was_ready && (!is_ready || old_key != new_key) {
-                assert!(self.ready.remove(&(Reverse(p), old_key, id)));
-            }
-            if is_ready && (!was_ready || old_key != new_key) {
-                self.ready.insert((Reverse(p), new_key, id));
-            }
+        let is_ready = g.queue(p).queued != [0; LEVEL_NUM];
+        let new_rank = g.rank();
+        if was_ready && !is_ready {
+            assert!(self.ready.remove(&(Reverse(p), old_rank, id)));
             g.ready_priorities &= !bit;
-            g.reindex(&mut self.ready, old_rank, new_rank);
-            if is_ready {
-                g.ready_priorities |= bit;
-            }
-            // Only a transition to full RG idleness starts a refill.
-            if was_active
-                && !active
-                && g.last_service_priority == p
-                && (g.running != 0 || g.ready_priorities != 0)
-            {
-                g.last_service_priority = 0;
-            }
-            if g.early_credit != 0 || old_early.is_some() {
-                g.reindex_early(&mut self.early, old_early);
-            }
+        }
+        g.reindex(&mut self.ready, old_rank, new_rank);
+        if !was_ready && is_ready {
+            self.ready.insert((Reverse(p), new_rank, id));
+            g.ready_priorities |= bit;
         }
         result
     }
 
-    // Producers may reach the scheduler out of order. A ticket commits
-    // the entire FIFO prefix because tickets are assigned under the group
-    // lock. The first publication that reactivates this queue determines
-    // placement for the batch. A late producer cannot reactivate it twice.
-    fn publish(&mut self, key: QueueKey, level: usize, ticket: u64, continuation: bool) -> usize {
-        self.advance(key.0, Instant::now());
-        self.update_queue(key, continuation, |g| {
-            let q = g.queue_mut(key.0);
+    // A producer publishes the whole FIFO prefix assigned under the group
+    // lock. A late ticket must not even change the group's placement.
+    fn publish(&mut self, key: QueueKey, level: usize, ticket: u64) -> usize {
+        self.update_queue(key, |g, window| {
+            let q = g.queues[key.0 as usize].get_or_insert_with(Default::default);
             let added = ticket.saturating_sub(q.published[level]) as usize;
-            q.published[level] = ticket.max(q.published[level]);
-            q.queued[level] += added;
+            if added != 0 {
+                q.published[level] = ticket;
+                q.queued[level] += added;
+                g.clamp_vt(window);
+            }
             added
         })
     }
 
     fn unpublish(&mut self, key: QueueKey, level: usize) {
-        self.advance(key.0, Instant::now());
-        self.update_queue(key, false, |g| g.queue_mut(key.0).queued[level] -= 1);
+        self.update_queue(key, |g, _| g.queue_mut(key.0).queued[level] -= 1);
     }
 }
 
@@ -569,8 +332,6 @@ pub(super) struct ScheduledTask {
 pub(super) struct PollReservation {
     weight: u64,
     reserved_vt: u128,
-    started: Instant,
-    pub(super) early: bool,
 }
 
 pub(super) enum Selection {
@@ -618,11 +379,8 @@ impl Scheduler {
         let mut state = State {
             groups: HashMap::default(),
             ready: BTreeSet::new(),
-            early: BTreeSet::new(),
-            early_limit: weighted_vt(config.max_early_service, 1),
-            budgets: Default::default(),
-            clocks: Default::default(),
-            idle_credit_limit: weighted_vt(config.max_idle_service_lag, 1) as i128,
+            window: VtWindow::default(),
+            lag: config.max_idle_service_lag,
             remote_enabled: true,
             queued: 0,
             reserved_vt: 0,
@@ -674,7 +432,7 @@ impl Scheduler {
         }
         let mut r = self.registry.write().unwrap();
         if r.groups.get_mut(&id).is_some_and(Group::idle) {
-            self.state.lock().unwrap().remove_group(id);
+            self.state.lock().unwrap().groups.remove(&id);
             r.groups.remove(&id);
         }
     }
@@ -751,18 +509,11 @@ impl Scheduler {
             return;
         }
         if !enabled {
-            let State {
-                groups,
-                ready,
-                early,
-                ..
-            } = &mut *s;
+            let State { groups, ready, .. } = &mut *s;
             for g in groups.values_mut().filter(|g| !g.remote.is_zero()) {
                 let old = g.rank();
-                let old_early = g.early_key();
                 g.remote = Duration::ZERO;
                 g.reindex(ready, old, g.rank());
-                g.reindex_early(early, old_early);
             }
         }
         s.remote_enabled = enabled;
@@ -783,23 +534,15 @@ impl Scheduler {
             return;
         }
         let State {
-            groups,
-            ready,
-            early,
-            ..
+            groups, ready, lag, ..
         } = &mut *s;
         let g = groups.get_mut(&policy.id()).unwrap();
         let old = g.rank();
-        let old_early = g.early_key();
         // One cooperative slice of equivalent service at most. This is a
         // ranking bias, never a contribution to local service or entitlement.
-        g.remote = g
-            .remote
-            .saturating_add(cost)
-            .min(crate::task_reschedule::MAX_TIME_SLICE);
-        g.remote_weight = policy.weight();
+        g.remote = g.remote.saturating_add(cost).min(MAX_TIME_SLICE);
+        g.refresh_weight(*lag);
         g.reindex(ready, old, g.rank());
-        g.reindex_early(early, old_early);
     }
 
     pub(super) fn try_acquire(
@@ -915,12 +658,7 @@ impl Scheduler {
             .then(|| self.new_record(shared, &r.groups[&policy.id()], override_priority, false))
     }
 
-    pub(super) fn enqueue(
-        &self,
-        level: usize,
-        entry: FairTaskCell,
-        previous_queue: Option<QueueKey>,
-    ) -> Result<(), FairTaskCell> {
+    pub(super) fn enqueue(&self, level: usize, entry: FairTaskCell) -> Result<(), FairTaskCell> {
         let r = self.registry.read().unwrap();
         if r.closed
             || entry.record.cancelled.load(Ordering::Acquire)
@@ -945,8 +683,13 @@ impl Scheduler {
             .unwrap()
             .push(key.0, level, entry);
         let mut s = self.state.lock().unwrap();
-        let added = s.publish(key, level, ticket, previous_queue == Some(key));
         let was_empty = s.queued == 0;
+        if was_empty && self.active_dispatches.load(Ordering::Relaxed) == 0 {
+            // No outstanding turn crosses an idle pool. Start the entire
+            // next batch at the regular weighted lag floor.
+            s.window.floor_cap_vt = s.window.max_vt;
+        }
+        let added = s.publish(key, level, ticket);
         s.queued += added;
         if was_empty && added != 0 {
             self.queued_nonempty.store(true, Ordering::Release);
@@ -969,7 +712,7 @@ impl Scheduler {
         }
         let r = self.registry.read().unwrap();
         let mut s = self.state.lock().unwrap();
-        let Some(&(Reverse(priority), ..)) = s.ready.first() else {
+        let Some(&(Reverse(priority), _, id)) = s.ready.first() else {
             return Selection::Empty;
         };
         if self.active_dispatches.load(Ordering::Relaxed) >= s.parallelism {
@@ -978,8 +721,6 @@ impl Scheduler {
                 cpu_limited: false,
             };
         }
-        let started = s.advance(priority, Instant::now());
-        let (id, early) = s.select();
         let queue_key = (priority, id);
         let g = &s.groups[&id];
         if id != self.default_policy.id() && g.handle.policy.is_retired() {
@@ -988,34 +729,23 @@ impl Scheduler {
             self.migrate(queue_key);
             return Selection::Retry;
         }
-        // Metadata changes are lazy. Reprice both sides of a bypass
-        // before reserving a poll. A stale discount must not buy service.
-        let weight = g.handle.policy.weight();
-        if g.queue(priority).weight != weight {
-            s.update_queue(queue_key, false, |_| ());
-            return Selection::Retry;
-        }
-        if early {
-            let ordinary = s.ready.first().unwrap().2;
-            let winner = &s.groups[&ordinary];
-            if winner.queue(priority).weight != winner.handle.policy.weight() {
-                s.update_queue((priority, ordinary), false, |_| ());
-                return Selection::Retry;
-            }
-        }
+        // As in CSE, pick the smallest published rank, then clamp the
+        // winner before charging it. No walk over inactive or queued RGs.
         let handle = g.handle.clone();
-        let reserved_vt = weighted_vt(precharge, weight);
-        if early {
-            s.budgets[priority as usize].reserved += EARLY_CLAIM_NS;
-        }
-        let level = s.update_queue(queue_key, false, |g| {
-            g.reserved_vt += reserved_vt;
+        let published_weight = g.weight;
+        let Some((level, reservation)) = s.update_queue(queue_key, |g, window| {
+            // Compare with the same policy snapshot used for precharge.
+            // Reprice a changed remote offset before claiming the task.
+            if g.weight != published_weight && !g.remote.is_zero() {
+                return None;
+            }
             let q = g.queue_mut(priority);
-            q.running += 1;
             let level = GroupTasks::choose_level(&q.queued);
             q.queued[level] -= 1;
-            level
-        });
+            Some((level, g.reserve(window, precharge)))
+        }) else {
+            return Selection::Retry;
+        };
         self.active_dispatches.fetch_add(1, Ordering::Relaxed);
         self.removed(&mut s);
         drop(s);
@@ -1030,12 +760,7 @@ impl Scheduler {
             entry,
             group: handle,
             queue_key,
-            reservation: PollReservation {
-                weight,
-                reserved_vt,
-                started,
-                early,
-            },
+            reservation,
         })
     }
 
@@ -1069,67 +794,28 @@ impl Scheduler {
             .get_mut()
             .unwrap()
             .push(target, level, entry);
-        let added = s.publish((target, default.id()), level, ticket, false);
+        let added = s.publish((target, default.id()), level, ticket);
         debug_assert_eq!(added, 1);
         // Total queue depth and the parking hint never change in transit.
     }
 
-    pub(super) fn reserve_inline(
-        &self,
-        key: QueueKey,
-        weight: u64,
-        precharge: Duration,
-    ) -> PollReservation {
-        let reserved_vt = weighted_vt(precharge, weight);
-        let mut s = self.state.lock().unwrap();
-        let started = s.advance(key.0, Instant::now());
-        s.update_queue(key, true, |g| {
-            g.queue_mut(key.0).running += 1;
-            g.reserved_vt += reserved_vt;
-        });
-        PollReservation {
-            weight,
-            reserved_vt,
-            started,
-            early: false,
-        }
+    pub(super) fn reserve_inline(&self, key: QueueKey, precharge: Duration) -> PollReservation {
+        self.state
+            .lock()
+            .unwrap()
+            .update_queue(key, |g, window| g.reserve(window, precharge))
     }
 
     pub(super) fn settle(&self, key: QueueKey, reservation: PollReservation, wall: Duration) {
-        let PollReservation {
-            weight,
-            reserved_vt,
-            started,
-            early,
-        } = reservation;
+        let actual = weighted_vt(wall, reservation.weight);
         let mut s = self.state.lock().unwrap();
-        // Project the measured poll onto its reservation. Other transitions
-        // may already have observed it in flight. Never rewind their clock.
-        let projected_end = started + wall;
-        let end = s.advance(key.0, projected_end);
-        let actual = weighted_vt(wall, weight);
-        s.budgets[key.0 as usize].settle(early, wall.as_nanos() as i128);
-        s.update_queue(key, false, |g| {
-            if g.early_credit != 0 {
-                g.early_credit = g.early_credit.saturating_sub(wall.as_nanos() * VT_SCALE);
-            }
-            g.reserved_vt -= reserved_vt;
+        s.update_queue(key, |g, window| {
+            g.reserved_vt -= reservation.reserved_vt;
+            g.clamp_vt(window);
+            let start = g.committed_vt;
             g.committed_vt += actual;
-            if !wall.is_zero() {
-                g.last_service_priority = key.0;
-            }
             g.remote = g.remote.saturating_sub(wall);
-            // Keep the same interval on both sides of this priority's ledger.
-            // The shared service above always excludes accounting overhead.
-            let q = g.queue_mut(key.0);
-            q.running -= 1;
-            let local = if end > projected_end || q.weight != weight {
-                weighted_vt(end - started, q.weight)
-            } else {
-                actual
-            };
-            q.offset_vt += local as i128 - actual as i128;
-            q.local_vt += local as i128;
+            window.observe(start, g.committed_vt, wall, reservation.weight);
         });
     }
 
@@ -1189,8 +875,6 @@ impl Scheduler {
         debug_assert_eq!(s.queued, entries.len());
         s.queued = 0;
         s.ready.clear();
-        s.early.clear();
-        s.clocks = Default::default();
         self.queued_nonempty.store(false, Ordering::Release);
         drop(s);
         let mut records = Vec::new();
@@ -1233,19 +917,6 @@ mod tests {
         queue_with_idle_lag(weights, DEFAULT_MAX_IDLE_SERVICE_LAG)
     }
     fn queue_with_idle_lag(weights: &[u64], max_idle_service_lag: Duration) -> Arc<FairQueue> {
-        queue_config(
-            weights,
-            max_idle_service_lag,
-            DEFAULT_MAX_EARLY_SERVICE,
-            Duration::from_micros(500),
-        )
-    }
-    fn queue_config(
-        weights: &[u64],
-        max_idle_service_lag: Duration,
-        max_early_service: Duration,
-        slice_precharge: Duration,
-    ) -> Arc<FairQueue> {
         let provider = Provider(
             weights
                 .iter()
@@ -1263,9 +934,8 @@ mod tests {
                 cpu_cores: 128.0,
                 cpu_ratio: 1.0,
                 cpu_refill_interval: DEFAULT_CPU_REFILL_INTERVAL,
-                slice_precharge,
+                slice_precharge: Duration::from_micros(500),
                 max_idle_service_lag,
-                max_early_service,
             },
         )
     }
@@ -1315,21 +985,23 @@ mod tests {
     #[test]
     fn weighted_service_does_not_depend_on_batch_size() {
         for (weights, expected) in [
-            ([10_000, 10_000], 0.5),
-            ([10_000, 40_000], 0.8),
-            ([1, 10_000], 0.9999),
+            ([10_000, 10_000], [5_000, 5_000]),
+            ([10_000, 40_000], [2_000, 8_000]),
+            ([1, 10_000], [1, 9_999]),
+            ([10_000, 1], [9_999, 1]),
         ] {
             let q = queue(&weights);
             for _ in 0..32 {
                 q.push(task(&q, 0, 0, None).0);
             }
             q.push(task(&q, 1, 0, None).0);
-            let mut served = [0; 2];
+            let mut served = [0usize; 2];
             for _ in 0..10_000 {
                 served[dispatch(&q, Duration::from_millis(1), true).0 as usize] += 1;
             }
-            let actual = served[1] as f64 / 10_000.0;
-            assert!((actual - expected).abs() < 0.001, "{weights:?}: {served:?}");
+            // Check counts to poll precision. An absolute share tolerance of
+            // 0.1% can hide a tenfold error for the smallest group.
+            assert_eq!(served, expected, "{weights:?}");
             q.drain();
             assert_eq!(q.snapshot().live_tasks, 0);
             assert_eq!(q.snapshot().reserved_vt, 0);
@@ -1365,14 +1037,8 @@ mod tests {
         q.drain();
     }
 
-    fn position(q: &FairQueue, id: u64, p: u32) -> i128 {
-        let s = q.shared.scheduler.state.lock().unwrap();
-        let g = &s.groups[&id];
-        g.committed_vt as i128 + g.queue(p).offset_vt
-    }
-
-    fn clock(q: &FairQueue, priority: usize) -> i128 {
-        q.shared.scheduler.state.lock().unwrap().clocks[priority].vt
+    fn committed(q: &FairQueue, id: u64) -> u128 {
+        q.shared.scheduler.state.lock().unwrap().groups[&id].committed_vt
     }
 
     #[test]
@@ -1395,7 +1061,7 @@ mod tests {
             assert_eq!(g.committed_vt, weighted_vt(200 * us, a.weight()));
             assert_eq!(g.remote, 800 * us);
             assert_eq!(g.reserved_vt, 0);
-            assert_eq!(s.clocks[1].vt, 0);
+            assert_eq!(s.window.max_vt, g.committed_vt);
         }
         assert_eq!(dispatch(&q, 100 * us, false).0, 1);
         q.push(task(&q, 0, 16, None).0);
@@ -1405,9 +1071,9 @@ mod tests {
         let s = q.shared.scheduler.state.lock().unwrap();
         assert_eq!(s.ready.len(), 2);
         assert!(s.groups[&0].remote.is_zero());
-        for &(std::cmp::Reverse(p), rank, id) in &s.ready {
+        for &(_, rank, id) in &s.ready {
             let g = &s.groups[&id];
-            assert_eq!(rank, g.committed_vt as i128 + g.queue(p).offset_vt);
+            assert_eq!(rank, g.committed_vt);
         }
         drop(s);
         q.drain();
@@ -1424,528 +1090,218 @@ mod tests {
         let ms = Duration::from_millis(1);
         let state = q.shared.scheduler.state.lock().unwrap();
         assert_eq!(state.ready.len(), 1);
-        assert_eq!(
-            state.ready.first().unwrap().1,
-            weighted_vt(ms, 10_000) as i128
-        );
+        assert_eq!(state.ready.first().unwrap().1, weighted_vt(ms, 10_000));
         drop(state);
         q.drain();
     }
 
     #[test]
-    fn idle_time_and_remote_charge_leave_the_fair_position_unchanged() {
-        let q = queue(&[1, 2, 2]);
-        let ms = Duration::from_millis(1);
-        q.push(task(&q, 1, 16, None).0);
-        dispatch(&q, 4 * ms, false);
-        q.push(task(&q, 0, 16, None).0);
-        dispatch(&q, 5000 * ms, false);
-        q.charge_remote_penalty(&q.shared.provider.group("g2"), ms);
-        for id in [1, 2] {
-            q.push(task(&q, id, 16, None).0);
-            assert_eq!(position(&q, id as u64, 16), clock(&q, 16));
+    fn reprice_remote_charge_before_claiming_a_reweighted_winner() {
+        let q = queue(&[10, 2]);
+        for id in 0..2 {
+            let group = q.shared.provider.group(&format!("g{id}"));
+            q.charge_remote_penalty(&group, Duration::from_millis(1));
+            q.push(task(&q, id, 8, None).0);
         }
-        assert_eq!(dispatch(&q, ms, false).0, 1);
+        q.shared.provider.group("g0").update(8, 1);
+        assert_eq!(dispatch(&q, Duration::ZERO, false).0, 1);
+        assert_eq!(dispatch(&q, Duration::ZERO, false).0, 0);
         q.drain();
     }
 
     #[test]
-    fn freeze_signed_credit_and_convert_to_the_returning_weight() {
-        for (limit, saved) in [(0, 0), (1, 1), (100, 2)] {
-            let ms = Duration::from_millis(1);
-            let q = queue_with_idle_lag(&[1, 1], limit * ms);
-            q.push(task(&q, 0, 8, None).0);
-            let (waiting, cancel) = task(&q, 1, 8, None);
-            q.push(waiting);
-            // Equal weights. Group 0 takes 4 ms, earning 2 ms of debt.
-            assert_eq!(dispatch(&q, 4 * ms, false).0, 0);
-            cancel.cancel();
-            // Move F forward by 20 ms while group 1 is idle.
-            q.push(task(&q, 0, 8, None).0);
-            assert_eq!(
-                position(&q, 0, 8) - clock(&q, 8),
-                weighted_vt(2 * ms, 1) as i128
-            );
-            dispatch(&q, 20 * ms, false);
-            q.shared.provider.group("g1").update(8, 4);
-            q.push(task(&q, 1, 8, None).0);
-            assert_eq!(
-                clock(&q, 8) - position(&q, 1, 8),
-                weighted_vt(saved * ms, 4) as i128
-            );
-            q.drain();
-        }
-    }
-
-    // Publish group 0 as the normal winner. The other groups were last
-    // served at this priority before group 0 ran alone.
-    fn returning_groups(
-        count: usize,
-        early_limit: Duration,
-        precharge: Duration,
-    ) -> Arc<FairQueue> {
-        let q = queue_config(
-            &vec![1; count],
-            DEFAULT_MAX_IDLE_SERVICE_LAG,
-            early_limit,
-            precharge,
-        );
+    fn equal_weights_follow_the_cse_floor_for_lags_of_at_least_one_slice() {
         let ms = Duration::from_millis(1);
-        q.shared
-            .scheduler
-            .state
-            .lock()
-            .unwrap()
-            .advance(8, Instant::now() + Duration::from_secs(60));
-        for id in 1..count {
-            q.push(task(&q, id, 8, None).0);
-            dispatch(&q, ms, false);
+        let weight = 500_000;
+        let mut window = super::VtWindow::default();
+        let mut max_vt = 0;
+        // Include a poll that runs well past its cooperative slice.
+        for wall in [ms / 4, ms, 20 * ms, 2000 * ms, ms / 2] {
+            let start = max_vt;
+            max_vt += weighted_vt(wall, weight);
+            window.observe(start, max_vt, wall, weight);
+            for lag in [ms, 50 * ms, 1000 * ms] {
+                let lag_vt = weighted_vt(lag, weight);
+                assert_eq!(window.floor(lag_vt), max_vt.saturating_sub(lag_vt));
+            }
         }
-        q.push(task(&q, 0, 8, None).0);
-        dispatch(&q, 10 * ms, true);
-        for id in 1..count {
-            q.push(task(&q, id, 8, None).0);
-        }
-        q
     }
 
     #[test]
-    fn repeated_clock_splits_leave_a_solo_group_neutral() {
-        let q = queue(&[1_500_000_000]);
-        let tick = Duration::from_nanos(1_001);
-        let start = Instant::now() + Duration::from_secs(60);
-        let state = &q.shared.scheduler.state;
-        state.lock().unwrap().advance(8, start);
-        q.push(task(&q, 0, 8, None).0);
-        let PopResult::Ready(pop) = q.pop() else {
-            panic!()
-        };
-        let guard = DispatchGuard::install();
-        for i in 1..100 {
-            state.lock().unwrap().advance(8, start + tick * i);
-        }
-        settle_current_dispatch(tick * 100);
-        drop(pop.task_cell);
-        drop(guard);
-        q.push(task(&q, 0, 8, None).0);
-        assert_eq!(position(&q, 0, 8), clock(&q, 8));
-        q.drain();
-    }
-
-    #[test]
-    fn rounding_a_split_poll_cannot_block_idle_credit() {
-        let q = queue(&[10_000, 10_000]);
-        let start = Instant::now() + Duration::from_secs(60);
-        let half = Duration::from_nanos(500_001);
+    fn equal_peers_joining_across_a_large_step_get_the_same_floor() {
         let ms = Duration::from_millis(1);
-        let state = &q.shared.scheduler.state;
-        state.lock().unwrap().advance(8, start);
+        let q = queue(&[1, 10_000, 10_000]);
         q.push(task(&q, 0, 8, None).0);
-        let PopResult::Ready(pop) = q.pop() else {
-            panic!()
-        };
-        let guard = DispatchGuard::install();
-        // The clock rounds twice, the running poll only once. This group
-        // has never competed for service.
-        state.lock().unwrap().advance(8, start + half);
-        q.push(task(&q, 0, 8, None).0);
-        settle_current_dispatch(2 * half);
-        drop(pop.task_cell);
-        drop(guard);
-        dispatch(&q, ms, false);
         q.push(task(&q, 1, 8, None).0);
-        dispatch(&q, 10 * ms, false);
-        q.push(task(&q, 0, 8, None).0);
+        assert_eq!(dispatch(&q, ms, false).0, 0);
+        q.push(task(&q, 2, 8, None).0);
+        // Giving only group 1 the pre-step position makes group 2 wait
+        // for 9000 polls of an equally weighted peer.
+        assert_eq!(committed(&q, 1), committed(&q, 2));
+        assert_eq!(dispatch(&q, ms, true).0, 1);
+        assert_eq!(dispatch(&q, ms, false).0, 2);
+        dispatch(&q, ms, false);
+
+        // Once the pool was completely idle there is no turn to protect.
+        q.push(task(&q, 1, 8, None).0);
         assert_eq!(
-            state.lock().unwrap().groups[&0].early_credit,
-            weighted_vt(4 * ms, 1)
+            committed(&q, 1),
+            weighted_vt(ms, 1) - weighted_vt(1000 * ms, 10_000)
         );
         q.drain();
     }
 
     #[test]
-    fn rounding_on_requeue_cannot_strand_the_last_repayment_tick() {
-        let q = queue(&[10_000, 10_000]);
-        let ms = Duration::from_millis(1);
-        let state = &q.shared.scheduler.state;
-        state
-            .lock()
-            .unwrap()
-            .advance(8, Instant::now() + Duration::from_secs(60));
+    fn a_poll_below_the_maximum_cannot_advance_another_groups_floor() {
+        let q = queue(&[1, 1000, 10_000]);
+        let cost = Duration::from_micros(10);
+        for id in 0..3 {
+            q.push(task(&q, id, 8, None).0);
+        }
+        assert_eq!(dispatch(&q, Duration::from_millis(1), false).0, 0);
+        // Hold group 2's reservation while group 1 takes another turn.
+        // Neither group can reach the maximum set by group 0 here.
+        assert_eq!(dispatch(&q, cost, true).0, 1);
+        let PopResult::Ready(held) = q.pop() else {
+            panic!()
+        };
+        let guard = DispatchGuard::install();
+        assert_eq!(dispatch(&q, cost, false).0, 1);
+        assert_eq!(settle_current_dispatch(cost), (8, 2));
+        drop(held.task_cell);
+        drop(guard);
+        assert_eq!(committed(&q, 2), weighted_vt(cost, 10_000));
+        q.drain();
+    }
+
+    #[test]
+    fn zero_idle_lag_keeps_the_weighted_turn_during_contention() {
+        let q = queue_with_idle_lag(&[1, 4], Duration::ZERO);
         for id in 0..2 {
             q.push(task(&q, id, 8, None).0);
         }
-        assert_eq!(dispatch(&q, Duration::from_nanos(1_000_002), false).0, 0);
-        assert_eq!(dispatch(&q, Duration::from_micros(100), true).0, 1);
-        assert_eq!(dispatch(&q, 10 * ms, true).0, 1);
+        for expected in [0, 1, 1, 1, 1, 0] {
+            assert_eq!(dispatch(&q, Duration::from_millis(1), true).0, expected);
+        }
+        q.drain();
+    }
+
+    #[test]
+    fn new_and_returning_groups_share_the_weighted_lag_floor() {
+        let ms = Duration::from_millis(1);
+        let q = queue_with_idle_lag(&[1, 2, 4], 4 * ms);
+        q.push(task(&q, 1, 8, None).0);
+        dispatch(&q, ms, false);
         q.push(task(&q, 0, 8, None).0);
-        assert_eq!(
-            state.lock().unwrap().groups[&0].early_credit,
-            weighted_vt(4 * ms, 1)
-        );
-        q.drain();
-    }
-
-    #[test]
-    fn early_candidate_is_reweighted_before_bypassing_the_ordinary_winner() {
-        let ms = Duration::from_millis(1);
-        let q = returning_groups(2, 4 * ms, ms);
-        assert_eq!(dispatch(&q, ms / 2, true).0, 1);
-        // Group 0 is behind by 0.25 ms. The early key of group 1 changes
-        // from F - 3.25 to F - 0.0325 without another enqueue.
-        q.shared.provider.group("g1").update(8, 100);
-        assert_eq!(dispatch(&q, ms / 2, true).0, 0);
-        q.drain();
-    }
-
-    #[test]
-    fn debt_is_repaid_before_earning_early_service() {
-        let us = Duration::from_micros(1);
-        for (elapsed, debt, credit) in
-            [(100, 450, 0), (1000, 0, 0), (1250, 0, 250), (9000, 0, 4000)]
-        {
-            let q = queue(&[1, 1]);
-            q.shared
-                .scheduler
-                .state
-                .lock()
-                .unwrap()
-                .advance(8, Instant::now() + Duration::from_secs(60));
-            for id in 0..2 {
-                q.push(task(&q, id, 8, None).0);
-            }
-            assert_eq!(dispatch(&q, 1000 * us, false).0, 0);
-            assert_eq!(dispatch(&q, elapsed * us, true).0, 1);
-            q.shared.provider.group("g0").update(8, 4);
-            q.push(task(&q, 0, 8, None).0);
-            let f = clock(&q, 8);
-            assert_eq!(position(&q, 0, 8) - f, weighted_vt(debt * us, 4) as i128);
-            assert_eq!(f - position(&q, 1, 8), weighted_vt(debt * us, 1) as i128);
-            assert_eq!(
-                q.shared.scheduler.state.lock().unwrap().groups[&0].early_credit,
-                weighted_vt(credit * us, 1)
-            );
-            q.drain();
-        }
-    }
-
-    #[test]
-    fn an_unrelated_group_cannot_inherit_cancelled_competitors_debt() {
-        let ms = Duration::from_millis(1);
-        let q = queue(&[1, 1, 1, 1]);
-        q.shared
-            .scheduler
-            .state
-            .lock()
-            .unwrap()
-            .advance(8, Instant::now() + Duration::from_secs(60));
-        q.push(task(&q, 1, 8, None).0);
-        let (waiting, cancel) = task(&q, 2, 8, None);
-        q.push(waiting);
-        assert_eq!(dispatch(&q, 20 * ms, false).0, 1);
-        q.shared.provider.group("g1").retire();
-        // Register C before B cancels, so demand never drops to zero.
-        q.push(task(&q, 3, 8, None).0);
-        cancel.cancel();
-        dispatch(&q, 20 * ms, true);
-        assert_eq!(position(&q, 3, 8), clock(&q, 8));
-        q.drain();
-    }
-
-    #[test]
-    fn cancellation_and_override_cannot_mint_early_credit_or_local_debt() {
-        let ms = Duration::from_millis(1);
-        let q = queue(&[1, 1]);
-        let (waiting, cancel) = task(&q, 0, 8, None);
-        q.push(waiting);
-        q.push(task(&q, 0, 16, None).0);
-        dispatch(&q, 4 * ms, false);
-        cancel.cancel();
-        {
-            let s = q.shared.scheduler.state.lock().unwrap();
-            let low = s.groups[&0].queue(8);
-            assert!(matches!(low.idle, Some(super::Idle::Since { .. })));
-            assert_eq!(low.saved_credit, -(4 * weighted_vt(ms, 1) as i128));
-        }
-        q.push(task(&q, 1, 8, None).0);
         dispatch(&q, 10 * ms, false);
-        q.push(task(&q, 0, 8, None).0);
-        assert_eq!(
-            q.shared.scheduler.state.lock().unwrap().groups[&0].early_credit,
-            0
-        );
-        q.drain();
-    }
 
-    #[test]
-    fn early_selection_is_optional_and_preserves_priority_and_service() {
-        let ms = Duration::from_millis(1);
-        let q = returning_groups(2, Duration::ZERO, ms);
-        assert_eq!(dispatch(&q, ms, true).0, 0);
-        q.drain();
-
-        let q = returning_groups(2, 4 * ms, ms);
-        q.push(task(&q, 0, 16, None).0);
-        assert_eq!(dispatch(&q, Duration::ZERO, false).0, 0);
-        let before = position(&q, 1, 8);
-        assert_eq!(dispatch(&q, ms, true).0, 1);
-        assert_eq!(position(&q, 1, 8) - before, weighted_vt(ms, 1) as i128);
-        {
-            let s = q.shared.scheduler.state.lock().unwrap();
-            assert_eq!(s.groups[&1].early_credit, weighted_vt(3 * ms, 1));
-            assert_eq!(s.budgets[8].balance, 0);
-            assert_eq!(s.budgets[8].reserved, 0);
-        }
-        // Continuous requeues must not mint a new allowance or alter the
-        // long-run ratio, even when the two groups started with unequal credit.
-        let mut served = [0, 1];
-        for _ in 0..199 {
-            served[dispatch(&q, ms, true).0 as usize] += 1;
-        }
-        assert_eq!(served, [100, 100]);
-        assert!(q.shared.scheduler.state.lock().unwrap().early.is_empty());
-        q.drain();
-    }
-
-    #[test]
-    fn concurrent_early_claims_are_bounded_even_without_vt_precharge() {
-        let ms = Duration::from_millis(1);
-        let q = returning_groups(5, 4 * ms, Duration::ZERO);
-        // Another task of group 1 could otherwise use the same credit.
         q.push(task(&q, 1, 8, None).0);
-        let mut polls = Vec::new();
-        for expected in [1, 2, 0] {
-            let PopResult::Ready(pop) = q.pop() else {
-                panic!()
-            };
-            polls.push((pop, DispatchGuard::install()));
-            with_active_for_test(|active| {
-                let active = active.borrow();
-                let d = active.as_ref().unwrap().borrow();
-                assert_eq!(d.queue_key.1, expected);
-                assert_eq!(d.reservation.as_ref().unwrap().early, expected != 0);
-            });
-        }
-        // An overlong poll must block further overtakes until repaid. The
-        // independent reservation survives a simultaneous normal refill.
-        while let Some((pop, guard)) = polls.pop() {
-            settle_current_dispatch(2 * ms);
-            drop(pop.task_cell);
-            drop(guard);
-        }
-        let s = q.shared.scheduler.state.lock().unwrap();
-        assert_eq!(s.budgets[8].reserved, 0);
-        assert!(s.budgets[8].balance < 0);
-        assert!(!s.select().1);
-        drop(s);
-        q.drain();
-    }
-
-    #[test]
-    fn early_poll_and_inline_repoll_settle_separately() {
-        let ms = Duration::from_millis(1);
-        let q = returning_groups(2, 4 * ms, ms);
-        let PopResult::Ready(pop) = q.pop() else {
-            panic!()
-        };
-        let guard = DispatchGuard::install();
-        assert_eq!(settle_current_dispatch(ms), (8, 1));
-        with_active_for_test(|active| {
-            let active = active.borrow();
-            let mut d = active.as_ref().unwrap().borrow_mut();
-            d.begin_poll();
-            assert!(!d.reservation.as_ref().unwrap().early);
-        });
-        assert_eq!(settle_current_dispatch(ms), (8, 1));
-        drop(pop.task_cell);
-        drop(guard);
-        let s = q.shared.scheduler.state.lock().unwrap();
-        assert_eq!(s.budgets[8].balance, ms.as_nanos() as i128);
-        assert_eq!(s.budgets[8].reserved, 0);
-        assert_eq!(s.groups[&1].early_credit, weighted_vt(2 * ms, 1));
-        drop(s);
-        q.drain();
-    }
-
-    #[test]
-    fn early_winner_respects_lag_guard_and_remote_reindex() {
-        let ms = Duration::from_millis(1);
-        let q = returning_groups(3, 4 * ms, ms);
-        let policy = q.shared.provider.group("g1");
-        let selected = || q.shared.scheduler.state.lock().unwrap().select();
-        assert_eq!(selected(), (1, true));
-        q.charge_remote_penalty(&policy, ms);
-        assert_eq!(selected(), (2, true));
-        q.set_remote_penalty_enabled(false);
-        assert_eq!(selected(), (1, true));
-        // Group 0 has waited for one full worker-ms. A third group with
-        // unused credit must not pass it, even with a refilled budget.
-        dispatch(&q, 3 * ms, true);
-        {
-            let mut s = q.shared.scheduler.state.lock().unwrap();
-            s.budgets[8].settle(false, 100_000_000);
-            assert!(s.budgets[8].available());
-            assert!(s.early.first().unwrap().1 < s.ready.first().unwrap().1);
-        }
-        assert_eq!(selected(), (0, false));
-        q.drain();
-    }
-
-    #[test]
-    fn retirement_removes_debt_and_drain_can_settle_an_early_claim() {
-        let ms = Duration::from_millis(1);
-        let q = returning_groups(3, 4 * ms, ms);
-        assert_eq!(dispatch(&q, ms / 2, false).0, 1);
-        q.shared.provider.group("g1").retire();
-        q.shared.scheduler.cleanup_retired(1);
-        assert!(
-            !q.shared
-                .scheduler
-                .state
-                .lock()
-                .unwrap()
-                .groups
-                .contains_key(&1)
-        );
-        let PopResult::Ready(pop) = q.pop() else {
-            panic!()
-        };
-        let guard = DispatchGuard::install();
-        assert!(q.shared.scheduler.state.lock().unwrap().budgets[8].reserved > 0);
-        q.drain();
-        settle_current_dispatch(ms);
-        drop(pop.task_cell);
-        drop(guard);
-        let s = q.shared.scheduler.state.lock().unwrap();
-        assert!(s.ready.is_empty() && s.early.is_empty());
-        assert_eq!(s.budgets[8].reserved, 0);
-    }
-
-    #[test]
-    fn split_at_arrival_and_keep_running_group_in_the_clock() {
-        let q = queue(&[1, 1]);
-        let us = Duration::from_micros(1);
-        q.push(task(&q, 0, 8, None).0);
-        // Anchor the simulated timeline beyond wall time for this test.
-        let start = Instant::now() + Duration::from_secs(60);
-        q.shared.scheduler.state.lock().unwrap().advance(8, start);
-        let PopResult::Ready(running) = q.pop() else {
-            panic!()
-        };
-        let guard = DispatchGuard::install();
-        q.shared
-            .scheduler
-            .state
-            .lock()
-            .unwrap()
-            .advance(8, start + 999 * us);
-        q.push(task(&q, 1, 8, None).0);
-        assert_eq!(settle_current_dispatch(1000 * us), (8, 0));
-        drop(running.task_cell);
-        drop(guard);
-        // Only the last microsecond was contested.
+        q.push(task(&q, 2, 8, None).0);
+        assert_eq!(committed(&q, 1), weighted_vt(8 * ms, 1));
+        assert_eq!(committed(&q, 2), weighted_vt(9 * ms, 1));
+        assert_eq!(dispatch(&q, ms, false).0, 1);
+        assert_eq!(dispatch(&q, ms, false).0, 2);
+        // Neither dispatch reached the high-water mark.
         assert_eq!(
-            clock(&q, 8) - position(&q, 1, 8),
-            weighted_vt(us, 2) as i128
+            q.shared.scheduler.state.lock().unwrap().window.max_vt,
+            weighted_vt(10 * ms, 1)
         );
         q.drain();
     }
 
     #[test]
-    fn priority_placement_is_local_but_real_service_is_shared() {
-        let q = queue(&[1, 1, 1]);
+    fn clamp_busy_group_on_dispatch_without_scanning_ready_groups() {
         let ms = Duration::from_millis(1);
-        q.push(task(&q, 0, 1, None).0);
+        let q = queue_with_idle_lag(&[1, 1], 2 * ms);
+        q.push(task(&q, 0, 8, None).0);
         q.push(task(&q, 1, 16, None).0);
-        dispatch(&q, 10 * ms, false);
-        for id in [0, 2] {
-            q.push(task(&q, id, 16, None).0);
-            assert_eq!(position(&q, id as u64, 16), clock(&q, 16));
-        }
-        assert_eq!(position(&q, 0, 1), 0);
-        assert_eq!(dispatch(&q, ms, false).0, 0);
-        assert_eq!(position(&q, 0, 1), weighted_vt(ms, 1) as i128);
-        assert_eq!(clock(&q, 1), 0);
-        q.drain();
-    }
-
-    #[test]
-    fn no_cross_priority_debt_while_dormant() {
-        let q = queue(&[1]);
-        for p in [8, 16, 8] {
-            q.push(task(&q, 0, p, None).0);
-            assert_eq!(position(&q, 0, p), clock(&q, p as usize));
-            dispatch(&q, Duration::from_secs(3600), false);
-        }
-    }
-
-    #[test]
-    fn reweight_during_an_outstanding_poll_preserves_service() {
-        let q = queue(&[1]);
-        let ms = Duration::from_millis(1);
-        let start = Instant::now() + Duration::from_secs(60);
-        q.shared.scheduler.state.lock().unwrap().advance(8, start);
-        q.push(task(&q, 0, 8, None).0);
-        let PopResult::Ready(running) = q.pop() else {
+        assert_eq!(dispatch(&q, 8 * ms, false).0, 1);
+        // The queued group's stored rank is untouched until its turn.
+        assert_eq!(committed(&q, 0), 0);
+        let PopResult::Ready(pop) = q.pop() else {
             panic!()
         };
         let guard = DispatchGuard::install();
-        q.shared
-            .scheduler
-            .state
-            .lock()
-            .unwrap()
-            .advance(8, start + ms);
-        q.shared.provider.group("g0").update(8, 100);
-        q.push(task(&q, 0, 8, None).0);
-        settle_current_dispatch(2 * ms);
-        drop(running.task_cell);
+        assert_eq!(committed(&q, 0), weighted_vt(6 * ms, 1));
+        settle_current_dispatch(ms);
+        assert_eq!(committed(&q, 0), weighted_vt(7 * ms, 1));
+        drop(pop.task_cell);
         drop(guard);
-        assert_eq!(position(&q, 0, 8), clock(&q, 8));
-        let service = q.shared.scheduler.state.lock().unwrap().groups[&0].committed_vt;
-        assert_eq!(service, weighted_vt(2 * ms, 1));
         q.drain();
     }
 
     #[test]
-    fn low_parallelism_is_not_a_bank_of_burst_credit() {
-        for elapsed in [Duration::from_millis(10), Duration::from_secs(600)] {
-            let q = queue(&[2, 1, 1]);
-            // One poll from A, four from B, three from C. B and C can
-            // each use more than their ideal 3.5 workers.
-            let start = Instant::now() + Duration::from_secs(60);
-            q.shared.scheduler.state.lock().unwrap().advance(8, start);
-            let mut polls = Vec::new();
-            for id in [0, 1, 1, 1, 1, 2, 2, 2] {
-                q.push(task(&q, id, 8, None).0);
-                let PopResult::Ready(pop) = q.pop() else {
-                    panic!()
-                };
-                polls.push((pop, DispatchGuard::install()));
-            }
-            q.push(task(&q, 2, 8, None).0);
-            q.shared
-                .scheduler
-                .state
-                .lock()
-                .unwrap()
-                .advance(8, start + elapsed);
-            // A gains demand before its last poll settles.
+    fn overlapping_reservations_never_move_or_refund_the_floor() {
+        let us = Duration::from_micros(1);
+        let q = queue_with_idle_lag(&[1, 1], 1000 * us);
+        for _ in 0..2 {
             q.push(task(&q, 0, 8, None).0);
-            q.push(task(&q, 1, 8, None).0);
-            while let Some((pop, guard)) = polls.pop() {
-                settle_current_dispatch(elapsed);
-                drop(pop.task_cell);
-                drop(guard);
-            }
-            let fair = clock(&q, 8);
-            assert_eq!(fair, weighted_vt(7 * elapsed, 2) as i128);
-            assert_eq!(position(&q, 0, 8), fair);
-            assert_eq!(position(&q, 1, 8) - fair, weighted_vt(elapsed, 2) as i128);
-            assert_eq!(fair - position(&q, 2, 8), weighted_vt(elapsed, 2) as i128);
-            assert_eq!(dispatch(&q, Duration::ZERO, false).0, 2);
-            q.drain();
         }
+        let PopResult::Ready(first) = q.pop() else {
+            panic!()
+        };
+        let first_guard = DispatchGuard::install();
+        let PopResult::Ready(second) = q.pop() else {
+            panic!()
+        };
+        let second_guard = DispatchGuard::install();
+        assert_eq!(q.snapshot().reserved_vt, weighted_vt(1000 * us, 1));
+        assert_eq!(q.shared.scheduler.state.lock().unwrap().window.max_vt, 0);
+        q.push(task(&q, 1, 8, None).0);
+        assert_eq!(dispatch(&q, 1700 * us, false).0, 1);
+
+        // A third enqueue clamps only committed service. Both reservations
+        // are still visible at all queued priorities.
+        for p in [1, 8] {
+            q.push(task(&q, 0, p, None).0);
+        }
+        assert_eq!(committed(&q, 0), weighted_vt(700 * us, 1));
+        {
+            let s = q.shared.scheduler.state.lock().unwrap();
+            assert_eq!(s.ready.len(), 2);
+            assert!(s.ready.iter().all(|key| key.1 == weighted_vt(1700 * us, 1)));
+        }
+        settle_current_dispatch(10 * us);
+        drop(second.task_cell);
+        drop(second_guard);
+        assert_eq!(q.snapshot().reserved_vt, weighted_vt(500 * us, 1));
+
+        // Advance the floor again without another enqueue in group 0.
+        q.push(task(&q, 1, 16, None).0);
+        assert_eq!(dispatch(&q, 500 * us, false).0, 1);
+        settle_current_dispatch(30 * us);
+        drop(first.task_cell);
+        drop(first_guard);
+        assert_eq!(committed(&q, 0), weighted_vt(1230 * us, 1));
+        assert_eq!(q.snapshot().reserved_vt, 0);
+        assert_eq!(
+            q.shared.scheduler.state.lock().unwrap().window.max_vt,
+            weighted_vt(2200 * us, 1)
+        );
+        q.drain();
+    }
+
+    #[test]
+    fn inline_repoll_and_requeue_do_not_charge_service_twice() {
+        let ms = Duration::from_millis(1);
+        let q = queue_with_idle_lag(&[1, 1], ms);
+        q.push(task(&q, 0, 8, None).0);
+        let PopResult::Ready(pop) = q.pop() else {
+            panic!()
+        };
+        let guard = DispatchGuard::install();
+        settle_current_dispatch(ms);
+        q.push(task(&q, 1, 8, None).0);
+        dispatch(&q, 4 * ms, false);
+        with_active_for_test(|a| a.borrow().as_ref().unwrap().borrow_mut().begin_poll());
+        assert_eq!(committed(&q, 0), weighted_vt(3 * ms, 1));
+        assert_eq!(q.snapshot().active_dispatches, 1);
+        settle_current_dispatch(ms);
+        q.push(pop.task_cell);
+        drop(guard);
+        assert_eq!(q.snapshot().reserved_vt, 0);
+        assert_eq!(committed(&q, 0), weighted_vt(4 * ms, 1));
+        q.drain();
     }
 
     #[test]
@@ -1962,36 +1318,7 @@ mod tests {
     }
 
     #[test]
-    fn reservations_do_not_advance_the_clock_or_count_twice_on_yield() {
-        let q = queue(&[1, 1]);
-        let start = Instant::now() + Duration::from_secs(60);
-        q.shared.scheduler.state.lock().unwrap().advance(8, start);
-        q.push(task(&q, 0, 8, None).0);
-        let PopResult::Ready(pop) = q.pop() else {
-            panic!()
-        };
-        let guard = DispatchGuard::install();
-        assert!(q.snapshot().reserved_vt > 0);
-        q.push(task(&q, 1, 8, None).0);
-        assert_eq!(position(&q, 1, 8), 0);
-        assert_eq!(clock(&q, 8), 0);
-        settle_current_dispatch(Duration::from_millis(1));
-        q.push(pop.task_cell);
-        {
-            let s = q.shared.scheduler.state.lock().unwrap();
-            assert_eq!(
-                q.shared.scheduler.active_dispatches.load(Ordering::Relaxed),
-                1
-            );
-            assert_eq!(s.clocks[8].running, 0);
-            assert_eq!(s.groups[&0].queue(8).demand(), 1);
-        }
-        drop(guard);
-        q.drain();
-    }
-
-    #[test]
-    fn continuous_requeue_keeps_service_debt_and_captured_weight() {
+    fn requeue_preserves_service_charged_at_the_captured_weight() {
         let q = queue(&[10_000, 10_000]);
         q.push(task(&q, 0, 0, None).0);
         q.push(task(&q, 1, 0, None).0);
@@ -2019,7 +1346,8 @@ mod tests {
                 .scheduler
                 .settle(d.queue_key, reservation, Duration::from_millis(1));
         });
-        let before = q.shared.scheduler.state.lock().unwrap().groups[&0].committed_vt;
+        let before = committed(&q, 0);
+        assert_eq!(before, weighted_vt(Duration::from_millis(1), 10_000));
         q.push(pop.task_cell);
         drop(guard);
         assert_eq!(
@@ -2153,7 +1481,6 @@ mod tests {
                 cpu_refill_interval: DEFAULT_CPU_REFILL_INTERVAL,
                 slice_precharge: Duration::from_micros(500),
                 max_idle_service_lag: DEFAULT_MAX_IDLE_SERVICE_LAG,
-                max_early_service: DEFAULT_MAX_EARLY_SERVICE,
             },
         );
         let ctx = ResourceControlContext {
@@ -2471,21 +1798,14 @@ mod tests {
             "the older task must go first"
         );
         dispatch(&q, Duration::ZERO, false);
-        assert_eq!(
-            scheduler
-                .state
-                .lock()
-                .unwrap()
-                .publish((8, 0), 0, first, false),
-            0
-        );
+        assert_eq!(scheduler.state.lock().unwrap().publish((8, 0), 0, first), 0);
         assert!(matches!(q.pop(), PopResult::Empty));
         assert_eq!(q.snapshot().queued, 0);
         assert_eq!(scheduler.record_count(), 0);
     }
 
     #[test]
-    fn idle_registrations_have_no_ready_or_active_entries() {
+    fn idle_registrations_have_no_ready_entries() {
         let q = queue(&[10_000; 256]);
         for id in 0..256 {
             drop(task(&q, id, 8, None));
@@ -2496,13 +1816,9 @@ mod tests {
             let s = q.shared.scheduler.state.lock().unwrap();
             assert_eq!(s.groups.len(), 256);
             assert_eq!(s.ready.len(), 2);
-            assert_eq!(s.clocks[8].active_count(), 2);
         }
         q.drain();
-        assert_eq!(
-            q.shared.scheduler.state.lock().unwrap().clocks[8].active_count(),
-            0
-        );
+        assert_eq!(q.shared.scheduler.state.lock().unwrap().ready.len(), 0);
     }
 
     #[test]
@@ -2998,7 +2314,7 @@ mod tests {
         drop(b_guard);
         b.push(task(&b, 1, 0, None).0);
         dispatch(&b, Duration::from_secs(2), false);
-        let reference_vt = clock(&b, 8);
+        let reference_vt = weighted_vt(Duration::from_secs(1), 10_000);
         assert!(reference_vt > 0);
         assert_eq!(
             b.shared.scheduler.state.lock().unwrap().groups[&0].committed_vt,
@@ -3017,16 +2333,14 @@ mod tests {
         });
         assert_eq!(record_a.id, record_b.id);
         assert!(Arc::ptr_eq(
-            &execution::continuation_record(&a.shared, record_a.id)
-                .unwrap()
-                .0,
+            &execution::continuation_record(&a.shared, record_a.id).unwrap(),
             &record_a,
         ));
         assert!(execution::continuation_record(&b.shared, record_b.id).is_none());
         b.push(held_b.task_cell);
         {
             let state = b.shared.scheduler.state.lock().unwrap();
-            assert_eq!(state.groups[&0].queue(8).offset_vt, reference_vt);
+            assert_eq!(state.groups[&0].committed_vt, reference_vt);
             assert!(Arc::ptr_eq(
                 &b.shared.scheduler.record(record_b.id).unwrap(),
                 &record_b
