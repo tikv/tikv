@@ -636,7 +636,7 @@ mod tests {
             .after_start(move || {
                 worker_metrics.record_gate_pending();
                 worker_metrics
-                    .record_worker_poll(Duration::from_millis(2), Duration::from_millis(1));
+                    .record_worker_poll(Duration::from_millis(2), Duration::from_millis(1), false);
             })
             .before_pause(move || {
                 let _ = paused.try_send(());

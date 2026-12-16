@@ -191,9 +191,10 @@ CPU checkpoint timing in `execution.rs`, and refill/credit limits in
 Comments should state units, ownership and concurrency constraints.
 
 VT amounts use the `_vt` suffix.
-`PollChargeGuard` settles one poll on drop, while `needs_settlement` also
-covers the pre-poll fallback. The adapter's `drain` calls `close_and_drain`,
-which permanently closes the scheduler to further enqueues.
+`PollChargeGuard` consumes one `PollReservation` on drop. Dispatch teardown
+consumes the outstanding reservation if a wrapped poll never started.
+An inline repoll obtains a new ordinary reservation in the same dispatch.
+The adapter calls `close_and_drain` to close the scheduler permanently.
 
 Identity and update rules:
 
@@ -257,8 +258,8 @@ Group-fair read admission and accounting:
   `Pending` with a 1ms retry, while `has_ready_task` still signals queued work
   to the current runner for preemption. Online growth retains YATP's wake
   behavior: new submissions or worker turnover activate the additional threads.
-- Dispatch picks the highest runnable business priority, then the group with
-  the lowest local position plus reservations and remote penalty. Each nonempty
+- Dispatch picks the highest runnable business priority. The ordinary winner
+  minimizes local position plus reservations and remote penalty. Each nonempty
   `(priority, group_id)` has a ready-index entry. Selecting a level and reserving
   its slice update every runnable priority of that group under one lock, so the
   next worker sees the reservation even if it selects a different priority.
@@ -268,8 +269,15 @@ Group-fair read admission and accounting:
   dispatch still owns its physical slot between polls. It contributes to
   running demand from pop or inline reservation to settlement only. Advance
   the clock before a demand change. A synchronous requeue counts once.
-- Let `m` be the running poll count and `w` the active weights. Solve
-  `sum(min(demand, rate * w)) = m`. The clock advances by `rate * dt`.
+- Let `m` be the running poll count, `w` the active weights and `D` the
+  combined departure weight of sleeping local debtors. Use zero for `D`
+  when there is no net local shortfall in the active set. Solve
+  `sum(min(demand, rate * w)) + min(1, rate * D) = m`. The clock advances
+  by `rate * dt`. The last term adjusts entitlement only. It never holds
+  a worker or enters either ready index. Split intervals at debt expiry
+  and exhaustion of active credit. Remove a deadline on early return,
+  group reclamation or shutdown. This is an aggregate correction. It can
+  redistribute shortfall among active peers when membership changes.
   Only demand-limited groups need an offset adjustment of
   `(rate - demand / w) * dt`. A group receiving at most one worker can
   always use its share. If the highest weight passes that check, no demand
@@ -280,11 +288,28 @@ Group-fair read admission and accounting:
 - Local position is the RG's measured, weighted service plus an offset
   per priority. Service is shared across concurrently active priorities.
   On deactivation save `(clock - position) * weight` in signed service units.
-  Apply the current weight on return. Idle time earns no credit or debt.
-  Only positive credit is capped by `readpool.unified.max-idle-service-lag`
-  (default 1 s). A new queue starts at the clock. Inline repolls, synchronous
-  requeues to the same queue and live reweighting retain the full difference.
-  Weight updates take effect at the next transition for that queue.
+  Track each priority's own position separately. Only excess service common
+  to both positions is repayable. Other priorities and remote charges cannot
+  create repayment demand. Apply the returning weight to the remaining debt
+  and retained credit. Cap only positive credit on return at
+  `readpool.unified.max-idle-service-lag` (default 1 s). A new queue starts
+  at the clock. Same-queue continuations and live reweighting skip this cap.
+  At the last departure use the net active credit for the local difference.
+  Keep sub-nanosecond rounding tails on the signed ledger so a stalled
+  repayment clock cannot indefinitely suppress eligibility for early service.
+- After local repayment, a fully idle RG returning at its last priority can
+  earn up to `readpool.unified.max-early-service` (default 4 ms, zero disables
+  only this preference). All measured poll wall time spends it. The extra
+  index stores at most one entry per RG, at its highest ready priority and
+  only with no unsettled poll. It cannot change the eviction candidate.
+  Allow a strictly better discounted key to bypass the ordinary winner only
+  within the same priority and below 1 worker-ms of winner shortfall.
+  Revalidate both candidates' weights before reserving a bypass. On a stale
+  weight refresh the affected queue and select again. Metadata updates
+  remain lazy for other queues.
+  The per-priority allowance earns one ns per ordinary poll ns, costs four
+  per bypass ns and retains overdrafts. Reserve 500 µs of bypass service per
+  claim, independently of the VT precharge. Actual service always counts in full.
 - The clock projects measured poll duration from reservation time, without
   an extra scheduler lock at poll entry. If a concurrent transition already
   observed the poll in flight beyond this projection, the clock cannot go
@@ -295,7 +320,7 @@ Group-fair read admission and accounting:
 - The internal scheduler task ID identifies one live task for lookup and
   cancellation. The reusable MLFQ history task ID tracks accumulated task time
   across priorities of the same group.
-- CPU ratio, per-RG base capacity, precharge, and idle service lag are startup
+- CPU ratio, per-RG base capacity, precharge, idle lag and early service are startup
   settings. Global capacity follows configured workers times tasks per worker, and
   online changes update the queue shared by existing handles.
 - `has_ready_task` reads only the atomic queued-nonempty hint. It may request
@@ -558,7 +583,9 @@ Signals:
   `tikv_util/src/yatp_pool/metrics.rs` report actual poll CPU/wall time, poll
   duration, CPU-gate Pending attempts, global/group capacity rejections, and
   eviction. They have no RG labels and do not report precharge as consumed CPU.
-  Workers buffer poll CPU, wall time, duration, and CPU-gate Pending counts locally,
+  `early_polls_total` and `early_wall_nanoseconds_total` count only actual
+  bypasses, excluding ordinary wins and subsequent inline repolls.
+  Workers buffer poll CPU, wall time, duration, bypass and CPU-gate counts locally,
   flushing on the runner's one-second activity tick, before parking, and at thread exit.
   Budget debits and VT settlement remain immediate.
 - `READ_POOL_CPU_VEC` publishes measured CPU and the configured CPU-budget

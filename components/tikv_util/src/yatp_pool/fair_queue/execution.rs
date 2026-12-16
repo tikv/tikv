@@ -17,7 +17,7 @@ use yatp::{
 
 use super::{
     Shared,
-    scheduler::{GroupHandle, QueueKey, ScheduledTask, weighted_vt},
+    scheduler::{GroupHandle, PollReservation, QueueKey, ScheduledTask},
     task::TaskRecord,
 };
 use crate::{task_reschedule::PollRescheduleContextGuard, time::LazyInstant};
@@ -46,19 +46,14 @@ pub(super) struct Dispatch {
     pub(super) shared: Arc<Shared>,
     pub(super) record: Arc<TaskRecord>,
     pub(super) queue_key: QueueKey,
-    // Capture the weight for one poll. Reservations are weighted VT, replaced
-    // by weighted actual wall time at settlement; they do not charge CPU tokens.
-    pub(super) weight: u64,
-    pub(super) reserved_vt: u128,
-    // Wall time charges group VT; thread CPU time charges the shared budget.
-    pub(super) reserved_at: Instant,
+    // None between polls. The first reservation also covers the fallback
+    // when an internal or cancelled task never enters the wrapped future.
+    pub(super) reservation: Option<PollReservation>,
     wall_start: Instant,
     cpu_start: ThreadTime,
     // CPU already charged since cpu_start, excluding it from subsequent
     // checkpoints and the final tail charge.
     cpu_charged: Duration,
-    // A poll or the pre-poll fallback still needs settlement.
-    pub(super) needs_settlement: bool,
 }
 
 pub(super) fn prepare_dispatch(shared: &Arc<Shared>, scheduled: ScheduledTask) -> Pop<TaskCell> {
@@ -78,16 +73,13 @@ pub(super) fn prepare_dispatch(shared: &Arc<Shared>, scheduled: ScheduledTask) -
             record: entry.record,
             group: scheduled.group,
             queue_key: scheduled.queue_key,
-            weight: scheduled.weight,
-            reserved_vt: scheduled.reserved_vt,
-            reserved_at: scheduled.started,
+            reservation: Some(scheduled.reservation),
             // Account from pop when no PollChargeGuard starts: internal tasks or
             // early cancellation. begin_poll resets these fallback clocks at
             // the wrapped poll's accounting boundary.
             wall_start: Instant::now(),
             cpu_start: ThreadTime::now(),
             cpu_charged: Duration::ZERO,
-            needs_settlement: true,
         });
     });
     Pop {
@@ -109,40 +101,30 @@ impl Dispatch {
         self.shared.cpu_budget.consume(delta);
     }
     pub(super) fn settle(&mut self) {
-        if !self.needs_settlement {
+        let Some(reservation) = self.reservation.take() else {
             return;
-        }
+        };
         // Exclude shared CPU accounting from service charged to the group.
         let wall = self.wall_start.elapsed();
         self.charge_cpu();
         self.shared
             .metrics
-            .record_worker_poll(wall, self.cpu_charged);
-        self.shared.scheduler.settle(
-            self.queue_key,
-            self.reserved_vt,
-            self.weight,
-            self.reserved_at,
-            wall,
-        );
-        self.reserved_vt = 0;
-        self.needs_settlement = false;
+            .record_worker_poll(wall, self.cpu_charged, reservation.early);
+        self.shared
+            .scheduler
+            .settle(self.queue_key, reservation, wall);
     }
     pub(super) fn begin_poll(&mut self) {
-        if !self.needs_settlement {
-            // FutureRunner can repoll inline. Capture a new slice weight while
-            // retaining the dispatch group queue, including after a metadata update.
-            self.weight = self.group.policy.weight();
-            self.reserved_vt = weighted_vt(self.shared.config.slice_precharge, self.weight);
-            self.reserved_at = self
-                .shared
-                .scheduler
-                .reserve(self.queue_key, self.reserved_vt);
+        if self.reservation.is_none() {
+            self.reservation = Some(self.shared.scheduler.reserve_inline(
+                self.queue_key,
+                self.group.policy.weight(),
+                self.shared.config.slice_precharge,
+            ));
         }
         self.wall_start = Instant::now();
         self.cpu_start = ThreadTime::now();
         self.cpu_charged = Duration::ZERO;
-        self.needs_settlement = true;
     }
 }
 

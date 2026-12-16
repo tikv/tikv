@@ -82,7 +82,10 @@ use tikv_util::{
     time::duration_to_sec,
     yatp_pool::{
         self,
-        fair_queue::{CPU_BURST_WINDOW, DEFAULT_CPU_REFILL_INTERVAL, DEFAULT_MAX_IDLE_SERVICE_LAG},
+        fair_queue::{
+            CPU_BURST_WINDOW, DEFAULT_CPU_REFILL_INTERVAL, DEFAULT_MAX_EARLY_SERVICE,
+            DEFAULT_MAX_IDLE_SERVICE_LAG,
+        },
     },
 };
 
@@ -2526,9 +2529,13 @@ pub struct UnifiedReadPoolConfig {
     #[online_config(skip)]
     pub slice_precharge: ReadableDuration,
     /// Maximum earned service credit retained on reactivation at a priority.
-    /// Zero discards positive credit. Excess service remains charged.
+    /// Zero discards positive credit. Local debt can be repaid while idle.
     #[online_config(skip)]
     pub max_idle_service_lag: ReadableDuration,
+    /// Maximum early service a returning group may request. Zero disables
+    /// early dispatch without changing idle debt repayment.
+    #[online_config(skip)]
+    pub max_early_service: ReadableDuration,
     /// Automatically adjust the worker count with the legacy scheduler or
     /// without RC. Group-fair pools keep the configured worker count and
     /// use a shared CPU gate.
@@ -2595,6 +2602,9 @@ impl UnifiedReadPoolConfig {
         if self.slice_precharge.0 > Duration::from_millis(10) {
             return Err("readpool.unified.slice-precharge should be <= 10ms".into());
         }
+        if self.max_early_service.0 > Duration::from_millis(10) {
+            return Err("readpool.unified.max-early-service should be <= 10ms".into());
+        }
         if !self.cpu_threshold.is_finite() || self.cpu_threshold < 0.0 || self.cpu_threshold > 1.0 {
             return Err("readpool.unified.cpu-threshold should be between 0.0 and 1.0".into());
         }
@@ -2620,6 +2630,7 @@ impl Default for UnifiedReadPoolConfig {
             cpu_refill_interval: ReadableDuration(DEFAULT_CPU_REFILL_INTERVAL),
             slice_precharge: ReadableDuration::micros(500),
             max_idle_service_lag: ReadableDuration(DEFAULT_MAX_IDLE_SERVICE_LAG),
+            max_early_service: ReadableDuration(DEFAULT_MAX_EARLY_SERVICE),
             auto_adjust_pool_size: false,
             cpu_threshold: 0.0, // 0 means no threshold (disabled)
         }
@@ -2639,6 +2650,18 @@ mod unified_read_pool_tests {
                 toml::from_str(&format!("max-idle-service-lag = '{ms}ms'")).unwrap();
             assert_eq!(cfg.max_idle_service_lag, ReadableDuration::millis(ms));
             cfg.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_max_early_service() {
+        let omitted: UnifiedReadPoolConfig = toml::from_str("").unwrap();
+        assert_eq!(omitted.max_early_service, ReadableDuration::millis(4));
+        for (us, valid) in [(0, true), (500, true), (10_000, true), (10_001, false)] {
+            let cfg: UnifiedReadPoolConfig =
+                toml::from_str(&format!("max-early-service = '{us}us'")).unwrap();
+            assert_eq!(cfg.max_early_service, ReadableDuration::micros(us));
+            assert_eq!(cfg.validate().is_ok(), valid);
         }
     }
 
@@ -6168,6 +6191,10 @@ mod tests {
             (
                 "readpool.unified.max-idle-service-lag".to_owned(),
                 "50ms".to_owned(),
+            ),
+            (
+                "readpool.unified.max-early-service".to_owned(),
+                "0ms".to_owned(),
             ),
         ];
         for (name, value) in cases {

@@ -3,9 +3,11 @@
 //! Strict business priority and weighted scheduling across resource groups.
 //!
 //! A dispatch first chooses the highest business priority with queued work,
-//! then the group with the lowest local position plus reservations and
-//! optional remote penalty. Positions are relative to each priority's fair
-//! clock. Actual local service and reservations are shared across priorities.
+//! then ranks groups by local position, reservations and optional remote
+//! penalty. An idle group can repay local debt as its priority's fair clock
+//! advances and earn a bounded preference on return. Early polls still pay
+//! the full service charge. Actual service and reservations are shared
+//! across priorities.
 //! The group's MLFQ at the chosen priority supplies the task.
 //! Selection and VT precharge share one scheduler lock so concurrent workers
 //! see each other's reservations. Poll completion replaces the reservation
@@ -52,6 +54,7 @@ const MIN_PRIORITY: u32 = 1;
 const MAX_PRIORITY: u32 = 16;
 
 pub const DEFAULT_MAX_IDLE_SERVICE_LAG: Duration = Duration::from_secs(1);
+pub const DEFAULT_MAX_EARLY_SERVICE: Duration = Duration::from_millis(4);
 
 /// Stable identity provided by resource control. Metadata reloads update in
 /// place; deleting and recreating a group must allocate a new identity.
@@ -126,8 +129,11 @@ pub struct FairQueueConfig {
     /// Wall time reserved in VT at selection, reconciled at poll completion.
     /// This reservation does not consume CPU tokens.
     pub slice_precharge: Duration,
-    /// Maximum service lag a previously dispatched group can retain on waking.
+    /// Maximum missed service retained on waking. Idle repayment stops at zero.
     pub max_idle_service_lag: Duration,
+    /// Maximum ordering preference earned while idle, in service time.
+    /// Zero disables early dispatch and keeps idle debt repayment.
+    pub max_early_service: Duration,
 }
 
 #[derive(Debug, Default)]

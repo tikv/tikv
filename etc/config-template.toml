@@ -141,10 +141,16 @@
 ## consumed CPU. Set to "0us" to disable precharge; maximum is "10ms".
 # slice-precharge = "500us"
 
-## Maximum credit a group can retain when it becomes runnable again, measured
-## in equivalent service time. Only service missed while competing earns
-## credit. Idle time earns none. Set to "0ms" to discard credit on return.
+## Maximum missed service a group can retain when it becomes runnable again.
+## Set to "0ms" to discard this credit on return. While a group is idle, work
+## at the same priority can repay its local service debt up to zero.
 # max-idle-service-lag = "1s"
+
+## Maximum scheduling preference a group can earn while idle, measured in
+## equivalent service time. Early polls still count toward the group's usage.
+## Set to "0ms" to disable early dispatch while keeping idle debt repayment.
+## Must be at most "10ms".
+# max-early-service = "4ms"
 
 [readpool.storage]
 ## Whether to use the unified read pool to handle storage requests.

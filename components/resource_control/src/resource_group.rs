@@ -2471,7 +2471,10 @@ pub(crate) mod tests {
     fn test_read_pool_remote_penalty() {
         use std::sync::mpsc;
 
-        use tikv_util::yatp_pool::{DefaultTicker, YatpPoolBuilder, fair_queue::FairQueueConfig};
+        use tikv_util::yatp_pool::{
+            DefaultTicker, YatpPoolBuilder,
+            fair_queue::{DEFAULT_MAX_EARLY_SERVICE, FairQueueConfig},
+        };
         use yatp::{queue::TaskQueue, task::future::TaskCell};
 
         let manager = Arc::new(ResourceGroupManager::new(Config {
@@ -2510,6 +2513,7 @@ pub(crate) mod tests {
                     cpu_refill_interval: Duration::from_millis(1),
                     slice_precharge: Duration::from_micros(50),
                     max_idle_service_lag: Duration::from_secs(1),
+                    max_early_service: DEFAULT_MAX_EARLY_SERVICE,
                 })
                 .unwrap();
             let (tx, rx) = mpsc::channel();
