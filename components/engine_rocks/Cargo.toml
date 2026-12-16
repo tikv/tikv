@@ -65,3 +65,4 @@ features = ["encryption"]
 proptest = "1.0.0"
 rand = "0.8"
 toml = "0.5"
+zstd = "0.14.3"

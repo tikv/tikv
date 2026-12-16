@@ -60,37 +60,27 @@ Concrete startup anchors:
 - Read metadata:
   lease/read progress, read-index contexts, local reader delegates
 
-With `rocksdb.defaultcf.titan.enable-blob-raw-size-properties`, SST construction
-uses per-entry raw lengths for `tikv.range_index`; its encoding stays unchanged.
-Legacy SSTs need a rewrite to backfill those lengths. Unknown lengths are omitted
-from the map and count the encoded blob length plus key/index bytes;
-a later compaction retries missing size hints. WAL recovery flush before Titan's
-blob metadata opens leaves raw sizes unknown and skips blob reads; those SSTs
-retain the encoded-length estimate until rewritten. Auxiliary size-read failures
-preserve the original index and allow flush/compaction to continue; unexpected
-read errors produce at most one warning per output SST. SST builders retain
-their CF blob storage until completion, including concurrent CF drop. A normal
-builder whose CF has already disappeared is cancelled. Existing in-memory Region estimates still follow the usual split-check refresh lifecycle.
+With `rocksdb.defaultcf.titan.enable-blob-raw-size-properties` enabled, TiKV
+uses the original blob value length when building `tikv.range_index`. The
+range index, BlobIndex and WAL encodings stay unchanged.
 
-The property `TitanDB.blob_raw_size_map.v1` stores sorted fixed-width triples
-(file number, blob offset, raw length), 24 bytes per unique blob address.
-Compaction input iterators look up the current BlobIndex in the table reader's
-shared property buffer by address. SSTs without the map backfill raw lengths
-from their blobs during rewriting.
-SSTs with no known raw lengths omit the map. Properties still load as a whole, so blob-heavy
-SSTs retain that metadata cost. The collector sorts and deduplicates its
-temporary entry vector when finishing each SST.
+Titan stores known lengths in `TitanDB.blob_raw_sizes`. Each unique blob
+address takes 20 bytes before compression (8-byte file number, 8-byte offset,
+4-byte raw length). If Zstd saves space, Titan writes
+`TitanDB.blob_raw_sizes.zstd` instead. GC initialization extracts file
+statistics one SST at a time. It does not decompress the raw size property.
 
-Raw lengths travel explicitly with key/value through compaction and table
-building, including the C++/Rust property-collector callback.
-Unaware collectors keep their existing callback behavior.
-BlobIndex and WAL encodings remain unchanged.
-Fallback mode retains the original index and its size hint when a blob read
-fails, without an additional size-read attempt. BlobIndex decoding and actual
-output writes still propagate errors.
-Output-write errors must survive buffered-result emission and level-merge fallback
-without replacing input SSTs. Abandonment must capture builder-owned errors before destroying output
-objects.
+During compaction, RocksDB requests a size hint when it emits a retained
+BlobIndex. Titan searches the input SST's sorted entries by address. The
+output builder passes the length to both collectors. If the hint is missing,
+Titan checks the GC cache and can read the blob to backfill its length.
+Backfill uses the job's I/O priority and keeps at most one reader per builder
+for these reads.
+
+If backfill fails or a recovery flush runs before Titan's metadata opens,
+Titan keeps the BlobIndex and omits the missing length from the property.
+TiKV counts the encoded blob length plus key and index bytes. A later
+compaction can retry. Existing SSTs need a rewrite to update their estimates.
 
 `tikv_engine_titan_blob_raw_size_entries_total{state="known|unknown"}` counts
 valid BlobIndex entries observed while building range properties. Counts are

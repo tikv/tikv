@@ -835,25 +835,28 @@ mod tests {
                         }
                         assert!(blob_sizes.is_empty());
                     }
-                    if enabled && missing_blob {
-                        assert!(properties.get(b"TitanDB.blob_raw_size_map.v1").is_none());
-                    } else if enabled {
-                        let raw_size_entries =
-                            properties.get(b"TitanDB.blob_raw_size_map.v1").unwrap();
-                        assert_eq!(raw_size_entries.len(), 32 * 24);
-                        assert!(properties.get(b"TitanDB.blob_raw_sizes.v1").is_none());
-                        assert!(
-                            properties
-                                .get(b"TitanDB.blob_raw_size_anchors.v1")
-                                .is_none()
-                        );
-                        let mut raw_sizes: Vec<_> = raw_size_entries
-                            .chunks_exact(24)
-                            .map(|entry| u64::from_le_bytes(entry[16..24].try_into().unwrap()))
+                    let plain = properties.get(b"TitanDB.blob_raw_sizes");
+                    let compressed = properties.get(b"TitanDB.blob_raw_sizes.zstd");
+                    if !enabled || missing_blob {
+                        assert!(plain.is_none() && compressed.is_none());
+                    } else {
+                        // Each entry stores a file number, offset and raw size (8 + 8 + 4).
+                        const ENTRY_BYTES: usize = 20;
+                        let entries = match (plain, compressed) {
+                            (Some(bytes), None) => bytes.to_vec(),
+                            (None, Some(bytes)) => {
+                                zstd::bulk::decompress(bytes, 32 * ENTRY_BYTES).unwrap()
+                            }
+                            _ => panic!("expected exactly one Titan raw size property"),
+                        };
+                        assert_eq!(entries.len(), 32 * ENTRY_BYTES);
+                        let mut raw_sizes: Vec<_> = entries
+                            .chunks_exact(ENTRY_BYTES)
+                            .map(|entry| u32::from_le_bytes(entry[16..].try_into().unwrap()))
                             .collect();
                         raw_sizes.sort_unstable();
                         for (i, raw_size) in raw_sizes.into_iter().enumerate() {
-                            assert_eq!(raw_size, 4096 + i as u64 * 257);
+                            assert_eq!(raw_size, 4096 + i as u32 * 257);
                         }
                     }
                 }
