@@ -198,14 +198,13 @@ impl Sampler {
         fail::fail_point!("after_ptp_read_error");
     }
 
-    fn run(&mut self, stop: Receiver<()>, sample_interval: Duration, configured_path: &str) {
-        let mut path = configured_path;
+    fn run(&mut self, stop: Receiver<()>, sample_interval: Duration, path: &str) {
         let mut device = None;
         let mut last_read_at = Some(nanos(monotonic_raw_now()));
         let mut delayed = false;
         loop {
             let before = nanos(monotonic_raw_now());
-            let delay = match read_ptp(&mut path, &mut device) {
+            let delay = match read_ptp(path, &mut device) {
                 Ok(ptp) => {
                     let after = nanos(monotonic_raw_now());
                     self.observe(before, ptp, after);
@@ -232,13 +231,8 @@ impl Sampler {
                         error!("failed to sample PTP clock"; "path" => path, "err" => %e);
                     }
                     device = None;
-                    if self.last_sample.is_none() {
-                        path = configured_path;
-                        Duration::from_secs(10)
-                    } else {
-                        // Retry the same clock promptly once we have a baseline.
-                        Duration::from_secs(1)
-                    }
+                    // Retry promptly once we have a baseline.
+                    Duration::from_secs(if self.last_sample.is_some() { 1 } else { 10 })
                 }
             };
             if stop.recv_timeout(delay) != Err(mpsc::RecvTimeoutError::Timeout) {
@@ -265,18 +259,7 @@ fn record_clock_anomaly(delta: i128, gain: i128, threshold_ns: u64, closed_windo
         "threshold_ms" => threshold_ns as f64 / 1_000_000.0);
 }
 
-fn open_ptp(path: &mut &str, open: impl Fn(&str) -> io::Result<File>) -> io::Result<File> {
-    if path.is_empty() {
-        *path = "/dev/ptp";
-        match open(path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => *path = "/dev/ptp_hyperv",
-            result => return result,
-        }
-    }
-    open(path)
-}
-
-fn read_ptp(path: &mut &str, device: &mut Option<File>) -> io::Result<i128> {
+fn read_ptp(path: &str, device: &mut Option<File>) -> io::Result<i128> {
     fail::fail_point!("mock_ptp_offset_ns", |arg| {
         fail::fail_point!("delay_mock_ptp_read");
         if arg.as_deref() == Some("stalled") {
@@ -289,7 +272,7 @@ fn read_ptp(path: &mut &str, device: &mut Option<File>) -> io::Result<i128> {
     });
     let fd = match device {
         Some(fd) => fd,
-        None => device.insert(open_ptp(path, |p| File::open(p))?),
+        None => device.insert(File::open(path)?),
     };
     device_time(fd)
 }
@@ -324,31 +307,6 @@ mod tests {
         fn observe_ms(&mut self, before: u64, ptp: i128, after: u64) {
             self.observe(before * 1_000_000, ptp * 1_000_000, after * 1_000_000);
         }
-    }
-
-    #[test]
-    fn test_ptp_device_selection() {
-        let mut path = "";
-        open_ptp(&mut path, |_| tempfile::tempfile()).unwrap();
-        assert_eq!(path, "/dev/ptp");
-
-        // An already selected device must not switch clocks on retry.
-        let missing = |_: &str| Err(io::ErrorKind::NotFound.into());
-        open_ptp(&mut path, missing).unwrap_err();
-        assert_eq!(path, "/dev/ptp");
-
-        path = "";
-        open_ptp(&mut path, |p| match p {
-            "/dev/ptp" => missing(p),
-            "/dev/ptp_hyperv" => tempfile::tempfile(),
-            _ => unreachable!(),
-        })
-        .unwrap();
-        assert_eq!(path, "/dev/ptp_hyperv");
-
-        path = "";
-        open_ptp(&mut path, |_| Err(io::ErrorKind::PermissionDenied.into())).unwrap_err();
-        assert_eq!(path, "/dev/ptp");
     }
 
     #[test]

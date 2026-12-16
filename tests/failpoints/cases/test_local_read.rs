@@ -95,6 +95,7 @@ fn test_ptp_lease_quorum_fallback_and_recovery() {
     fail::cfg(point, "return(0)").unwrap();
     let mut cluster = new_node_cluster(0, 3);
     cluster.cfg.raft_store.enable_ptp_lease_fence = true;
+    cluster.cfg.raft_store.ptp_device_path = "/dev/ptp_test".into();
     configure_for_lease_read(&mut cluster.cfg, Some(100), Some(50));
     cluster.cfg.raft_store.raft_store_max_leader_lease = ReadableDuration::secs(1);
     cluster.cfg.raft_store.check_leader_lease_interval = ReadableDuration::secs(30);

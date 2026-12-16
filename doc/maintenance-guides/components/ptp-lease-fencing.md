@@ -5,10 +5,12 @@ Classic raftstore measures leader leases with the guest's
 may elect a new leader and commit writes while the old leader's lease still
 appears valid. On resume, the old leader could serve stale data locally.
 
-With `raftstore.enable-ptp-lease-fence` (off by default), one sampler per
-Store compares RAW with a Linux PTP clock. The device must track elapsed
-time through a freeze and support the configured sampling rate. The sampler
-can revoke leases Store-wide. Each Region recovers independently.
+PTP lease fencing is off by default. To enable it, set
+`raftstore.enable-ptp-lease-fence` to `true` and specify the Linux PTP
+device in `raftstore.ptp-device-path`. The device must track elapsed time
+through a freeze and support the configured sampling rate. One sampler per
+Store compares RAW with the PTP clock and can revoke leases Store-wide.
+Each Region recovers independently.
 
 ## Lease and read flow
 
@@ -103,14 +105,11 @@ sampling and lease reads.
 
 ## Device errors and slow samples
 
-TiKV tries `/dev/ptp` first, then `/dev/ptp_hyperv` if the first path is
-missing. Setting `raftstore.ptp-device-path` at startup overrides both paths.
-
-- An I/O error before the first comparison opens the window so a missing
+- If opening or reading the device fails, the sampler retries the configured
+  path every 10 s until the first usable sample and every second thereafter.
+  An I/O error before the first comparison opens the window so a missing
   device does not force all reads through ReadIndex. Later errors preserve
-  the current window, including an active fence. TiKV retries every 10 s
-  until the first usable sample, then retries the same path every second
-  on errors to keep the history tied to one clock.
+  the current window, including an active fence.
 - The sampler logs one error per series of consecutive sampling intervals
   at or above the threshold. A long gap alone preserves the current window.
   If every read at startup is too slow, the window stays closed and leader

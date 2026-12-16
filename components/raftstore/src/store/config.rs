@@ -334,10 +334,10 @@ pub struct Config {
     #[online_config(skip)]
     pub enable_ptp_lease_fence: bool,
 
-    /// Path to the PTP clock device. Leave empty for automatic detection.
-    #[doc(hidden)]
-    #[online_config(hidden)]
+    /// PTP device path. Required when PTP lease fencing is enabled.
+    #[online_config(skip)]
     pub ptp_device_path: String,
+
     /// Fence on this much measured PTP gain. Also limits the duration of
     /// each usable clock read and sets the sampling delay alert threshold.
     #[doc(hidden)]
@@ -940,13 +940,19 @@ impl Config {
         region_bucket_size: ReadableSize,
         raft_kv_v2: bool,
     ) -> Result<()> {
-        if self.enable_ptp_lease_fence
-            && (self.ptp_sample_interval.is_zero()
-                || self.ptp_sample_interval >= self.ptp_lease_fence_threshold)
-        {
-            return Err(box_err!(
-                "ptp-sample-interval must be positive and less than ptp-lease-fence-threshold"
-            ));
+        if self.enable_ptp_lease_fence {
+            if self.ptp_device_path.trim().is_empty() {
+                return Err(box_err!(
+                    "ptp-device-path must be set when enable-ptp-lease-fence is true"
+                ));
+            }
+            if self.ptp_sample_interval.is_zero()
+                || self.ptp_sample_interval >= self.ptp_lease_fence_threshold
+            {
+                return Err(box_err!(
+                    "ptp-sample-interval must be positive and less than ptp-lease-fence-threshold"
+                ));
+            }
         }
 
         if self.raft_heartbeat_ticks == 0 {
@@ -1699,16 +1705,21 @@ mod tests {
     fn test_ptp_lease_fence_config() {
         let mut cfg = Config::new();
         let lease_ms = |cfg: &Config| cfg.raft_store_max_leader_lease().whole_milliseconds();
+        let validate =
+            |cfg: &mut Config| cfg.validate(ReadableSize::mb(96), false, ReadableSize(0), false);
         assert!(!cfg.enable_ptp_lease_fence);
         assert!(cfg.ptp_device_path.is_empty());
         assert_eq!(lease_ms(&cfg), 9000);
+        cfg.optimize_for(false);
+        validate(&mut cfg).unwrap();
+        cfg.enable_ptp_lease_fence = true;
+        assert!(validate(&mut cfg).is_err());
+
         cfg = toml::from_str("enable-ptp-lease-fence = true\nptp-device-path = '/dev/ptp_test'")
             .unwrap();
         assert_eq!(cfg.ptp_device_path, "/dev/ptp_test");
         assert_eq!(lease_ms(&cfg), 8900);
         cfg.optimize_for(false);
-        let validate =
-            |cfg: &mut Config| cfg.validate(ReadableSize::mb(96), false, ReadableSize(0), false);
         validate(&mut cfg).unwrap();
 
         cfg.ptp_lease_fence_threshold = ReadableDuration::millis(80);
