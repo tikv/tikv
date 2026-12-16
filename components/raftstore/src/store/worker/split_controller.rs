@@ -646,7 +646,6 @@ impl AutoSplitController {
     }
 
     fn is_grpc_poll_busy(&self, avg_grpc_thread_usage: f64) -> bool {
-        fail::fail_point!("mock_grpc_poll_is_not_busy", |_| { false });
         if self.max_grpc_thread_count == 0 {
             return false;
         }
@@ -658,7 +657,6 @@ impl AutoSplitController {
     }
 
     fn is_unified_read_pool_busy(&self, unified_read_pool_thread_usage: f64) -> bool {
-        fail::fail_point!("mock_unified_read_pool_is_busy", |_| { true });
         if self.max_unified_read_pool_thread_count == 0 {
             return false;
         }
@@ -672,7 +670,6 @@ impl AutoSplitController {
     }
 
     fn is_region_busy(&self, unified_read_pool_thread_usage: f64, region_cpu_usage: f64) -> bool {
-        fail::fail_point!("mock_region_is_busy", |_| { true });
         if unified_read_pool_thread_usage <= 0.0 || !self.should_check_region_cpu() {
             return false;
         }
@@ -870,16 +867,28 @@ impl AutoSplitController {
         thread_stats: &mut ThreadInfoStatistics,
         split_validator: &SplitValidator,
     ) -> (Vec<usize>, Vec<SplitInfo>) {
-        let mut top_cpu_usage = vec![];
-        let mut top_qps = BinaryHeap::with_capacity(TOP_N);
         let region_infos_map = Self::collect_read_stats(ctx, read_stats_receiver);
         let region_cpu_map = self.collect_cpu_stats(ctx, cpu_stats_receiver);
-        // Prepare some diagnostic info.
         thread_stats.record();
-        let (grpc_thread_usage, unified_read_pool_thread_usage) = (
+        self.evaluate_splits(
+            region_infos_map,
+            region_cpu_map,
             Self::collect_thread_usage(thread_stats, GRPC_SERVER_THREAD),
             Self::collect_thread_usage(thread_stats, UNIFIED_READ_POOL_THREAD),
-        );
+            split_validator,
+        )
+    }
+
+    fn evaluate_splits(
+        &mut self,
+        region_infos_map: HashMap<u64, Vec<RegionInfo>>,
+        region_cpu_map: &HashMap<u64, (f64, Option<KeyRange>)>,
+        grpc_thread_usage: f64,
+        unified_read_pool_thread_usage: f64,
+        split_validator: &SplitValidator,
+    ) -> (Vec<usize>, Vec<SplitInfo>) {
+        let mut top_cpu_usage = vec![];
+        let mut top_qps = BinaryHeap::with_capacity(TOP_N);
         // Update first before calculating the latest average gRPC poll CPU usage.
         self.update_grpc_thread_usage(grpc_thread_usage);
         let avg_grpc_thread_usage = self.get_avg_grpc_thread_usage();
@@ -1462,9 +1471,6 @@ mod tests {
         }
 
         // test high CPU usage
-        fail::cfg("mock_grpc_poll_is_not_busy", "return(0)").unwrap();
-        fail::cfg("mock_unified_read_pool_is_busy", "return(0)").unwrap();
-        fail::cfg("mock_region_is_busy", "return(0)").unwrap();
         for _ in 0..100 {
             let key_ranges = vec![
                 build_key_range(b"a", b"l", false),
@@ -1504,9 +1510,6 @@ mod tests {
                 b"l",
             );
         }
-        fail::remove("mock_grpc_poll_is_not_busy");
-        fail::remove("mock_unified_read_pool_is_busy");
-        fail::remove("mock_region_is_busy");
     }
 
     fn new_auto_split_controller_ctx(
@@ -1575,18 +1578,21 @@ mod tests {
         end_key: &[u8],
     ) {
         let mode = String::from_utf8(Vec::from(mode)).unwrap();
-        let mut hub = AutoSplitController::default();
+        let mut hub = AutoSplitController::new(SplitConfigManager::default(), 1, 1, None);
         hub.cfg.qps_threshold = Some(1);
         hub.cfg.sample_threshold = 0;
 
         for i in 0..10 {
             let (mut ctx, read_stats_receiver, cpu_stats_receiver) =
                 new_auto_split_controller_ctx(qps_stats.clone(), cpu_stats.clone());
-            let (_, split_infos) = hub.flush(
-                &mut ctx,
-                &read_stats_receiver,
-                &cpu_stats_receiver,
-                &mut ThreadInfoStatistics::default(),
+            let region_infos =
+                AutoSplitController::collect_read_stats(&mut ctx, &read_stats_receiver);
+            let region_cpu = hub.collect_cpu_stats(&mut ctx, &cpu_stats_receiver);
+            let (_, split_infos) = hub.evaluate_splits(
+                region_infos,
+                region_cpu,
+                0.0, // idle gRPC thread
+                1.0, // fully utilized unified read pool worker
                 &SplitValidator::new(),
             );
             if (i + 1) % hub.cfg.detect_times != 0 {
@@ -2430,6 +2436,44 @@ mod tests {
                 "test_collect_cpu_stats case: {}",
                 i
             );
+        }
+
+        // The first pair makes C-D beat A-B only when both samples are summed
+        // by unified-read CPU time. The second pair exercises saturation.
+        for cd_cpu_times in [[60, 70], [u32::MAX, 1]] {
+            let mut samples = cd_cpu_times.map(|unified_read_cpu_time| {
+                let mut records = RawRecords {
+                    duration: Duration::from_millis(100),
+                    ..Default::default()
+                };
+                records.records.insert(
+                    cd_key_range_tag.clone(),
+                    RawRecord {
+                        cpu_time: unified_read_cpu_time.max(150),
+                        unified_read_cpu_time,
+                        ..Default::default()
+                    },
+                );
+                records
+            });
+            samples[0].records.insert(
+                ab_key_range_tag.clone(),
+                RawRecord {
+                    cpu_time: 900,
+                    unified_read_cpu_time: 100,
+                    ..Default::default()
+                },
+            );
+            let (mut ctx, _, cpu_stats_receiver) =
+                new_auto_split_controller_ctx(vec![], samples.into_iter().map(Arc::new).collect());
+            let region_cpu_map =
+                auto_split_controller.collect_cpu_stats(&mut ctx, &cpu_stats_receiver);
+            let (cpu_usage, hottest_key_range) = region_cpu_map.get(&1).unwrap();
+            assert_eq!(
+                *cpu_usage,
+                (100.0 + f64::from(cd_cpu_times[0]) + f64::from(cd_cpu_times[1])) / 200.0
+            );
+            assert_eq!(*hottest_key_range, Some(build_key_range(b"c", b"d", false)));
         }
     }
 

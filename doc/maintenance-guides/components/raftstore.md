@@ -156,7 +156,8 @@ Load-based split accounting and state:
 - Unified-read-pool capacity is published after each applied resize and shared
   as authoritative current state rather than queued resize events. The current
   busy gate reloads that state without interrupting normal QPS and byte
-  detection history.
+  detection history. The published capacity reflects the effective worker
+  count clamped to YATP's startup ceiling.
 - A split-config version change drains observations already visible to the
   stats monitor, primes a new thread-CPU baseline, and skips that detection
   tick. Queued PD-worker tasks, in-progress resource-metering intervals, and
