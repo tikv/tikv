@@ -63,6 +63,8 @@ High-risk contracts:
   gets with at least two distinct keys attribute CPU to `[min, max + 0x00)`,
   where the zero byte is appended to the raw maximum. Merged point gets use
   this range only when the store, Region, and peer match across the batch.
+  For mixed-Region `batch_get_command` batches, the CPU tag charges the entire
+  batch to the Region of one randomly sampled request.
   Scans encode absent bounds as empty and omit attribution for malformed
   bounds, an explicitly empty exclusive upper bound, and empty, inverted, or
   single-key ranges. A scan with an explicit empty lower bound and no upper

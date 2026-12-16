@@ -946,8 +946,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let api_version = self.api_version;
         let busy_threshold = Duration::from_millis(ctx.busy_threshold_ms as u64);
 
-        // Sample one context for the batch's CPU time. Range attribution
-        // requires every key to belong to the sampled Region and peer.
+        // ReqBatcher groups Gets by resource group, so a batch can span Regions.
+        // Mixed targets omit key ranges, but the CPU tag still charges the
+        // entire batch to the Region of one randomly sampled request.
         let rand_index = rand::thread_rng().gen_range(0, requests.len());
         let rand_ctx = requests[rand_index].get_context();
         let resource_tag = self
