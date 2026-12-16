@@ -115,6 +115,7 @@ impl<EK: KvEngine, ER: RaftEngine> Peer<EK, ER> {
             lease_state,
             ctx.cfg.raft_store_max_leader_lease(),
             now,
+            None,
         ) {
             // Must use the commit index of `PeerStorage` instead of the commit index
             // in raft-rs which may be greater than the former one.

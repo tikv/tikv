@@ -47,6 +47,7 @@ use super::{
     metrics::PEER_ADMIN_CMD_COUNTER_VEC,
     peer_storage,
     ptp::{PtpClock, PtpGrant},
+    worker::metrics::RejectReason,
 };
 use crate::{
     Error, Result,
@@ -715,15 +716,23 @@ impl RemoteLease {
         self.ptp_grant.as_ref().is_some_and(|g| !g.is_current())
     }
 
-    pub fn inspect(&self, ts: Option<Timespec>) -> LeaseState {
+    pub(super) fn read_rejection(&self, ts: Option<Timespec>) -> Option<RejectReason> {
         let expired_time = self.expired_time.load(AtomicOrdering::Acquire);
         let ts = ts.unwrap_or_else(monotonic_raw_now);
-        if ts < u64_to_timespec(expired_time)
-            && self.ptp_grant.as_ref().is_none_or(|g| g.covers(ts))
-        {
-            LeaseState::Valid
+        if ts >= u64_to_timespec(expired_time) {
+            Some(RejectReason::lease_expire)
+        } else if self.ptp_grant.as_ref().is_some_and(|g| !g.covers(ts)) {
+            Some(RejectReason::ptp_fence)
         } else {
+            None
+        }
+    }
+
+    pub fn inspect(&self, ts: Option<Timespec>) -> LeaseState {
+        if self.read_rejection(ts).is_some() {
             LeaseState::Expired
+        } else {
+            LeaseState::Valid
         }
     }
 

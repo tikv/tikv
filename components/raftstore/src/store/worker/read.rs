@@ -562,20 +562,16 @@ impl ReadDelegate {
         fail_point!("perform_read_local", |_| true);
 
         if let Some(ref lease) = self.leader_lease {
-            let term = lease.term();
-            if term == self.term {
-                if lease.inspect(Some(ts)) == LeaseState::Valid {
-                    fail_point!("after_pass_lease_check");
-                    return true;
-                } else {
-                    TLS_LOCAL_READ_METRICS
-                        .with(|m| m.borrow_mut().reject_reason.lease_expire.inc());
-                    debug!("rejected by lease expire"; "tag" => &self.tag);
-                }
+            let reason = if lease.term() != self.term {
+                RejectReason::term_mismatch
+            } else if let Some(reason) = lease.read_rejection(Some(ts)) {
+                reason
             } else {
-                TLS_LOCAL_READ_METRICS.with(|m| m.borrow_mut().reject_reason.term_mismatch.inc());
-                debug!("rejected by term mismatch"; "tag" => &self.tag);
-            }
+                fail_point!("after_pass_lease_check");
+                return true;
+            };
+            TLS_LOCAL_READ_METRICS.with(|m| m.borrow().reject_reason.get(reason).inc());
+            debug!("local read rejected"; "tag" => &self.tag, "reason" => reason.get_str());
         }
 
         false
@@ -1043,6 +1039,7 @@ where
             .as_ref()
             .is_some_and(RemoteLease::ptp_fenced)
         {
+            TLS_LOCAL_READ_METRICS.with(|m| m.borrow().reject_reason.ptp_fence.inc());
             return None;
         }
         // Try renew lease in advance

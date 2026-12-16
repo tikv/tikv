@@ -218,6 +218,16 @@ make_static_metric! {
         step_local_msg,
     }
 
+    pub label_enum PtpFenceReason {
+        clock_stalled,
+        clock_backward,
+        offset_exceeded,
+    }
+
+    pub struct PtpFenceCounterVec: IntCounter {
+        "reason" => PtpFenceReason,
+    }
+
     pub label_enum ProposalType {
         all,
         local_read,
@@ -879,6 +889,21 @@ lazy_static! {
             "Length of peer msg.",
             exponential_buckets(1.0, 2.0, 21).unwrap() // max 1024 * 1024
         ).unwrap();
+
+    pub static ref PTP_READ_ERRORS: IntCounter = register_int_counter!(
+        "tikv_raftstore_ptp_read_errors_total",
+        "Number of PTP sampling attempts that failed to open or read the device."
+    ).unwrap();
+    pub static ref PTP_FENCE: PtpFenceCounterVec = register_static_int_counter_vec!(
+        PtpFenceCounterVec,
+        "tikv_raftstore_ptp_fence_total",
+        "Number of times a clock anomaly closed the Store's PTP lease window.",
+        &["reason"]
+    ).unwrap();
+    pub static ref PTP_LEASE_WINDOW_OPEN: IntGauge = register_int_gauge!(
+        "tikv_raftstore_ptp_lease_window_open",
+        "Whether the Store's PTP window allows new leader leases (1 for open, 0 for closed)."
+    ).unwrap();
 
     pub static ref RAFT_READ_INDEX_PENDING_DURATION: Histogram =
         register_histogram!(

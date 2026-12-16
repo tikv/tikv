@@ -71,6 +71,7 @@ use super::{
     local_metrics::{IoType, RaftMetrics},
     metrics::*,
     peer_storage::{CheckApplyingSnapStatus, HandleReadyResult, PeerStorage, RAFT_INIT_LOG_TERM},
+    ptp::PtpClock,
     read_queue::{ReadIndexQueue, ReadIndexRequest},
     transport::Transport,
     util::{
@@ -662,6 +663,7 @@ pub fn can_amend_read<C>(
     lease_state: LeaseState,
     max_lease: TimeDuration,
     now: Timespec,
+    ptp_clock: Option<&PtpClock>,
 ) -> bool {
     match lease_state {
         // Here, combining the new read request with the previous one even if the lease expired
@@ -683,7 +685,10 @@ pub fn can_amend_read<C>(
                     && read.addition_request.is_none()
                     && read.propose_time + max_lease > now
                 {
-                    return true;
+                    // Lease expiry clears the Region's grant. Reads can still share a
+                    // round that started in the Store's current PTP window.
+                    return ptp_clock
+                        .is_none_or(|clock| clock.grant_after(read.propose_time).is_some());
                 }
             }
         }
@@ -4117,7 +4122,8 @@ where
             Ok(policy @ (RequestPolicy::ReadLocal | RequestPolicy::StaleRead)) => {
                 let response =
                     self.handle_read(ctx, &req, false, Some(self.get_store().commit_index()));
-                // A monitor transition can race with snapshot acquisition on the peer thread.
+                // The PTP sampler may revoke the lease while the peer is
+                // acquiring the snapshot. Recheck it before returning the result.
                 if policy == RequestPolicy::ReadLocal && self.leader_lease.ptp_fenced() {
                     drop(response);
                     return self.read_index(ctx, req, err_resp, cb);
@@ -4436,20 +4442,13 @@ where
         let now = monotonic_raw_now();
         if self.is_leader() {
             let lease_state = self.inspect_lease();
-            // Lease expiry clears the Region's grant. Check the Store window
-            // directly so reads can still share a round started after a freeze.
-            let pending = self.pending_reads.back().filter(|read| {
-                poll_ctx
-                    .ptp_clock
-                    .as_ref()
-                    .is_none_or(|clock| clock.grant_after(read.propose_time).is_some())
-            });
             if can_amend_read(
-                pending,
+                self.pending_reads.back(),
                 &req,
                 lease_state,
                 poll_ctx.cfg.raft_store_max_leader_lease(),
                 now,
+                poll_ctx.ptp_clock.as_deref(),
             ) {
                 // Must use the commit index of `PeerStorage` instead of the commit index
                 // in raft-rs which may be greater than the former one.

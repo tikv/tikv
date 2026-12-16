@@ -22,7 +22,10 @@ use tikv_util::{
     worker::Worker,
 };
 
-use super::Config;
+use super::{
+    Config,
+    metrics::{PTP_FENCE, PTP_LEASE_WINDOW_OPEN, PTP_READ_ERRORS, PtpFenceReason},
+};
 
 // The raw clock measures uptime and fits into u64 nanoseconds.
 fn nanos(ts: Timespec) -> u64 {
@@ -30,7 +33,7 @@ fn nanos(ts: Timespec) -> u64 {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct PtpClock {
+pub struct PtpClock {
     // Zero fences all grants. Otherwise only quorum rounds sent after this RAW
     // timestamp can grant a lease.
     since: AtomicU64,
@@ -53,6 +56,7 @@ impl PtpClock {
         }
         let since = if open { nanos(monotonic_raw_now()) } else { 0 };
         self.since.store(since, Ordering::Release);
+        PTP_LEASE_WINDOW_OPEN.set(i64::from(since != 0));
         if open {
             info!("PTP leader lease admission opened");
         }
@@ -66,6 +70,10 @@ impl PtpClock {
         if !cfg.enable_ptp_lease_fence {
             return None;
         }
+        // Expose zeroes before the first error or fence.
+        lazy_static::initialize(&PTP_READ_ERRORS);
+        lazy_static::initialize(&PTP_FENCE);
+        PTP_LEASE_WINDOW_OPEN.set(0);
         let mut sampler = Sampler::new(cfg);
         let clock = sampler.clock.clone();
         if sampler.lease_cap_ns == 0 {
@@ -160,7 +168,7 @@ impl Sampler {
             // Keep only the current sample as the baseline for recovery.
             self.min_offsets.clear();
             if changed || self.startup {
-                log_clock_anomaly(ptp - previous.ptp, gain, self.threshold_ns);
+                record_clock_anomaly(ptp - previous.ptp, gain, self.threshold_ns, changed);
             }
         }
         self.startup = false;
@@ -183,6 +191,7 @@ impl Sampler {
     }
 
     fn on_read_error(&self) {
+        PTP_READ_ERRORS.inc();
         if self.startup {
             self.clock.set_open(true);
         }
@@ -240,14 +249,17 @@ impl Sampler {
     }
 }
 
-fn log_clock_anomaly(delta: i128, gain: i128, threshold_ns: u64) {
+fn record_clock_anomaly(delta: i128, gain: i128, threshold_ns: u64, closed_window: bool) {
     let reason = match delta {
-        0 => "clock_stalled",
-        ..0 => "clock_backward",
-        _ => "offset_exceeded",
+        0 => PtpFenceReason::clock_stalled,
+        ..0 => PtpFenceReason::clock_backward,
+        _ => PtpFenceReason::offset_exceeded,
     };
+    if closed_window {
+        PTP_FENCE.get(reason).inc();
+    }
     warn!("PTP clock anomaly detected, fencing leader leases";
-        "reason" => reason,
+        "reason" => reason.get_str(),
         "ptp_delta_ms" => delta as f64 / 1_000_000.0,
         "offset_gain_ms" => gain as f64 / 1_000_000.0,
         "threshold_ms" => threshold_ns as f64 / 1_000_000.0);

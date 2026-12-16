@@ -120,6 +120,22 @@ missing. Setting `raftstore.ptp-device-path` at startup overrides both paths.
 during delays, I/O errors and a clock stall. It reuses the original batch ID
 after recovery to verify that the reader sees the new value.
 
+## Metrics
+
+- `tikv_raftstore_ptp_read_errors_total` counts each failed attempt to open
+  or read the PTP device, including retries. A slow but successful read
+  does not increment it.
+- `tikv_raftstore_ptp_fence_total` counts each time a clock anomaly closes an
+  open window. The `reason` label matches the warning log. Repeated anomalies
+  while the window stays closed do not increment it.
+- `tikv_raftstore_ptp_lease_window_open` is 1 when Regions can acquire leases
+  and 0 when the window is closed. A startup I/O error can open the window
+  before the first successful comparison, so check the error counter too.
+- `tikv_raftstore_local_read_reject_total{reason="ptp_fence"}` counts reads
+  that fail the LocalReader's PTP check before execution or before returning
+  the result. A read that fails the ordinary expiry check counts only under
+  `lease_expire`. Multiple rejected reads can share one ReadIndex round.
+
 [store]: ../../../components/raftstore/src/store/fsm/store.rs
 [peer]: ../../../components/raftstore/src/store/peer.rs
 [lease]: ../../../components/raftstore/src/store/util.rs

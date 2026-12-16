@@ -253,8 +253,9 @@ High-risk contracts:
 - Startup and online updates share the
   `consistency_check_interval_seconds` label; online updates must not create a
   separate `consistency_check_interval` series.
-- A PTP fence logs the measured offset gain in `offset_gain_ms`. A long
-  interval between samples alone leaves existing leases in effect.
+- [PTP metrics](ptp-lease-fencing.md#metrics) track device errors, fences,
+  the lease window and rejected local reads. A fence logs the measured gain
+  in `offset_gain_ms`. A long sampling interval alone leaves leases in effect.
 - Resolved-ts CheckLeader anomalies should expose both sides of the decision:
   leader-side local skip/request/response state and follower-side registry miss
   or cached leader tuple mismatch details.
