@@ -176,6 +176,14 @@ pub fn prewrite_with_generation<S: Snapshot>(
                             }
                             .into());
                         }
+                        if matches!(pessimistic_action, DoPessimisticCheck) {
+                            return Err(ErrorInner::PessimisticLockNotFound {
+                                start_ts: reader.start_ts,
+                                key: mutation.key.into_raw()?,
+                                reason: PessimisticLockNotFoundReason::LockTsMismatch,
+                            }
+                            .into());
+                        }
                         let lock_info = shared_locks.into_lock_info(mutation.key.to_raw()?);
                         return Err(ErrorInner::KeyIsLocked(lock_info).into());
                     }
@@ -3041,6 +3049,60 @@ pub mod tests {
         must_commit(&mut engine, key2, 20, 30);
         prepare_shared_pessimistic_lock(&mut engine, key2, key2, 10.into(), 100.into());
         prewrite_shared_member(&mut engine, key2, key2, 10).unwrap();
+    }
+
+    #[test]
+    fn test_checked_put_foreign_shared_holder() {
+        let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
+        must_acquire_pessimistic_lock(&mut engine, b"x", b"x", 20, 20);
+        prepare_shared_pessimistic_lock(&mut engine, b"s", b"s", 20.into(), 20.into());
+
+        for key in [b"x", b"s"] {
+            let err = must_pessimistic_prewrite_put_err(
+                &mut engine,
+                key,
+                b"v",
+                b"p",
+                10,
+                15,
+                DoPessimisticCheck,
+            );
+            assert!(
+                matches!(
+                    err,
+                    Error(box ErrorInner::PessimisticLockNotFound {
+                        start_ts,
+                        key: ref raw,
+                        reason: PessimisticLockNotFoundReason::LockTsMismatch,
+                    }) if start_ts == 10.into() && raw == key
+                ),
+                "{err:?}"
+            );
+        }
+        assert!(matches!(
+            must_prewrite_put_err(&mut engine, b"s", b"v", b"p", 10),
+            Error(box ErrorInner::KeyIsLocked(_))
+        ));
+        for action in [SkipPessimisticCheck, DoConstraintCheck] {
+            assert!(matches!(
+                must_pessimistic_prewrite_put_err(&mut engine, b"s", b"v", b"p", 10, 15, action),
+                Error(box ErrorInner::KeyIsLocked(_))
+            ));
+        }
+        let err = must_pessimistic_prewrite_put_err(
+            &mut engine,
+            b"s",
+            b"v",
+            b"s",
+            20,
+            20,
+            DoPessimisticCheck,
+        );
+        assert!(
+            matches!(err, Error(box ErrorInner::Other(e)) if e.to_string().contains(
+                "use Op::SharedLock to prewrite on a shared lock"
+            ))
+        );
     }
 
     #[test]

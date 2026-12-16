@@ -8523,6 +8523,65 @@ mod tests {
     }
 
     #[test]
+    fn test_scan_lock_mixed_shared_holder_limit() {
+        for (memory_key, shared_index, expected_holders) in [(b"a", 1, 1), (b"c", 0, 2)] {
+            let ext = Arc::new(TxnExt::default());
+            let mut storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+                .pipelined_pessimistic_lock(true)
+                .in_memory_pessimistic_lock(true)
+                .build_for_txn(ext.clone())
+                .unwrap();
+            let key = Key::from_raw(memory_key);
+            acquire_pessimistic_lock(&storage, key.clone(), 10, 10);
+            assert!(ext.pessimistic_locks.read().get(&key).is_some());
+            for ts in [20, 30] {
+                txn::tests::must_acquire_shared_pessimistic_lock(
+                    &mut storage.engine,
+                    b"b",
+                    b"b",
+                    ts,
+                    ts,
+                    2000,
+                );
+            }
+
+            // Storage::scan_lock drops has_remain, so check the reader directly.
+            let mut scan = |max_ts: u64, limit| {
+                MvccReader::new(storage.get_snapshot(), Some(ScanMode::Forward), true)
+                    .scan_locks(
+                        None,
+                        None,
+                        |_, lock| lock.get_start_ts() <= max_ts.into(),
+                        limit,
+                        resolve_lock,
+                    )
+                    .unwrap()
+            };
+            let (locks, has_remain) = scan(40, 2);
+            assert_eq!(locks.len(), shared_index + 1);
+            if memory_key == b"a" {
+                assert_eq!(locks[0].0, key);
+                assert_eq!(locks[0].1.as_ref().left().unwrap().ts, 10.into());
+            }
+            let (last_key, last_lock) = &locks[shared_index];
+            assert_eq!(*last_key, Key::from_raw(b"b"));
+            let shared = last_lock.as_ref().right().unwrap();
+            assert_eq!(shared.len(), expected_holders);
+            assert!(shared.contains_start_ts(20.into()));
+            assert!(has_remain);
+
+            let (all, has_remain) = scan(40, 0);
+            assert!(!has_remain);
+            assert_eq!(all.len(), 2);
+            assert_eq!(all[shared_index].1.as_ref().right().unwrap().len(), 2);
+            let (filtered, has_remain) = scan(10, 2);
+            assert!(!has_remain);
+            assert_eq!(filtered.len(), 1);
+            assert_eq!(filtered[0].0, key);
+        }
+    }
+
+    #[test]
     fn test_scan_lock_with_memory_lock() {
         for in_memory_pessimistic_lock_enabled in [false, true] {
             let txn_ext = Arc::new(TxnExt::default());
