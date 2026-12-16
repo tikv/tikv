@@ -573,11 +573,7 @@ where
             return;
         }
 
-        let Some(for_task) = self.find_task_by_region(region) else {
-            warn!(
-                "BUG: the region {:?} is register to no task but being observed",
-                utils::debug_region(region)
-            );
+        let Some(for_task) = self.subs.begin_observe(region, &self.range_router) else {
             return;
         };
         metrics::INITIAL_SCAN_REASON
@@ -585,7 +581,6 @@ where
             .inc();
         let handle = ObserveHandle::new();
         let result = async {
-            self.subs.add_pending_region(region);
             self.observe_over_with_initial_data_from_checkpoint(
                 region,
                 self.get_last_checkpoint_of(&for_task, region).await?,
@@ -643,10 +638,9 @@ where
         // The endpoint can pause the task while is_available awaits region info.
         // Check membership here so a stale subscription cannot block the
         // initial scan on resume.
-        let Some(task) = self.find_task_by_region(region) else {
+        let Some(task) = self.subs.begin_observe(region, &self.range_router) else {
             return;
         };
-        self.subs.add_pending_region(region);
         let res = self.try_start_observe(&task, region, handle.clone()).await;
         if let Err(err) = res {
             warn!("failed to start observe, would retry"; "err" => %err, utils::slog_region(region));
@@ -793,8 +787,12 @@ where
         last_checkpoint: TimeStamp,
         handle: ObserveHandle,
     ) {
-        self.subs
-            .register_region(region, handle.clone(), Some(last_checkpoint));
+        if !self
+            .subs
+            .activate_region(region, handle.clone(), Some(last_checkpoint))
+        {
+            return;
+        }
         let feedback_channel = match self.messenger.upgrade() {
             Some(ch) => ch,
             None => {
@@ -811,11 +809,6 @@ where
             _work: self.scans.clone().work(),
         })
         .await
-    }
-
-    fn find_task_by_region(&self, r: &Region) -> Option<String> {
-        self.range_router
-            .find_task_by_range(&r.start_key, &r.end_key)
     }
 }
 
