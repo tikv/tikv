@@ -4,7 +4,7 @@
 
 [profile.release]
 opt-level = 3
-debug = true
+debug = "line-tables-only"
 rpath = false
 lto = true
 debug-assertions = false
