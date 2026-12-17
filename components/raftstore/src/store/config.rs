@@ -1746,7 +1746,7 @@ mod tests {
         let clock = crate::store::ptp::PtpClock::start(&cfg, &mut hooks).unwrap();
         assert!(hooks.is_empty());
         let now = tikv_util::time::monotonic_raw_now();
-        assert!(clock.grant_after(now).is_none());
+        assert!(clock.check_proposal_time(now).is_none());
     }
 
     #[test]

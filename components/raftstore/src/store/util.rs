@@ -557,7 +557,7 @@ impl Lease {
         clock: Option<&Arc<PtpClock>>,
     ) -> bool {
         if let Some(clock) = clock {
-            let Some(since) = clock.grant_after(send_ts) else {
+            let Some(since) = clock.check_proposal_time(send_ts) else {
                 return false;
             };
             if self.ptp_grant.as_ref().is_none_or(|g| g.since != since) {
@@ -573,7 +573,9 @@ impl Lease {
     }
 
     pub(super) fn ptp_fenced(&self) -> bool {
-        self.ptp_grant.as_ref().is_some_and(|g| !g.is_current())
+        self.ptp_grant
+            .as_ref()
+            .is_some_and(PtpGrant::is_lease_fenced)
     }
 
     /// Renew the lease to the bound.
@@ -713,7 +715,9 @@ pub struct RemoteLease {
 
 impl RemoteLease {
     pub(super) fn ptp_fenced(&self) -> bool {
-        self.ptp_grant.as_ref().is_some_and(|g| !g.is_current())
+        self.ptp_grant
+            .as_ref()
+            .is_some_and(PtpGrant::is_lease_fenced)
     }
 
     pub(super) fn read_rejection(&self, ts: Option<Timespec>) -> Option<RejectReason> {
@@ -721,7 +725,11 @@ impl RemoteLease {
         let ts = ts.unwrap_or_else(monotonic_raw_now);
         if ts >= u64_to_timespec(expired_time) {
             Some(RejectReason::lease_expire)
-        } else if self.ptp_grant.as_ref().is_some_and(|g| !g.covers(ts)) {
+        } else if self
+            .ptp_grant
+            .as_ref()
+            .is_some_and(|g| !g.allows_read_at(ts))
+        {
             Some(RejectReason::ptp_fence)
         } else {
             None

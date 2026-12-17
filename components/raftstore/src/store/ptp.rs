@@ -34,24 +34,30 @@ fn nanos(ts: Timespec) -> u64 {
 
 #[derive(Debug, Default)]
 pub struct PtpClock {
-    // Zero fences all grants. Otherwise only quorum rounds sent after this RAW
-    // timestamp can grant a lease.
+    // Zero fences all grants.
     since: AtomicU64,
 }
 
 impl PtpClock {
-    fn window(&self) -> Option<u64> {
+    /// Returns the RAW time in nanoseconds when the Store began allowing
+    /// lease grants. Returns `None` at startup before grants are allowed
+    /// or while the Store is fenced.
+    fn grant_since(&self) -> Option<u64> {
         let since = self.since.load(Ordering::Acquire);
         (since != 0).then_some(since)
     }
 
-    pub(super) fn grant_after(&self, sent: Timespec) -> Option<u64> {
-        self.window().filter(|&since| nanos(sent) > since)
+    /// Returns the Store's `since` only if the proposal started strictly
+    /// after it. Lease renewal records this value in the Region's grant.
+    /// ReadIndex batching only needs to know if the pending round qualifies.
+    pub(super) fn check_proposal_time(&self, propose_time: Timespec) -> Option<u64> {
+        self.grant_since()
+            .filter(|&since| nanos(propose_time) > since)
     }
 
     // Only the sampler writes the cutoff. Return whether admission changed.
     fn set_open(&self, open: bool) -> bool {
-        if self.window().is_some() == open {
+        if self.grant_since().is_some() == open {
             return false;
         }
         let since = if open { nanos(monotonic_raw_now()) } else { 0 };
@@ -104,12 +110,16 @@ pub(super) struct PtpGrant {
 }
 
 impl PtpGrant {
-    pub(super) fn is_current(&self) -> bool {
-        self.clock.window() == Some(self.since)
+    /// Recheck this grant before returning a local read. A fence invalidates
+    /// the grant even after the Store resumes granting leases.
+    pub(super) fn is_lease_fenced(&self) -> bool {
+        self.clock.grant_since() != Some(self.since)
     }
 
-    pub(super) fn covers(&self, ts: Timespec) -> bool {
-        self.clock.grant_after(ts) == Some(self.since)
+    /// A local read needs both an unfenced grant and a snapshot taken
+    /// strictly after `since`. The caller checks lease expiry separately.
+    pub(super) fn allows_read_at(&self, ts: Timespec) -> bool {
+        !self.is_lease_fenced() && nanos(ts) > self.since
     }
 }
 
@@ -387,34 +397,34 @@ mod tests {
         sampler.observe_ms(0, 0, 0);
         sampler.observe_ms(100, 130, 100);
         sampler.observe_ms(9001, 9061, 9001);
-        let window = sampler.clock.window().unwrap();
+        let since = sampler.clock.grant_since().unwrap();
         // RAW gains 60 ms. Only the subsequent 50 ms PTP gain fences reads.
         sampler.observe_ms(9101, 9101, 9101);
-        assert_eq!(sampler.clock.window(), Some(window));
+        assert_eq!(sampler.clock.grant_since(), Some(since));
         sampler.observe_ms(9102, 9152, 9102);
-        assert!(sampler.clock.window().is_none());
+        assert!(sampler.clock.grant_since().is_none());
     }
 
     #[test]
     fn test_ptp_device_outage() {
         let mut sampler = Sampler::new(&Config::default());
         sampler.on_read_error(); // Device missing at startup.
-        let since = sampler.clock.window().unwrap();
+        let since = sampler.clock.grant_since().unwrap();
         sampler.observe_ms(0, 0, 50); // Too slow to establish a baseline.
         assert!(sampler.last_sample.is_none());
         sampler.observe_ms(51, 51, 51);
         sampler.observe_ms(52, 52, 52);
-        assert_eq!(sampler.clock.window(), Some(since));
+        assert_eq!(sampler.clock.grant_since(), Some(since));
 
         // A 25 ms gain across the outage still counts toward the next 25 ms.
         sampler.on_read_error();
-        assert_eq!(sampler.clock.window(), Some(since));
+        assert_eq!(sampler.clock.grant_since(), Some(since));
         sampler.observe_ms(20_000, 20_025, 20_000);
-        assert_eq!(sampler.clock.window(), Some(since));
+        assert_eq!(sampler.clock.grant_since(), Some(since));
         sampler.observe_ms(20_001, 20_051, 20_001);
-        assert!(sampler.clock.window().is_none());
+        assert!(sampler.clock.grant_since().is_none());
         sampler.on_read_error();
-        assert!(sampler.clock.window().is_none());
+        assert!(sampler.clock.grant_since().is_none());
     }
 
     #[test]
@@ -423,15 +433,15 @@ mod tests {
         sampler.observe_ms(0, 0, 0);
         // The first delay follows the PTP timestamp. The second precedes it.
         sampler.observe_ms(100, 100, 130);
-        let window = sampler.clock.window().unwrap();
+        let since = sampler.clock.grant_since().unwrap();
         sampler.observe_ms(4000, 4000, 4000);
         sampler.observe_ms(8100, 8130, 8130);
-        assert_eq!(sampler.clock.window(), Some(window));
+        assert_eq!(sampler.clock.grant_since(), Some(since));
 
         sampler.observe_ms(8200, 8249, 8200);
-        assert_eq!(sampler.clock.window(), Some(window));
+        assert_eq!(sampler.clock.grant_since(), Some(since));
         sampler.observe_ms(8300, 8350, 8300);
-        assert!(sampler.clock.window().is_none());
+        assert!(sampler.clock.grant_since().is_none());
     }
 
     #[test]
@@ -439,16 +449,16 @@ mod tests {
         let mut sampler = Sampler::new(&Config::default());
         sampler.observe_ms(0, 0, 0);
         sampler.observe_ms(1, 1, 1);
-        let window = sampler.clock.window().unwrap();
+        let since = sampler.clock.grant_since().unwrap();
         sampler.observe_ms(2, 0, 52); // Discard the slow read.
         sampler.observe_ms(53, 53, 53);
-        assert_eq!(sampler.clock.window(), Some(window));
+        assert_eq!(sampler.clock.grant_since(), Some(since));
 
         sampler.observe_ms(103, 52, 103); // Backward, even after a gap.
-        assert!(sampler.clock.window().is_none());
+        assert!(sampler.clock.grant_since().is_none());
         sampler.observe_ms(104, 52, 104); // Stalled.
-        assert!(sampler.clock.window().is_none());
+        assert!(sampler.clock.grant_since().is_none());
         sampler.observe_ms(105, 53, 105);
-        assert!(sampler.clock.window().is_some());
+        assert!(sampler.clock.grant_since().is_some());
     }
 }

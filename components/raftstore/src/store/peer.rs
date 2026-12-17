@@ -687,8 +687,9 @@ pub fn can_amend_read<C>(
                 {
                     // Lease expiry clears the Region's grant. Reads can still share a
                     // round that started in the Store's current PTP window.
-                    return ptp_clock
-                        .is_none_or(|clock| clock.grant_after(read.propose_time).is_some());
+                    return ptp_clock.is_none_or(|clock| {
+                        clock.check_proposal_time(read.propose_time).is_some()
+                    });
                 }
             }
         }
@@ -6311,7 +6312,7 @@ where
         if ctx
             .ptp_clock
             .as_ref()
-            .is_some_and(|clock| clock.grant_after(current_time).is_none())
+            .is_some_and(|clock| clock.check_proposal_time(current_time).is_none())
         {
             return false;
         }
