@@ -574,8 +574,8 @@ impl ReleasedLocks {
         self.0.into_iter()
     }
 
-    pub fn keys(&self) -> impl Iterator<Item = &Key> {
-        self.0.iter().map(|lock| &lock.key)
+    pub(crate) fn extract_if(&mut self, mut predicate: impl FnMut(&Key) -> bool) -> Self {
+        Self(self.0.extract_if(.., |lock| predicate(&lock.key)).collect())
     }
 }
 

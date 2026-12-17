@@ -102,13 +102,16 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
     // `load_old_value` doing repeated work.
     let mut need_load_value = need_value || (need_check_existence && need_old_value);
     let mut val = None;
-    let mut current_lock = reader.load_lock(&key)?;
+    let (mut current_lock, from_in_memory) = reader.load_lock_with_source(&key)?;
     if is_shared_lock_upgrade {
         // An ordinary X may use the current statement timestamp. An upgrade
         // must preserve what the transaction read under its *original* S.
         let valid = match current_lock.as_mut() {
             Some(Either::Left(lock)) if lock.ts == reader.start_ts => {
-                lock.primary == primary
+                // A successful upgrade always persists X. An in-memory X can
+                // also mask an older, already superseded upgrade.
+                !from_in_memory
+                    && lock.primary == primary
                     && lock.is_pessimistic_lock()
                     && lock.for_update_ts == for_update_ts
                     && !lock.is_pessimistic_lock_with_conflict()

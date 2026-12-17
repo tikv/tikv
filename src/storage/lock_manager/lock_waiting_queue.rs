@@ -1224,6 +1224,13 @@ impl<L: LockManager> LockWaitQueues<L> {
         self.inner.reservations_count.load(Ordering::SeqCst) != 0
     }
 
+    /// Check without expiring reservations or waking readers before apply.
+    pub(crate) fn has_upgrade_state_for_key(&self, key: &Key) -> bool {
+        self.inner.queue_map.get(key).is_some_and(|state| {
+            state.pending_upgrader.is_some() || state.upgrade_reservation.is_some()
+        })
+    }
+
     /// Checks whether any key currently tracks a pending upgrader or an active
     /// upgrade reservation.
     pub fn has_upgrade_state(&self) -> bool {

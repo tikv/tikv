@@ -12345,6 +12345,67 @@ mod tests {
     }
 
     #[test]
+    fn test_resolve_lock_deletes_pending_upgrade() {
+        for resumable_head in [false, true] {
+            let h = UpgradeTestHarness::new();
+            let key = Key::from_raw(b"resolve-upgrade");
+            h.acquire_shared(&[&key], 10);
+            h.acquire_shared(&[&key], 20);
+            let head = resumable_head.then(|| {
+                let req = || {
+                    UpgradeTestHarness::only_if_exists(
+                        // Older start_ts wins the queue. Read past both rollback records.
+                        new_acquire_pessimistic_lock_command(
+                            vec![(key.clone(), false)],
+                            5,
+                            25,
+                            true,
+                            false,
+                        ),
+                        true,
+                    )
+                };
+                // First attempt marks the wrapper shrink-only.
+                UpgradeTestHarness::assert_locked(h.exec(req()));
+                h.spawn_waiting(req()).1
+            });
+            let (_, upgrade) =
+                h.spawn_waiting(UpgradeTestHarness::req(&[&key], None, 10, false, true));
+            let (_, reader) =
+                h.spawn_waiting(UpgradeTestHarness::req(&[&key], None, 30, true, false));
+
+            // Resolve both holders in one scan, regardless of their iteration order.
+            let statuses = [10, 20]
+                .into_iter()
+                .map(|ts| (ts.into(), TimeStamp::zero()))
+                .collect();
+            let (cb, f) = paired_future_callback();
+            h.storage
+                .sched_txn_command(
+                    commands::ResolveLockReadPhase::new(statuses, None, Context::default()),
+                    cb,
+                )
+                .unwrap();
+            block_on(f).unwrap().unwrap();
+            let timeout = Duration::from_secs(2);
+            let err = upgrade.recv_timeout(timeout).unwrap().unwrap_err();
+            assert!(extract_key_error(&err).has_shared_lock_lost());
+            if let Some(head) = head {
+                let result = head.recv_timeout(timeout).unwrap().unwrap().unwrap();
+                assert!(
+                    matches!(result.0.as_slice(), [PessimisticLockKeyResult::Value(None)]),
+                    "{:?}",
+                    result
+                );
+            }
+            UpgradeTestHarness::assert_pessimistic_retry(reader.recv_timeout(timeout).unwrap());
+            h.exec(UpgradeTestHarness::req(&[&key], None, 30, true, false).lock_wait_timeout(None))
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[test]
     fn test_upgrade_completes_without_reader_overtaking_during_retry() {
         let mut h = UpgradeTestHarness::new();
         let raw_key = b"upgrade-reservation-handoff";
@@ -12731,6 +12792,54 @@ mod tests {
         h.exec(UpgradeTestHarness::req(&[&k], None, 30, true, false).lock_wait_timeout(None))
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn test_upgrade_replay_requires_persisted_lock() {
+        let ext = Arc::new(TxnExt::default());
+        let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .pipelined_pessimistic_lock(true)
+            .in_memory_pessimistic_lock(true)
+            .build_for_txn(ext.clone())
+            .unwrap();
+        let acquire = |key: &Key, ts: u64, shared, upgrade| {
+            let mut req = UpgradeTestHarness::req(&[key], None, 10, shared, upgrade);
+            let Command::AcquirePessimisticLock(cmd) = &mut req.cmd else {
+                unreachable!()
+            };
+            cmd.for_update_ts = ts.into();
+            let (cb, f) = paired_future_callback();
+            storage.sched_txn_command(req, cb).unwrap();
+            block_on(f).unwrap()
+        };
+
+        let x = Key::from_raw(b"x");
+        acquire(&x, 20, false, false).unwrap().unwrap();
+        assert!(ext.pessimistic_locks.read().get(&x).is_some());
+        let err = acquire(&x, 20, false, true).unwrap_err();
+        assert!(extract_key_error(&err).has_shared_lock_lost());
+
+        let s = Key::from_raw(b"s");
+        acquire(&s, 10, true, false).unwrap().unwrap();
+        acquire(&s, 20, false, true).unwrap().unwrap();
+        assert!(ext.pessimistic_locks.read().get(&s).is_none());
+        acquire(&s, 20, false, true).unwrap().unwrap();
+
+        // An ordinary X advance now masks the persisted upgrade at ts 20.
+        acquire(&s, 30, false, false).unwrap().unwrap();
+        assert_eq!(
+            ext.pessimistic_locks
+                .read()
+                .get(&s)
+                .unwrap()
+                .0
+                .for_update_ts,
+            30.into()
+        );
+        for ts in [20, 30] {
+            let err = acquire(&s, ts, false, true).unwrap_err();
+            assert!(extract_key_error(&err).has_shared_lock_lost());
+        }
     }
 
     #[test]

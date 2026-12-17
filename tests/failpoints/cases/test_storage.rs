@@ -478,6 +478,116 @@ fn test_scheduler_pool_auto_switch_for_resource_ctl() {
 }
 
 #[test]
+fn test_failed_mixed_write_restores_in_memory_lock() {
+    let ext = Arc::new(TxnExt::default());
+    let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+        .pipelined_pessimistic_lock(true)
+        .in_memory_pessimistic_lock(true)
+        .build_for_txn(ext.clone())
+        .unwrap();
+    let x = Key::from_raw(b"x");
+    acquire_pessimistic_lock(&storage, x.clone(), 10, 20);
+    for fp in ["rockskv_async_write", "rockskv_write_modifies"] {
+        let req = new_acquire_pessimistic_lock_command_with_pk_with_shared(
+            vec![
+                (Key::from_raw(b"s"), false, true),
+                (x.clone(), false, false),
+            ],
+            Some(b"x"),
+            10,
+            40,
+            false,
+            false,
+        );
+        let (cb, f) = paired_future_callback();
+        fail::cfg(fp, "return()").unwrap();
+        storage.sched_txn_command(req, cb).unwrap();
+        let result = tikv_util::future::block_on_timeout(f, Duration::from_secs(5));
+        fail::remove(fp);
+        assert!(matches!(
+            result.unwrap().unwrap(),
+            Err(StorageError(box StorageErrorInner::Kv(_)))
+        ));
+        let locks = ext.pessimistic_locks.read();
+        let (lock, deleted) = locks.get(&x).unwrap();
+        assert!(!deleted);
+        assert_eq!(lock.for_update_ts, 20.into());
+    }
+}
+
+#[test]
+fn test_failed_resolve_lock_preserves_pending_upgrade() {
+    let mgr = MockLockManager::new();
+    let storage = TestStorageBuilderApiV1::new(mgr.clone()).build().unwrap();
+    let acquire = |ts, upgrade| {
+        let mut req = kvrpcpb::PessimisticLockRequest::default();
+        req.set_primary_lock(b"k".to_vec());
+        req.set_start_version(ts);
+        req.set_for_update_ts(ts);
+        req.set_lock_ttl(3000);
+        req.set_wait_timeout(10000);
+        req.set_is_shared_lock_upgrade(upgrade);
+        let op = if upgrade {
+            Op::PessimisticLock
+        } else {
+            Op::SharedPessimisticLock
+        };
+        req.set_mutations(vec![new_mutation(op, b"k", b"")].into());
+        let (tx, rx) = channel();
+        storage
+            .sched_txn_command(req.into(), Box::new(move |r| tx.send(r).unwrap()))
+            .unwrap();
+        rx
+    };
+    let timeout = Duration::from_secs(5);
+    for ts in [10, 20] {
+        acquire(ts, false)
+            .recv_timeout(timeout)
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+    let upgrade = acquire(10, true);
+    let deadline = std::time::Instant::now() + timeout;
+    while mgr.get_all_tokens().is_empty() {
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
+    let resolve = || {
+        let statuses = [10, 20]
+            .into_iter()
+            .map(|ts| (ts.into(), TimeStamp::zero()))
+            .collect();
+        let (cb, f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                commands::ResolveLockReadPhase::new(statuses, None, Context::default()),
+                cb,
+            )
+            .unwrap();
+        tikv_util::future::block_on_timeout(f, timeout)
+            .unwrap()
+            .unwrap()
+    };
+    fail::cfg("rockskv_write_modifies", "return()").unwrap();
+    let result = resolve();
+    fail::remove("rockskv_write_modifies");
+    assert!(matches!(
+        result,
+        Err(StorageError(box StorageErrorInner::Kv(_)))
+    ));
+    assert!(matches!(
+        upgrade.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+
+    // Only the successful retry may remove and notify the original waiter.
+    resolve().unwrap();
+    let err = upgrade.recv_timeout(timeout).unwrap().unwrap_err();
+    assert!(extract_key_error(&err).has_shared_lock_lost());
+}
+
+#[test]
 fn test_shared_pessimistic_locks_report_apply_failure_in_memory() {
     shared_pessimistic_locks_report_apply_failure(true);
 }

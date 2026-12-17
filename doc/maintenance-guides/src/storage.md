@@ -208,16 +208,22 @@ High-risk contracts:
 - A shared read on its own exclusive pessimistic lock persists that lock in
   CF_LOCK and waits for apply to remove any in-memory copy. Shared-lock
   prewrite accepts either the transaction's shared member or its retained
-  exclusive lock (and still rejects 1PC, async commit, and non-zero
-  generation). An explicit upgrade writes a standard exclusive pessimistic lock
-  without extra CF_LOCK tags; idempotent retries require an existing exclusive
-  pessimistic lock matching `primary`, exact `for_update_ts`, and
-  `!is_locked_with_conflict`, returning `SharedLockLost` otherwise (including
-  after prewrite or with a different `for_update_ts`).
+  exclusive lock. Reject 1PC and async commit before any mutation can fall
+  back to 2PC. Non-zero generation remains unsupported.
+- An explicit upgrade writes a standard exclusive pessimistic lock without
+  extra CF_LOCK tags. Replay requires a persisted pessimistic lock matching
+  the transaction, `primary`, exact `for_update_ts`, and
+  `!is_locked_with_conflict`. An in-memory X can mask an older persisted X
+  and cannot prove replay. Invalid upgrades return `SharedLockLost` unless
+  a commit record establishes that the transaction committed.
+- A definite write failure restores only the in-memory deletion marks set by
+  that request, under key latches and with matching term and region version.
 - While an explicit upgrader is queued, its slot closes admission to new
   shared holders. Removing the upgrader wakes registered shared readers for a
   client retry. Partial resolutions publish the final holder set under the key
-  latch after apply.
+  latch after apply. When a write deletes the entire shared lock, wait for
+  apply before notifying a pending upgrader of `SharedLockLost`, then wake
+  remaining waiters through the normal release path.
 - At the sole-holder boundary, the wait queue holds a bounded single-key
   `UpgradeReservation` grace window (default 200ms) so concurrent readers do
   not overtake the upgrader's retry; duplicate or competing upgrade waits fail
