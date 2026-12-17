@@ -7,6 +7,7 @@ use collections::HashMap;
 use concurrency_manager::{ConcurrencyManager, KeyHandleGuard};
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use kvproto::kvrpcpb::LockInfo;
+use tikv_util::Either;
 use txn_types::{Key, Lock, PessimisticLock, SharedLocks, TimeStamp, Value};
 
 use super::metrics::{GC_DELETE_VERSIONS_HISTOGRAM, MVCC_VERSIONS_HISTOGRAM};
@@ -63,6 +64,22 @@ impl ReleasedLock {
     }
 }
 
+/// Keep the encoded key until a queue needs the raw key and blocker details.
+#[derive(Clone)]
+pub struct LockWaitUpdate {
+    pub key: Key,
+    pub lock: Either<LockInfo, SharedLocks>,
+}
+
+impl LockWaitUpdate {
+    pub fn is_shared(&self) -> bool {
+        match &self.lock {
+            Either::Left(info) => !info.get_shared_lock_infos().is_empty(),
+            Either::Right(_) => true,
+        }
+    }
+}
+
 /// An abstraction of a locally-transactional MVCC key-value store
 pub struct MvccTxn {
     pub(crate) start_ts: TimeStamp,
@@ -76,7 +93,7 @@ pub struct MvccTxn {
     // exists but updated in this MvccTxn won't be collected. The collected information will be
     // used to update the lock waiting information and redo deadlock detection, if there are some
     // pessimistic lock requests waiting on the keys.
-    pub(crate) new_locks: Vec<LockInfo>,
+    pub(crate) new_locks: Vec<LockWaitUpdate>,
     // Only the final set of blockers per key may be reported after the write.
     changed_shared_holders: HashMap<Key, SharedLocks>,
     // `concurrency_manager` is used to set memory locks for prewritten keys.
@@ -116,12 +133,15 @@ impl MvccTxn {
         std::mem::take(&mut self.guards)
     }
 
-    pub fn take_new_locks(&mut self) -> Vec<LockInfo> {
+    pub fn take_new_locks(&mut self) -> Vec<LockWaitUpdate> {
         let mut locks = std::mem::take(&mut self.new_locks);
         locks.extend(
             self.changed_shared_holders
                 .drain()
-                .map(|(key, shared)| shared.into_lock_info(key.to_raw().unwrap())),
+                .map(|(key, shared)| LockWaitUpdate {
+                    key,
+                    lock: Either::Right(shared),
+                }),
         );
         locks
     }
@@ -156,8 +176,10 @@ impl MvccTxn {
     // Write a lock. If the key doesn't have lock before, `is_new` should be set.
     pub(crate) fn put_lock(&mut self, key: Key, lock: &Lock, is_new: bool) {
         if is_new {
-            self.new_locks
-                .push(lock.clone().into_lock_info(key.to_raw().unwrap()));
+            self.new_locks.push(LockWaitUpdate {
+                key: key.clone(),
+                lock: Either::Left(lock.clone().into_lock_info(vec![])),
+            });
         }
         self.changed_shared_holders.remove(&key);
         let write = Modify::Put(CF_LOCK, key, lock.to_bytes());
@@ -173,8 +195,10 @@ impl MvccTxn {
     // should be set.
     pub(crate) fn put_pessimistic_lock(&mut self, key: Key, lock: PessimisticLock, is_new: bool) {
         if is_new {
-            self.new_locks
-                .push(lock.to_lock().into_lock_info(key.to_raw().unwrap()));
+            self.new_locks.push(LockWaitUpdate {
+                key: key.clone(),
+                lock: Either::Left(lock.to_lock().into_lock_info(vec![])),
+            });
         }
         self.changed_shared_holders.remove(&key);
         self.modifies.push(Modify::PessimisticLock(key, lock))
@@ -183,8 +207,10 @@ impl MvccTxn {
     pub(crate) fn put_shared_locks(&mut self, key: Key, shared_locks: &SharedLocks, is_new: bool) {
         let value = shared_locks.to_bytes();
         if is_new {
-            self.new_locks
-                .push(shared_locks.clone().into_lock_info(key.to_raw().unwrap()));
+            self.new_locks.push(LockWaitUpdate {
+                key: key.clone(),
+                lock: Either::Right(shared_locks.clone()),
+            });
         }
         let write = Modify::Put(CF_LOCK, key, value);
         self.write_size += write.size();
@@ -1831,7 +1857,8 @@ pub(crate) mod tests {
             txn.put_remaining_shared_locks(key.clone(), holders.clone());
             let states = txn.take_new_locks();
             assert_eq!(states.len(), 1);
-            assert_eq!(states[0].get_shared_lock_infos().len(), 1);
+            assert_eq!(states[0].key, key);
+            assert!(matches!(&states[0].lock, Either::Right(shared) if shared.len() == 1));
             txn.put_remaining_shared_locks(key.clone(), holders);
             txn.unlock_key(key.clone(), true, TimeStamp::zero());
             assert!(txn.take_new_locks().is_empty());

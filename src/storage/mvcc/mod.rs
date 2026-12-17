@@ -28,7 +28,7 @@ pub use self::{
     },
     metrics::{GC_DELETE_VERSIONS_HISTOGRAM, MVCC_VERSIONS_HISTOGRAM},
     reader::*,
-    txn::{GcInfo, MAX_TXN_WRITE_SIZE, MvccTxn, ReleasedLock},
+    txn::{GcInfo, LockWaitUpdate, MAX_TXN_WRITE_SIZE, MvccTxn, ReleasedLock},
 };
 pub use crate::storage::types::MvccInfo;
 

@@ -218,12 +218,17 @@ High-risk contracts:
   a commit record establishes that the transaction committed.
 - A definite write failure restores only the in-memory deletion marks set by
   that request, under key latches and with matching term and region version.
+  Successful apply evicts every overwritten in-memory lock in that term and
+  version, including marks retained across a split.
 - While an explicit upgrader is queued, its slot closes admission to new
   shared holders. Removing the upgrader wakes registered shared readers for a
   client retry. Partial resolutions publish the final holder set under the key
   latch after apply. When a write deletes the entire shared lock, wait for
   apply before notifying a pending upgrader of `SharedLockLost`, then wake
   remaining waiters through the normal release path.
+- Build blocker details only for keys with queue state. Publish shared changes
+  and upgrade transitions before replying. Exclusive refreshes without upgrade
+  state may follow the reply but must still precede latch release.
 - At the sole-holder boundary, the wait queue holds a bounded single-key
   `UpgradeReservation` grace window (default 200ms) so concurrent readers do
   not overtake the upgrader's retry; duplicate or competing upgrade waits fail

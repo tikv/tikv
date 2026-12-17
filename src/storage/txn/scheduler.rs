@@ -78,7 +78,7 @@ use crate::{
             lock_waiting_queue::{DelayedNotifyAllFuture, LockWaitEntry, LockWaitQueues},
         },
         metrics::*,
-        mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, ReleasedLock},
+        mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, LockWaitUpdate, ReleasedLock},
         txn::{
             Error, ErrorInner, ProcessResult, commands,
             commands::{
@@ -999,7 +999,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         lock_guards: Vec<KeyHandleGuard>,
         pipelined: bool,
         async_apply_prewrite: bool,
-        new_acquired_locks: Vec<kvrpcpb::LockInfo>,
+        new_acquired_locks: Vec<LockWaitUpdate>,
         released_lock_keys: Vec<(Key, bool)>,
         deferred_releases: ReleasedLocks,
         known_txn_status: Vec<(TimeStamp, TimeStamp)>,
@@ -1046,20 +1046,25 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
 
         let mut tctx = self.inner.dequeue_task_context(cid);
 
-        // Publish physical lock deletions and newly applied locks (including
-        // sole-holder upgrade wakeups and bounded upgrade reservations) before
-        // replying to the client and while this command still holds key latches.
+        // Publish deletions and upgrade transitions before the client can retry.
+        let mut after_reply = None;
         if write_succeeded {
+            let queues = &self.inner.lock_wait_queues;
+            let has_upgrade_state = queues.has_upgrade_state();
             if !released_lock_keys.is_empty() {
-                self.inner
-                    .lock_wait_queues
-                    .clear_upgrade_state_for_released_keys(&released_lock_keys);
+                queues.clear_upgrade_state_for_released_keys(&released_lock_keys);
             }
             if !deferred_releases.is_empty() {
                 tctx.woken_up_resumable_lock_requests
                     .extend(self.on_release_locks(request_source, &metadata, deferred_releases));
             }
-            self.on_acquired_locks_finished(request_source, metadata, new_acquired_locks);
+            if !new_acquired_locks.is_empty() && (has_upgrade_state || !queues.is_empty()) {
+                if has_upgrade_state || new_acquired_locks.iter().any(LockWaitUpdate::is_shared) {
+                    self.on_acquired_locks_finished(request_source, metadata, new_acquired_locks);
+                } else {
+                    after_reply = Some((metadata, new_acquired_locks));
+                }
+            }
         }
 
         let mut do_wake_up = !tctx.woken_up_resumable_lock_requests.is_empty();
@@ -1102,6 +1107,12 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             }
         } else {
             assert!(pipelined || async_apply_prewrite);
+        }
+
+        // An exclusive refresh can follow the reply, but must not overtake
+        // a later command that replaces the blockers on the same key.
+        if let Some((metadata, updates)) = after_reply {
+            self.on_acquired_locks_finished(request_source, metadata, updates);
         }
 
         if do_wake_up {
@@ -1277,18 +1288,8 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         &self,
         request_source: &str,
         metadata: TaskMetadata<'_>,
-        new_acquired_locks: Vec<kvrpcpb::LockInfo>,
+        new_acquired_locks: Vec<LockWaitUpdate>,
     ) {
-        if new_acquired_locks.is_empty()
-            || (self.inner.lock_wait_queues.is_empty()
-                && !self.inner.lock_wait_queues.has_reservations())
-        {
-            return;
-        }
-
-        // Run synchronously while key latches are still held so lock refreshes,
-        // waiter-manager updates, and sole-holder upgrade wakeups stay strictly
-        // ordered with subsequent releases and retries on the same keys.
         let expiry_futures = self
             .inner
             .lock_wait_queues
@@ -1909,11 +1910,11 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                         .filter_map(|write| match write {
                             Modify::Put(CF_LOCK, key, ..) | Modify::Delete(CF_LOCK, key) | Modify::PessimisticLock(key, _) => {
                                 let (_, deleted) = locks.get_mut(key)?;
-                                if *deleted {
-                                    return None;
-                                }
+                                // A split can retain a previous attempt's mark. Evict
+                                // on success, but only undo our own mark on failure.
+                                let newly_marked = !*deleted;
                                 *deleted = true;
-                                Some(key.clone())
+                                Some((key.clone(), newly_marked))
                             }
                             _ => None,
                         })
@@ -1948,7 +1949,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             if let (Ok(()), Some(keys), Some(ext)) = (res, apply_keys, apply_ext) {
                 let mut locks = ext.pessimistic_locks.write();
                 if locks.term == term && locks.version == version {
-                    for key in keys.iter() {
+                    for (key, _) in keys.iter() {
                         locks.remove(key);
                     }
                 }
@@ -2023,7 +2024,10 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                         if !Self::is_undetermined_error(e) {
                             let mut locks = ext.pessimistic_locks.write();
                             if locks.term == term && locks.version == version {
-                                for key in keys.iter() {
+                                for (key, newly_marked) in keys.iter() {
+                                    if !newly_marked {
+                                        continue;
+                                    }
                                     if let Some((_, deleted)) = locks.get_mut(key) {
                                         *deleted = false;
                                     }

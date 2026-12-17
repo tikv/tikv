@@ -71,7 +71,7 @@ use keyed_priority_queue::KeyedPriorityQueue;
 use kvproto::kvrpcpb;
 use smallvec::SmallVec;
 use sync_wrapper::SyncWrapper;
-use tikv_util::{time::InstantExt, timer::GLOBAL_TIMER_HANDLE};
+use tikv_util::{Either, time::InstantExt, timer::GLOBAL_TIMER_HANDLE};
 use txn_types::{Key, TimeStamp};
 
 use crate::storage::{
@@ -81,7 +81,7 @@ use crate::storage::{
         lock_wait_context::{LockWaitContextSharedState, PessimisticLockKeyCallback},
     },
     metrics::*,
-    mvcc::{Error as MvccError, ErrorInner as MvccErrorInner},
+    mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, LockWaitUpdate},
     txn::{Error as TxnError, ErrorInner as TxnErrorInner},
     types::PessimisticLockParameters,
 };
@@ -976,18 +976,28 @@ impl<L: LockManager> LockWaitQueues<L> {
     #[must_use]
     pub fn update_lock_wait(
         &self,
-        lock_info: Vec<kvrpcpb::LockInfo>,
+        updates: Vec<impl Into<LockWaitUpdate>>,
     ) -> Vec<UpgradeReservationExpiryFuture> {
         let mut update_wait_for_events = vec![];
         let mut retry_entries = Vec::new();
         let mut stale_entries = Vec::new();
         let mut expiry_futures: Vec<UpgradeReservationExpiryFuture> = Vec::new();
-        for lock_info in lock_info {
-            let key = Key::from_raw(lock_info.get_key());
+        for update in updates {
+            let LockWaitUpdate { key, lock } = update.into();
+            // The key latch prevents new waiters. Cancellation can still remove
+            // the queue, so recheck under the shard lock after building the info.
             if !self.inner.queue_map.contains_key(&key) {
                 continue;
             }
-            let mut lock_info = Some(lock_info);
+            fail_point!("lock_wait_queue_before_refresh");
+            let raw_key = key.to_raw().unwrap();
+            let mut lock_info = Some(match lock {
+                Either::Left(mut info) => {
+                    info.set_key(raw_key);
+                    info
+                }
+                Either::Right(shared) => shared.into_lock_info(raw_key),
+            });
             let removed_key = self.inner.queue_map.remove_if_mut(&key, |_, key_state| {
                 key_state.current_lock = lock_info.take().unwrap();
                 let is_shared = !key_state.current_lock.get_shared_lock_infos().is_empty();
@@ -1293,6 +1303,15 @@ pub(crate) mod tests {
         lock_manager::{MockLockManager, WaitTimeout, lock_wait_context::LockWaitContext},
         txn::ErrorInner as TxnErrorInner,
     };
+
+    impl From<kvrpcpb::LockInfo> for LockWaitUpdate {
+        fn from(info: kvrpcpb::LockInfo) -> Self {
+            Self {
+                key: Key::from_raw(info.get_key()),
+                lock: Either::Left(info),
+            }
+        }
+    }
 
     pub(crate) struct TestLockWaitEntryHandle {
         token: LockWaitToken,
@@ -1980,7 +1999,7 @@ pub(crate) mod tests {
         lock_info.set_primary_lock(key.to_vec());
         lock_info.set_lock_version(10);
         lock_info.set_lock_for_update_ts(10);
-        let lock_info = vec![lock_info];
+        let lock_info = vec![LockWaitUpdate::from(lock_info)];
 
         b.iter(|| {
             let _ = queues.update_lock_wait(lock_info.clone());
@@ -2002,7 +2021,7 @@ pub(crate) mod tests {
         lock_info.set_primary_lock(key.to_vec());
         lock_info.set_lock_version(10);
         lock_info.set_lock_for_update_ts(10);
-        let lock_info = vec![lock_info];
+        let lock_info = vec![LockWaitUpdate::from(lock_info)];
 
         b.iter(|| {
             let _ = queues.update_lock_wait(lock_info.clone());
@@ -2176,6 +2195,65 @@ pub(crate) mod tests {
         assert_eq!(queues.get_queue_length_of_key(key), 2);
         assert_eq!(queues.pending_upgrader(key).unwrap().token, fresh.token);
         assert_still_waiting(&fresh);
+    }
+
+    #[test]
+    fn test_lazy_shared_holder_refresh() {
+        use concurrency_manager::ConcurrencyManager;
+        use txn_types::{Lock, LockType, SharedLocks};
+
+        use crate::storage::mvcc::MvccTxn;
+
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let refresh = |key: Key, ts: u64| {
+            let mut shared = SharedLocks::new();
+            shared
+                .insert_lock(Lock::new(
+                    LockType::Pessimistic,
+                    b"k".to_vec(),
+                    ts.into(),
+                    1000,
+                    None,
+                    ts.into(),
+                    0,
+                    TimeStamp::zero(),
+                    false,
+                ))
+                .unwrap();
+            let mut txn = MvccTxn::new(5.into(), ConcurrencyManager::new_for_test(100.into()));
+            txn.put_remaining_shared_locks(key, shared);
+            queues.update_lock_wait(txn.take_new_locks())
+        };
+
+        // Decoding this key would panic. Neither an empty queue nor a waiter
+        // on another key should need a LockInfo for it.
+        let invalid = Key::from_encoded(vec![0]);
+        assert!(refresh(invalid.clone(), 10).is_empty());
+        let _unrelated = queues.mock_lock_wait(b"z", 30, 5, false);
+        assert!(refresh(invalid, 10).is_empty());
+
+        let key = Key::from_raw(b"k");
+        let waiter = queues.mock_lock_wait(b"k", 30, 5, false);
+        assert!(refresh(key.clone(), 10).is_empty());
+        let current = queues
+            .inner
+            .queue_map
+            .get(&key)
+            .unwrap()
+            .current_lock
+            .clone();
+        assert_eq!(current.get_shared_lock_infos()[0].lock_version, 10);
+        assert_eq!(current.get_shared_lock_infos()[0].get_key(), b"k");
+        waiter.cancel();
+
+        let upgrader = queues.mock_upgrade_wait(b"k", 10, 5);
+        assert_eq!(refresh(key.clone(), 10).len(), 1);
+        assert_retry_wakeup(upgrader);
+        assert_eq!(queues.get_queue_length_of_key(b"k"), 0);
+        assert!(queues.has_reservations());
+        assert!(refresh(key, 20).is_empty());
+        queues.must_not_contain_key(b"k");
+        assert!(!queues.has_reservations());
     }
 
     #[test]
