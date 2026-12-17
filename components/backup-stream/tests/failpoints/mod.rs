@@ -516,7 +516,12 @@ mod all {
     #[test]
     fn pause_during_checkpoint_lookup() {
         let task = "pause_during_checkpoint_lookup";
-        let mut suite = SuiteBuilder::new_named(task).nodes(1).build();
+        // The endpoint gets half the threads. The checkpoint failpoint blocks
+        // one worker, so the pause watcher needs a second worker.
+        let mut suite = SuiteBuilder::new_named(task)
+            .nodes(1)
+            .cfg(|cfg| cfg.num_threads = 4)
+            .build();
         let keys = run_async_test(suite.write_records(0, 8, 1));
         let cli = suite.get_meta_cli();
         let timeout = Duration::from_secs(10);
