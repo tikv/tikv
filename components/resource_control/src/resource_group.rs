@@ -968,6 +968,15 @@ impl ResourceGroupManager {
         for controller in self.registry.read().iter() {
             controller.update_min_virtual_time();
         }
+        if let Some(queue) = self.fair_read_queue() {
+            queue.decay_idle_service_lag();
+        }
+    }
+
+    // The timer can start before the read pool. Upgrade the registered
+    // queue on demand and release the policy lock before touching it.
+    fn fair_read_queue(&self) -> Option<Arc<FairQueue>> {
+        self.fair_read_groups.as_ref()?.0.read().queue.upgrade()
     }
 
     /// Build and register the group-fair queue together. Legacy read pools
@@ -1081,14 +1090,9 @@ impl ResourceGroupManager {
         let config = self.config.value();
         self.request_base_cost_micros
             .store(config.request_base_cost_micros, Ordering::Relaxed);
-        // Release the policy lock before entering the scheduler. Set the
-        // queue's gate before publishing the RPC fast path. In-flight RPCs
+        // Set the queue's gate before publishing the RPC fast path. In-flight RPCs
         // that saw the old flag are checked again under the scheduler lock.
-        if let Some(queue) = self
-            .fair_read_groups
-            .as_ref()
-            .and_then(|groups| groups.0.read().queue.upgrade())
-        {
+        if let Some(queue) = self.fair_read_queue() {
             queue.set_remote_penalty_enabled(config.enable_read_pool_remote_penalty);
         }
         self.enable_read_pool_remote_penalty
@@ -2510,6 +2514,7 @@ pub(crate) mod tests {
                     cpu_refill_interval: Duration::from_millis(1),
                     slice_precharge: Duration::from_micros(50),
                     max_idle_service_lag: Duration::from_secs(1),
+                    idle_service_lag_half_life: Duration::from_secs(2),
                 })
                 .unwrap();
             let (tx, rx) = mpsc::channel();

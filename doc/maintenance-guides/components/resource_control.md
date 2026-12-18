@@ -24,8 +24,8 @@ and channels with accounting, and adjusts limiters over time.
 ## Process Lifecycle And Startup Sequencing
 
 - The owning process starts this subsystem from server bootstrap.
-- Periodic tasks are started by `start_periodic_tasks`:
-  min-virtual-time advancement, PD watch loop, quota adjustment, RU reporting.
+- `start_periodic_tasks` starts virtual-time maintenance, the PD watch loop,
+  quota adjustment and RU reporting.
 - Shutdown safety depends on the owning worker/runtime lifecycle, so long-lived
   tasks here should remain cancellation-safe and retry-safe.
 
@@ -268,18 +268,39 @@ Group-fair read admission and accounting:
   All business priorities share this maximum and each RG's VT. Retiring
   a group never moves the maximum backwards. Work at a higher priority
   can advance the floor for other groups at lower priorities.
+- `readpool.unified.idle-service-lag-half-life` sets the wall-time interval
+  for halving the gap to the sampled maximum. It defaults to 2 s and takes
+  whole seconds. Zero disables decay, leaving the weighted lag limit intact.
+  Only groups with no queued work at any priority lose credit, including
+  groups with running polls or IO waiters only. The test is instantaneous.
+  A periodic workload queued at every sample can retain credit even if it
+  drains between samples. Reservations and remote penalty remain separate.
+- The existing 1 s timer calls `ResourceGroupManager::advance_min_virtual_time`.
+  Each half-life the scheduler advances a single reference `M` from zero by
+  `M = (M + max_vt) / 2` under its lock. A delayed timer uses the latest
+  maximum for all missed periods. Both an idle group's VT and `M`
+  move toward the same sample, so their signed difference halves. On
+  the next publish, reservation or settlement, recover the group's VT as
+  `M_now + (VT - M_then) / 2^elapsed_periods` up to integer rounding.
+  A dispatch refreshes the snapshot before removing the group's last
+  ready priority. Cancellation, eviction and migration use `unpublish`
+  to do the same without charging service. New groups start like never-used
+  groups. The timer callback never walks the fair queue or edits ready keys.
 - On publication, selection (including inline repolls) and settlement,
   clamp committed VT from below. The usual floor is
   `max(0, max_vt - lag / weight)`. The lag is configured by
   `readpool.unified.max-idle-service-lag` and defaults to 1 s of service.
   As in CSE, select by published rank before clamping the winner. Other
-  groups keep their keys until touched.
+  groups keep their keys until touched. Apply the floor after recovering
+  decayed VT. A gap far above the limit can stay at the limit for multiple
+  half-lives because the timer does not clamp individual groups.
 - A single poll of a light group can advance VT by more than another
   group's entire lag. Limit the floor for all groups, including arrivals,
   to preserve their turns. Only a new maximum updates this limit. For the
   poll that set it, take the larger of its starting committed VT and
   `max_vt - MAX_TIME_SLICE / charging_weight`. Keep the limit monotonic.
   A poll still catching up must never raise the limit for a peer.
+  Apply the same limit to increases from idle decay.
   With equal weights and lag of at least a slice the usual floor always
   applies. With zero lag the one-slice safeguard still applies during
   contention. Reset the limit to the maximum on the first publication
@@ -297,7 +318,7 @@ Group-fair read admission and accounting:
 - The internal scheduler task ID identifies one live task for lookup and
   cancellation. The reusable MLFQ history task ID tracks accumulated task time
   across priorities of the same group.
-- CPU ratio, per-RG base capacity, precharge and lag are startup
+- CPU ratio, per-RG base capacity, precharge, lag and half-life are startup
   settings. Global capacity follows configured workers times tasks per worker, and
   online changes update the queue shared by existing handles.
 - `has_ready_task` reads only the atomic queued-nonempty hint. It may request

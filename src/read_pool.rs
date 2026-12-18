@@ -872,6 +872,7 @@ pub fn build_yatp_read_pool_with_name<E: Engine, R: FlowStatsReporter>(
             cpu_refill_interval: config.cpu_refill_interval.0,
             slice_precharge: config.slice_precharge.0,
             max_idle_service_lag: config.max_idle_service_lag.0,
+            idle_service_lag_half_life: config.idle_service_lag_half_life.0,
         }) {
             if config.cpu_threshold != 0.0 {
                 warn!(

@@ -5,7 +5,8 @@
 //! A dispatch first chooses the highest business priority with queued work,
 //! then ranks groups by weighted service, reservations and optional remote
 //! penalty. A common window bounds catch-up relative to the highest settled
-//! VT. During contention it protects against a single large weighted poll.
+//! VT. Groups without queued work gradually lose historical catch-up credit.
+//! During contention the window protects against a single large weighted poll.
 //! Service and reservations span all business priorities.
 //! The group's MLFQ at the chosen priority supplies the task.
 //! Selection and VT precharge share one scheduler lock so concurrent workers
@@ -29,7 +30,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use cpu_budget::CpuBudget;
@@ -52,6 +53,7 @@ const MIN_PRIORITY: u32 = 1;
 const MAX_PRIORITY: u32 = 16;
 
 pub const DEFAULT_MAX_IDLE_SERVICE_LAG: Duration = Duration::from_secs(1);
+pub const DEFAULT_IDLE_SERVICE_LAG_HALF_LIFE: Duration = Duration::from_secs(2);
 
 /// Stable identity provided by resource control. Metadata reloads update in
 /// place; deleting and recreating a group must allocate a new identity.
@@ -129,6 +131,9 @@ pub struct FairQueueConfig {
     /// Service window below the pool's maximum settled VT, converted
     /// using the group's weight on enqueue, dispatch and settlement.
     pub max_idle_service_lag: Duration,
+    /// Wall time between halvings of idle service lag, in whole seconds.
+    /// Zero disables decay and leaves the weighted lag limit in effect.
+    pub idle_service_lag_half_life: Duration,
 }
 
 #[derive(Debug, Default)]
@@ -196,6 +201,12 @@ impl FairQueue {
 
     pub fn snapshot(&self) -> FairQueueStats {
         self.shared.scheduler.snapshot()
+    }
+
+    /// Sample the settled VT maximum from the resource manager's periodic
+    /// timer. No queue walk or clock read is needed on the request path.
+    pub fn decay_idle_service_lag(&self) {
+        self.shared.scheduler.decay_idle_service_lag(Instant::now);
     }
 
     /// Disabling also removes any outstanding remote scheduling bias.

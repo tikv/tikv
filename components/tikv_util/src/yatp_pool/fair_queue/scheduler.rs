@@ -53,12 +53,54 @@ fn weighted_vt(cost: Duration, weight: u64) -> u128 {
     cost.as_nanos() * VT_SCALE / weight.max(1) as u128
 }
 
+// A hypothetical group starting at zero and never queuing work. Each tick
+// moves it halfway towards the current maximum H. An idle group's VT moves
+// by the same rule, so its signed distance from this reference halves even
+// when H changes. Two snapshots suffice to apply all missed ticks in O(1).
+#[derive(Clone, Copy, Default)]
+struct IdleDecay {
+    epoch: u64,
+    reference_vt: u128,
+}
+
+impl IdleDecay {
+    fn remaining(gap: u128, periods: u64) -> u128 {
+        if periods >= u128::BITS as u64 {
+            0
+        } else {
+            gap >> periods
+        }
+    }
+
+    fn advance(&mut self, epoch: u64, max_vt: u128) {
+        if epoch > self.epoch {
+            // A delayed timer only has the latest sample of the maximum.
+            self.reference_vt =
+                max_vt - Self::remaining(max_vt - self.reference_vt, epoch - self.epoch);
+            self.epoch = epoch;
+        }
+    }
+
+    fn apply(&self, previous: Self, vt: u128) -> u128 {
+        let offset = Self::remaining(
+            vt.abs_diff(previous.reference_vt),
+            self.epoch - previous.epoch,
+        );
+        if vt >= previous.reference_vt {
+            self.reference_vt + offset
+        } else {
+            self.reference_vt - offset
+        }
+    }
+}
+
 // All groups share the same high-water mark and the same protection
 // against a single, disproportionately large weighted poll.
 #[derive(Default)]
 struct VtWindow {
     max_vt: u128,
     floor_cap_vt: u128,
+    decay: IdleDecay,
 }
 
 impl VtWindow {
@@ -94,6 +136,7 @@ struct GroupQueue {
 struct GroupState {
     handle: Arc<GroupHandle>,
     committed_vt: u128,
+    decay: IdleDecay,
     reserved_vt: u128,
     remote: Duration,
     // Cache the weight used by the published key. Metadata can change
@@ -130,9 +173,24 @@ impl GroupState {
         }
     }
 
+    // The ready mask still describes the group before this queue edit.
+    // Protect time spent waiting at any priority. A running poll alone
+    // is not a backlog and its measured service is added after decay.
+    #[cold]
+    fn apply_idle_decay(&mut self, window: &VtWindow) {
+        if self.ready_priorities == 0 {
+            let aged = window.decay.apply(self.decay, self.committed_vt);
+            self.committed_vt = self.committed_vt.max(aged.min(window.floor_cap_vt));
+        }
+        self.decay = window.decay;
+    }
+
     // Clamp only committed service. Outstanding reservations can be
     // refunded in any order without consuming another poll's catch-up.
     fn clamp_vt(&mut self, window: &VtWindow) {
+        if self.decay.epoch != window.decay.epoch {
+            self.apply_idle_decay(window);
+        }
         self.committed_vt = self.committed_vt.max(window.floor(self.lag_vt));
     }
 
@@ -233,6 +291,8 @@ impl Registry {
             GroupState {
                 handle,
                 committed_vt: 0,
+                // A new identity gets the same start as a never-used group.
+                decay: IdleDecay::default(),
                 reserved_vt: 0,
                 remote: Duration::ZERO,
                 weight,
@@ -316,7 +376,12 @@ impl State {
     }
 
     fn unpublish(&mut self, key: QueueKey, level: usize) {
-        self.update_queue(key, |g, _| g.queue_mut(key.0).queued[level] -= 1);
+        self.update_queue(key, |g, window| {
+            // Cancellation, eviction and migration skip dispatch. Discard
+            // the ticks this group spent waiting without charging service.
+            g.decay = window.decay;
+            g.queue_mut(key.0).queued[level] -= 1;
+        });
     }
 }
 
@@ -355,6 +420,8 @@ type RecordShard = CachePadded<Mutex<std::collections::HashMap<u64, Arc<TaskReco
 
 pub(super) struct Scheduler {
     default_policy: Arc<GroupPolicy>,
+    started_at: Instant,
+    idle_half_life_secs: u64,
     // Shared access spans physical insertion -> publication or claim ->
     // physical removal. Exclusive access sees no half-finished operations.
     registry: CachePadded<RwLock<Registry>>,
@@ -376,6 +443,7 @@ fn acquire_slot(counter: &AtomicUsize, limit: usize) -> bool {
 
 impl Scheduler {
     pub(super) fn new(default_policy: Arc<GroupPolicy>, config: FairQueueConfig) -> Self {
+        assert_eq!(config.idle_service_lag_half_life.subsec_nanos(), 0);
         let mut state = State {
             groups: HashMap::default(),
             ready: BTreeSet::new(),
@@ -399,6 +467,8 @@ impl Scheduler {
         registry.register(&mut state, &default_policy, default_policy.id());
         Self {
             default_policy,
+            started_at: Instant::now(),
+            idle_half_life_secs: config.idle_service_lag_half_life.as_secs(),
             registry: CachePadded::new(RwLock::new(registry)),
             state: CachePadded::new(Mutex::new(state)),
             records: Default::default(),
@@ -501,6 +571,17 @@ impl Scheduler {
             .unwrap()
             .insert(id, record.clone());
         record
+    }
+
+    pub(super) fn decay_idle_service_lag(&self, now: impl FnOnce() -> Instant) {
+        if self.idle_half_life_secs == 0 {
+            return;
+        }
+        let mut s = self.state.lock().unwrap();
+        // Sample time and service under the same lock as queue transitions.
+        let epoch = now().duration_since(self.started_at).as_secs() / self.idle_half_life_secs;
+        let max_vt = s.window.max_vt;
+        s.window.decay.advance(epoch, max_vt);
     }
 
     pub(super) fn set_remote_penalty_enabled(&self, enabled: bool) {
@@ -864,10 +945,15 @@ impl Scheduler {
         let mut s = self.state.lock().unwrap();
         s.closed = true;
         let mut entries = Vec::with_capacity(s.queued);
+        let decay = s.window.decay;
         for (id, group) in &mut r.groups {
             group.tasks.get_mut().unwrap().drain_into(&mut entries);
             let g = s.groups.get_mut(id).unwrap();
-            g.ready_priorities = 0;
+            // A final in-flight poll may settle after the queue is drained.
+            if g.ready_priorities != 0 {
+                g.decay = decay;
+                g.ready_priorities = 0;
+            }
             for queue in g.queues.iter_mut().flatten() {
                 queue.queued.fill(0);
             }
@@ -917,6 +1003,17 @@ mod tests {
         queue_with_idle_lag(weights, DEFAULT_MAX_IDLE_SERVICE_LAG)
     }
     fn queue_with_idle_lag(weights: &[u64], max_idle_service_lag: Duration) -> Arc<FairQueue> {
+        queue_with_decay(
+            weights,
+            max_idle_service_lag,
+            DEFAULT_IDLE_SERVICE_LAG_HALF_LIFE,
+        )
+    }
+    fn queue_with_decay(
+        weights: &[u64],
+        max_idle_service_lag: Duration,
+        idle_service_lag_half_life: Duration,
+    ) -> Arc<FairQueue> {
         let provider = Provider(
             weights
                 .iter()
@@ -936,6 +1033,7 @@ mod tests {
                 cpu_refill_interval: DEFAULT_CPU_REFILL_INTERVAL,
                 slice_precharge: Duration::from_micros(500),
                 max_idle_service_lag,
+                idle_service_lag_half_life,
             },
         )
     }
@@ -996,8 +1094,12 @@ mod tests {
             }
             q.push(task(&q, 1, 0, None).0);
             let mut served = [0usize; 2];
-            for _ in 0..10_000 {
+            for i in 0..10_000 {
                 served[dispatch(&q, Duration::from_millis(1), true).0 as usize] += 1;
+                if (i + 1) % 200 == 0 {
+                    // Both groups stay backlogged across every tick.
+                    tick(&q, (i + 1) / 100);
+                }
             }
             // Check counts to poll precision. An absolute share tolerance of
             // 0.1% can hide a tenfold error for the smallest group.
@@ -1039,6 +1141,151 @@ mod tests {
 
     fn committed(q: &FairQueue, id: u64) -> u128 {
         q.shared.scheduler.state.lock().unwrap().groups[&id].committed_vt
+    }
+
+    fn tick(q: &FairQueue, seconds: u64) {
+        let scheduler = &q.shared.scheduler;
+        scheduler.decay_idle_service_lag(|| scheduler.started_at + Duration::from_secs(seconds));
+    }
+
+    #[test]
+    fn lazy_decay_tracks_changes_in_the_maximum() {
+        let start = super::IdleDecay::default();
+        let mut clock = start;
+        clock.advance(1, 100);
+        let first = clock;
+        clock.advance(1, 180);
+        clock.advance(2, 200);
+        // Two actual samples: 20 -> 60 -> 130. A group that was queued
+        // at the first tick can start below the reference of 50.
+        assert_eq!(clock.apply(start, 20), 130);
+        assert_eq!(clock.apply(first, 20), 110);
+        assert_eq!(clock.apply(first, 100), 150);
+        clock.advance(4, 300);
+        assert_eq!(clock.apply(start, 20), 258);
+        clock.advance(u64::MAX, u128::MAX);
+        assert_eq!(clock.apply(first, 20), u128::MAX);
+    }
+
+    #[test]
+    fn half_life_is_independent_of_the_weighted_lag_limit() {
+        let ms = Duration::from_millis(1);
+        for (half_life, expected_ms) in [(0, 20), (1, 95), (2, 80), (4, 60), (5, 20)] {
+            let q = queue_with_decay(&[1, 1], 80 * ms, Duration::from_secs(half_life));
+            q.push(task(&q, 1, 8, None).0);
+            dispatch(&q, 100 * ms, false);
+            // Group 0 starts at the hard floor of 20 ms, even with decay off.
+            q.push(task(&q, 0, 8, None).0);
+            assert_eq!(committed(&q, 0), weighted_vt(20 * ms, 1));
+            dispatch(&q, Duration::ZERO, false);
+            for second in 1..=4 {
+                tick(&q, second);
+            }
+            q.push(task(&q, 0, 8, None).0);
+            assert_eq!(committed(&q, 0), weighted_vt(expected_ms * ms, 1));
+            q.drain();
+        }
+    }
+
+    #[test]
+    fn draining_a_queue_preserves_waiting_time_for_the_last_settlement() {
+        let q = queue(&[1, 1]);
+        let ms = Duration::from_millis(1);
+        q.push(task(&q, 0, 8, None).0);
+        let PopResult::Ready(pop) = q.pop() else {
+            panic!()
+        };
+        let guard = DispatchGuard::install();
+        q.push(task(&q, 0, 1, None).0);
+        q.push(task(&q, 1, 16, None).0);
+        assert_eq!(dispatch(&q, 80 * ms, false).0, 1);
+        tick(&q, 2);
+        q.drain();
+        settle_current_dispatch(ms);
+        drop(pop.task_cell);
+        drop(guard);
+        assert_eq!(committed(&q, 0), weighted_vt(ms, 1));
+        assert_eq!(q.snapshot().reserved_vt, 0);
+    }
+
+    #[test]
+    fn small_recurring_service_differences_do_not_accumulate_indefinitely() {
+        let q = queue(&[1, 1, 1]);
+        let ms = Duration::from_millis(1);
+        for period in 1..=300 {
+            for _ in 0..8 {
+                for (id, cost) in [(0, 7 * ms), (1, 8 * ms)] {
+                    q.push(task(&q, id, 8, None).0);
+                    dispatch(&q, cost, false);
+                }
+            }
+            tick(&q, 2 * period);
+        }
+        // Each period adds 8 ms of lag and halves the total. Without
+        // decay this would have reached the 1 s catch-up limit.
+        q.push(task(&q, 0, 8, None).0);
+        let gap = committed(&q, 1) - committed(&q, 0);
+        assert!(gap.abs_diff(weighted_vt(8 * ms, 1)) <= 1);
+        // A fresh identity cannot get the full 1 s allowance either.
+        q.push(task(&q, 2, 8, None).0);
+        assert!(committed(&q, 1) - committed(&q, 2) <= weighted_vt(64 * ms, 1));
+        q.drain();
+    }
+
+    #[test]
+    fn waiting_at_any_priority_preserves_lag_until_the_queue_drains() {
+        let q = queue(&[1, 1]);
+        let ms = Duration::from_millis(1);
+        let (low, cancel) = task(&q, 0, 1, None);
+        q.push(low);
+        q.push(task(&q, 1, 16, None).0);
+        assert_eq!(dispatch(&q, 80 * ms, false).0, 1);
+        tick(&q, 2);
+        q.push(task(&q, 0, 8, None).0);
+        assert_eq!(dispatch(&q, 2 * ms, false).0, 0);
+        assert_eq!(committed(&q, 0), weighted_vt(2 * ms, 1));
+        tick(&q, 4);
+        cancel.cancel();
+        assert_eq!(q.snapshot().queued, 0);
+        // Only the last interval was spent without queued work.
+        tick(&q, 6);
+        q.push(task(&q, 0, 8, None).0);
+        assert_eq!(committed(&q, 0), weighted_vt(41 * ms, 1));
+        q.drain();
+    }
+
+    #[test]
+    fn idle_decay_excludes_pending_reservations_and_remote_penalty() {
+        let q = queue(&[1, 1]);
+        let us = Duration::from_micros(1);
+        for _ in 0..2 {
+            q.push(task(&q, 0, 8, None).0);
+        }
+        let PopResult::Ready(first) = q.pop() else {
+            panic!()
+        };
+        let first_guard = DispatchGuard::install();
+        let PopResult::Ready(second) = q.pop() else {
+            panic!()
+        };
+        let second_guard = DispatchGuard::install();
+        q.charge_remote_penalty(&q.shared.provider.group("g0"), 500 * us);
+        q.push(task(&q, 1, 8, None).0);
+        assert_eq!(dispatch(&q, 8000 * us, false).0, 1);
+        tick(&q, 2);
+        settle_current_dispatch(100 * us);
+        drop(second.task_cell);
+        drop(second_guard);
+        assert_eq!(committed(&q, 0), weighted_vt(4100 * us, 1));
+        assert_eq!(q.snapshot().reserved_vt, weighted_vt(500 * us, 1));
+        settle_current_dispatch(200 * us);
+        drop(first.task_cell);
+        drop(first_guard);
+        let s = q.shared.scheduler.state.lock().unwrap();
+        assert_eq!(s.groups[&0].committed_vt, weighted_vt(4300 * us, 1));
+        assert_eq!(s.groups[&0].remote, 200 * us);
+        assert_eq!(s.reserved_vt, 0);
+        assert_eq!(s.window.max_vt, weighted_vt(8000 * us, 1));
     }
 
     #[test]
@@ -1167,6 +1414,8 @@ mod tests {
         };
         let guard = DispatchGuard::install();
         assert_eq!(dispatch(&q, cost, false).0, 1);
+        // Aging must respect the same protection for the outstanding poll.
+        tick(&q, 2);
         assert_eq!(settle_current_dispatch(cost), (8, 2));
         drop(held.task_cell);
         drop(guard);
@@ -1481,6 +1730,7 @@ mod tests {
                 cpu_refill_interval: DEFAULT_CPU_REFILL_INTERVAL,
                 slice_precharge: Duration::from_micros(500),
                 max_idle_service_lag: DEFAULT_MAX_IDLE_SERVICE_LAG,
+                idle_service_lag_half_life: DEFAULT_IDLE_SERVICE_LAG_HALF_LIFE,
             },
         );
         let ctx = ResourceControlContext {
@@ -1926,6 +2176,9 @@ mod tests {
             threads.push(thread::spawn(move || {
                 barrier.wait();
                 for i in 0..1_000 {
+                    if worker == 0 && i % 10 == 0 {
+                        tick(&q, 2 * (i / 10 + 1) as u64);
+                    }
                     let ctx = ResourceControlContext {
                         resource_group_name: format!("g{}", (worker + i) % 16),
                         override_priority: 1 + (i % 16) as u64,
