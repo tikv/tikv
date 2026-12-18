@@ -909,6 +909,7 @@ impl<T: 'static + CdcHandle<E>, E: KvEngine, S: StoreRegionMeta> Endpoint<T, E, 
                     region_id,
                     self.sink_memory_quota.clone(),
                     txn_extra_op,
+                    api_version,
                 ))
             }
         };
