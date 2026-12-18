@@ -1685,11 +1685,7 @@ impl Decimal {
                 let exp_bytes = &bs[end_idx + 1..];
                 let exp = convert::bytes_to_int_without_context(exp_bytes).unwrap_or_else(|_| {
                     // Once the exponent overflows i64, only its sign affects the result.
-                    if exp_bytes
-                        .iter()
-                        .find(|&&c| c != b' ' && c != b'\t')
-                        == Some(&b'-')
-                    {
+                    if exp_bytes.iter().find(|&&c| c != b' ' && c != b'\t') == Some(&b'-') {
                         i64::MIN
                     } else {
                         i64::MAX
