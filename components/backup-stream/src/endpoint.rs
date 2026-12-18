@@ -23,7 +23,7 @@ use kvproto::{
 use pd_client::PdClient;
 use raft::StateRole;
 use raftstore::{
-    coprocessor::{CmdBatch, ObserveHandle, RegionInfoProvider},
+    coprocessor::{CmdBatch, ObserveHandle, ObserveId, RegionInfoProvider},
     router::CdcHandle,
 };
 use resolved_ts::{LeadershipResolver, resolve_by_raft};
@@ -273,6 +273,11 @@ where
         let code = err.error_code().code.to_owned();
         let msg = format!("[store = {}] {}", store_id, err);
         let t = task.to_owned();
+        let selector = self
+            .range_router
+            .get_task_handler(task)
+            .map(|h| TaskSelector::ByRegistration(h.registration))
+            .unwrap_or_else(|_| TaskSelector::ByName(t.clone()));
         let f = async move {
             let err_fut = async {
                 #[cfg(feature = "failpoints")]
@@ -310,14 +315,13 @@ where
 
             if let Err(err_report) = res {
                 err_report.report(format_args!("failed to upload error {}", err_report));
-                let name = t.to_owned();
                 // Let's retry reporting after 5s.
                 tokio::task::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     try_send!(
                         sched,
                         Task::FatalError(
-                            TaskSelector::ByName(name),
+                            selector,
                             Box::new(annotate!(err_report, "origin error: {}", msg))
                         )
                     );
@@ -552,6 +556,7 @@ where
         let subs = self.subs.clone();
         let region_op = self.region_operator.clone();
         let region = batch.region_id;
+        let id = batch.pitr_id;
         let from_idx = batch.cmds.first().map(|c| c.index).unwrap_or(0);
         let (to_idx, term) = batch
             .cmds
@@ -563,7 +568,7 @@ where
             let kvs = Self::record_batch(subs, batch);
             let kvs = match kvs {
                 Err(Error::OutOfQuota { region_id }) => {
-                    region_op.send(ObserveOp::HighMemUsageWarning { region_id }).await
+                    region_op.send(ObserveOp::HighMemUsageWarning { region_id, id }).await
                         .map_err(|err| Error::Other(box_err!("failed to send, are we shutting down? {}", err)))
                         .report_if_err("");
                     return
@@ -859,11 +864,13 @@ where
     /// unload a task from memory: this would stop observe the changes required
     /// by the task temporarily.
     fn unload_task(&self, task: &str) -> Option<StreamBackupTaskInfo> {
+        let router = self.range_router.clone();
+
+        // for now, we support one concurrent task only.
+        // so simply clear all info would be fine.
         self.observer.ranges.wl().clear();
-        // Remove the ranges first so begin_observe cannot add a pending
-        // subscription for this task after clear has passed its region.
-        let info = self.range_router.unregister_task(task);
-        // Only one task can be active at a time.
+        // Remove ranges before cancelling observations, including pending lookups.
+        let info = router.unregister_task(task);
         self.subs.clear();
         info
     }
@@ -1558,6 +1565,7 @@ pub enum ObserveOp {
     },
     HighMemUsageWarning {
         region_id: u64,
+        id: ObserveId,
     },
 }
 
@@ -1597,6 +1605,7 @@ impl std::fmt::Debug for ObserveOp {
                 .finish(),
             Self::HighMemUsageWarning {
                 region_id: inconsistent_region_id,
+                ..
             } => f
                 .debug_struct("HighMemUsageWarning")
                 .field("inconsistent_region", &inconsistent_region_id)

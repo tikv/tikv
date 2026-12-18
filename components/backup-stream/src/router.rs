@@ -71,6 +71,7 @@ const FLUSH_FAILURE_BECOME_FATAL_THRESHOLD: usize = 30;
 
 #[derive(Clone)]
 pub enum TaskSelector {
+    ByRegistration(uuid::Uuid),
     ByName(String),
     ByKey(Vec<u8>),
     ByRange(Vec<u8>, Vec<u8>),
@@ -86,6 +87,7 @@ impl std::fmt::Debug for TaskSelector {
 impl TaskSelector {
     pub fn reference(&self) -> TaskSelectorRef<'_> {
         match self {
+            TaskSelector::ByRegistration(id) => TaskSelectorRef::ByRegistration(*id),
             TaskSelector::ByName(s) => TaskSelectorRef::ByName(s),
             TaskSelector::ByKey(k) => TaskSelectorRef::ByKey(k),
             TaskSelector::ByRange(s, e) => TaskSelectorRef::ByRange(s, e),
@@ -96,6 +98,7 @@ impl TaskSelector {
 
 #[derive(Clone, Copy)]
 pub enum TaskSelectorRef<'a> {
+    ByRegistration(uuid::Uuid),
     ByName(&'a str),
     ByKey(&'a [u8]),
     ByRange(&'a [u8], &'a [u8]),
@@ -105,6 +108,7 @@ pub enum TaskSelectorRef<'a> {
 impl std::fmt::Debug for TaskSelectorRef<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::ByRegistration(id) => f.debug_tuple("ByRegistration").field(id).finish(),
             Self::ByName(name) => f.debug_tuple("ByName").field(name).finish(),
             Self::ByKey(key) => f
                 .debug_tuple("ByKey")
@@ -124,9 +128,11 @@ impl TaskSelectorRef<'_> {
     fn matches<'c, 'd>(
         self,
         task_name: &str,
+        registration: uuid::Uuid,
         mut task_range: impl Iterator<Item = (&'c [u8], &'d [u8])>,
     ) -> bool {
         match self {
+            TaskSelectorRef::ByRegistration(id) => registration == id,
             TaskSelectorRef::ByName(name) => task_name == name,
             TaskSelectorRef::ByKey(k) => task_range.any(|(s, e)| utils::is_in_range(k, (s, e))),
             TaskSelectorRef::ByRange(x1, y1) => {
@@ -655,6 +661,7 @@ impl RouterInner {
                 let (name, info) = entry.pair();
                 selector.matches(
                     name.as_str(),
+                    info.registration,
                     info.ranges
                         .iter()
                         .map(|(s, e)| (s.as_slice(), e.as_slice())),
@@ -672,6 +679,7 @@ impl RouterInner {
                 let (name, info) = entry.pair();
                 selector.matches(
                     name.as_str(),
+                    info.registration,
                     info.ranges
                         .iter()
                         .map(|(s, e)| (s.as_slice(), e.as_slice())),
@@ -957,6 +965,7 @@ impl TempFileKey {
 /// It writes the key value pair changes from raft store to local temp files and
 /// flushes it to the external storage.
 pub struct StreamTaskHandler {
+    pub(crate) registration: uuid::Uuid,
     pub(crate) task: StreamTask,
     /// support external storage. eg local/s3.
     pub(crate) storage: Arc<dyn ExternalStorage>,
@@ -1046,6 +1055,7 @@ impl StreamTaskHandler {
         let storage = Arc::from(create_storage(task.info.get_storage(), backend_config)?);
         let start_ts = task.info.get_start_ts();
         Ok(Self {
+            registration: uuid::Uuid::new_v4(),
             task,
             storage,
             ranges,
@@ -1078,6 +1088,7 @@ impl StreamTaskHandler {
     ) -> Result<Self> {
         let start_ts = task.info.get_start_ts();
         Ok(Self {
+            registration: uuid::Uuid::new_v4(),
             task,
             storage: external_storage,
             ranges,
@@ -2791,10 +2802,11 @@ mod tests {
         ];
 
         fn run(c: Case<'static>) {
+            let id = uuid::Uuid::nil();
             assert!(
                 c.tasks
                     .iter()
-                    .filter(|(name, range)| c.selector.matches(name, range.iter().copied()))
+                    .filter(|(name, range)| c.selector.matches(name, id, range.iter().copied()))
                     .map(|(name, _)| name)
                     .collect::<Vec<_>>()
                     == c.selected.iter().collect::<Vec<_>>(),

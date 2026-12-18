@@ -17,7 +17,7 @@ use tikv_util::{
 };
 use txn_types::TimeStamp;
 
-use crate::{debug, metrics::TRACK_REGION, router::Router, utils};
+use crate::{debug, metrics::TRACK_REGION, utils};
 
 /// A utility to tracing the regions being subscribed.
 #[derive(Clone)]
@@ -42,23 +42,20 @@ impl std::fmt::Debug for SubscriptionTracer {
 /// [`TwoPhaseResolver`] struct, states there are sub-states of the `RUNNING`
 /// stage here.
 pub enum SubscribeState {
-    // NOTE: shall we add `SubscriptionHandle` here?
-    // (So we can check this when calling `remove_if`.)
-    Pending(Region),
+    Pending(Region, ObserveId),
     Running(ActiveSubscription),
 }
 
 impl SubscribeState {
-    /// check whether the current state is pending.
-    fn is_pending(&self) -> bool {
-        matches!(self, SubscribeState::Pending(_))
+    fn pending_for(&self, id: ObserveId) -> bool {
+        matches!(self, SubscribeState::Pending(_, current) if *current == id)
     }
 }
 
 impl std::fmt::Debug for SubscribeState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Pending(arg0) => f
+            Self::Pending(arg0, _) => f
                 .debug_tuple("Pending")
                 .field(&utils::debug_region(arg0))
                 .finish(),
@@ -182,7 +179,10 @@ impl SubscriptionTracer {
         });
     }
 
-    /// Mark a region as pending while we look up its task's checkpoint.
+    /// Add a pending region into the tracker.
+    /// A `PENDING` region is a region we are going to start subscribe however
+    /// there are still tiny impure things need to do. (e.g. getting the
+    /// checkpoint of this region.)
     ///
     /// A typical state machine of a region:
     ///
@@ -194,40 +194,51 @@ impl SubscriptionTracer {
     ///    ^                                |                       |
     ///    +-------------[Stop]-------------+--------[Stop]---------+
     /// ```
-    pub fn begin_observe(&self, region: &Region, router: &Router) -> Option<String> {
-        // Hold the entry lock so unload_task cannot clear this region between
-        // matching a task and inserting Pending.
+    ///
+    /// This state is a placeholder for those regions: once they failed in the
+    /// impure operations, this would be the evidence proofing they were here.
+    pub fn add_pending_region(&self, region: &Region, id: ObserveId) -> bool {
         let Entry::Vacant(entry) = self.0.entry(region.id) else {
-            return None;
+            return false;
         };
-        let task = router.find_task_by_range(&region.start_key, &region.end_key)?;
-        entry.insert(SubscribeState::Pending(region.clone()));
-        Some(task)
+        entry.insert(SubscribeState::Pending(region.clone(), id));
+        true
     }
 
-    /// The manager processes one operation at a time, but unload_task can
-    /// clear Pending during the checkpoint lookup. Only promote the entry
-    /// that survived the lookup, even if the task has already resumed.
+    pub fn is_pending(&self, region_id: u64, id: ObserveId) -> bool {
+        self.0.get(&region_id).is_some_and(|s| s.pending_for(id))
+    }
+
+    pub fn take_pending(&self, region_id: u64, id: ObserveId) -> Option<Region> {
+        let (_, state) = self.0.remove_if(&region_id, |_, sub| sub.pending_for(id))?;
+        match state {
+            SubscribeState::Pending(region, _) => Some(region),
+            SubscribeState::Running(_) => unreachable!(),
+        }
+    }
+
+    // Register a region as tracing.
+    // The `start_ts` is used to tracking the progress of initial scanning.
+    // Note: the `None` case of `start_ts` is for testing / refresh region status
+    // when split / merge, maybe we'd better provide some special API for those
+    // cases and remove the `Option`?
     pub fn activate_region(
         &self,
         region: &Region,
         handle: ObserveHandle,
         start_ts: Option<TimeStamp>,
     ) -> bool {
-        let Some(mut state) = self.0.get_mut(&region.id) else {
+        // Unload can clear the reservation while the checkpoint lookup is in flight.
+        let Some(mut entry) = self.0.get_mut(&region.id) else {
             return false;
         };
-        if !state.is_pending() {
+        if !entry.pending_for(handle.id) {
             return false;
         }
         info!("start listen stream from store"; "observer" => ?handle, utils::slog_region(region));
-        *state = SubscribeState::Running(ActiveSubscription::new(
-            region.clone(),
-            handle,
-            start_ts,
-            self.1.clone(),
-        ));
         TRACK_REGION.inc();
+        let sub = ActiveSubscription::new(region.clone(), handle, start_ts, self.1.clone());
+        *entry = SubscribeState::Running(sub);
         true
     }
 
@@ -238,8 +249,7 @@ impl SubscriptionTracer {
         handle: ObserveHandle,
         start_ts: Option<TimeStamp>,
     ) {
-        self.0
-            .insert(region.id, SubscribeState::Pending(region.clone()));
+        assert!(self.add_pending_region(region, handle.id));
         assert!(self.activate_region(region, handle, start_ts));
     }
 
@@ -268,31 +278,26 @@ impl SubscriptionTracer {
                     }
                     contains.then(|| ResolveResult::resolve(sub, min_ts))
                 }
-                SubscribeState::Pending(r) => {warn!("pending region, skip resolving"; utils::slog_region(r)); None},
+                SubscribeState::Pending(..) => None,
             }
             })
             .collect()
     }
 
-    pub fn set_pending_if(
-        &self,
-        region: &Region,
-        if_cond: impl FnOnce(&ActiveSubscription, &Region) -> bool,
-    ) -> bool {
-        let region_id = region.get_id();
+    pub fn set_pending_if(&self, region_id: u64, id: ObserveId) -> bool {
         let remove_result = self.0.entry(region_id);
         match remove_result {
             Entry::Vacant(_) => false,
             Entry::Occupied(mut o) => match o.get_mut() {
-                SubscribeState::Pending(_) => true,
+                SubscribeState::Pending(..) => false,
                 SubscribeState::Running(s) => {
-                    if if_cond(s, region) {
+                    if s.handle.id == id {
                         let r = s.meta.clone();
                         TRACK_REGION.dec();
                         s.stop();
                         info!("Inactivating subscription."; "observer" => ?s, "region_id"=> %region_id);
 
-                        *o.get_mut() = SubscribeState::Pending(r);
+                        *o.get_mut() = SubscribeState::Pending(r, id);
                         return true;
                     }
                     false
@@ -314,7 +319,7 @@ impl SubscriptionTracer {
         match remove_result {
             Entry::Vacant(_) => false,
             Entry::Occupied(mut o) => match o.get_mut() {
-                SubscribeState::Pending(r) => {
+                SubscribeState::Pending(r, _) => {
                     info!("remove pending subscription"; "region_id"=> %region_id, utils::slog_region(r));
 
                     o.remove();
@@ -368,7 +373,7 @@ impl SubscriptionTracer {
         let sub = self.0.get_mut(&region_id);
         match sub {
             Some(mut s) => match s.value_mut() {
-                SubscribeState::Pending(_) => false,
+                SubscribeState::Pending(..) => false,
                 SubscribeState::Running(s) => s.is_observing(),
             },
             None => false,
@@ -422,7 +427,7 @@ struct ActiveSubscriptionRef<'a>(DashRefMut<'a, u64, SubscribeState>);
 impl<'a> ActiveSubscriptionRef<'a> {
     fn try_from_dash(mut d: DashRefMut<'a, u64, SubscribeState>) -> Option<Self> {
         match d.value_mut() {
-            SubscribeState::Pending(_) => None,
+            SubscribeState::Pending(..) => None,
             SubscribeState::Running(_) => Some(Self(d)),
         }
     }
@@ -431,14 +436,14 @@ impl<'a> ActiveSubscriptionRef<'a> {
         match self.0.value() {
             // Panic Safety: the constructor would prevent us from creating pending subscription
             // ref.
-            SubscribeState::Pending(_) => unreachable!(),
+            SubscribeState::Pending(..) => unreachable!(),
             SubscribeState::Running(s) => s,
         }
     }
 
     fn sub_mut(&mut self) -> &mut ActiveSubscription {
         match self.0.value_mut() {
-            SubscribeState::Pending(_) => unreachable!(),
+            SubscribeState::Pending(..) => unreachable!(),
             SubscribeState::Running(s) => s,
         }
     }
