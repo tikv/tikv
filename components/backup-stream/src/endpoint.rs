@@ -850,13 +850,13 @@ where
     /// unload a task from memory: this would stop observe the changes required
     /// by the task temporarily.
     fn unload_task(&self, task: &str) -> Option<StreamBackupTaskInfo> {
-        let router = self.range_router.clone();
-
-        // for now, we support one concurrent task only.
-        // so simply clear all info would be fine.
         self.observer.ranges.wl().clear();
+        // Remove the ranges first so begin_observe cannot add a pending
+        // subscription for this task after clear has passed its region.
+        let info = self.range_router.unregister_task(task);
+        // Only one task can be active at a time.
         self.subs.clear();
-        router.unregister_task(task)
+        info
     }
 
     /// Obtain the current `min_ts` and `pd_tso` from PD.
