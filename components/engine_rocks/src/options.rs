@@ -74,8 +74,7 @@ fn build_read_opts(iter_opts: engine_traits::IterOptions) -> RawReadOptions {
     } else if iter_opts.prefix_same_as_start() {
         opts.set_prefix_same_as_start(true);
     }
-    // TODO: enable it.
-    opts.set_adaptive_readahead(false);
+    opts.set_adaptive_readahead(iter_opts.adaptive_readahead());
 
     if iter_opts.hint_min_ts().is_some() || iter_opts.hint_max_ts().is_some() {
         opts.set_table_filter(TsFilter::new(
