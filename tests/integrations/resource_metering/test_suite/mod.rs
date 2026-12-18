@@ -3,7 +3,11 @@
 mod mock_pubsub;
 mod mock_receiver_server;
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, MutexGuard},
+    time::Duration,
+};
 
 use crossbeam::channel::{Receiver, Sender, unbounded};
 use futures::{FutureExt, channel::oneshot, select};
@@ -46,10 +50,12 @@ pub struct TestSuite {
 
     _dir: TempDir,
     stop_workers: Option<Box<dyn FnOnce()>>,
+    _test_lock: MutexGuard<'static, ()>,
 }
 
 impl TestSuite {
     pub fn new(cfg: resource_metering::Config) -> Self {
+        let _test_lock = super::lock_resource_metering_test();
         let (mut tikv_cfg, dir) = TikvConfig::with_tmp().unwrap();
         tikv_cfg.resource_metering = cfg.clone();
         let cfg_controller = ConfigController::new(tikv_cfg);
@@ -120,6 +126,7 @@ impl TestSuite {
                 reporter_worker.stop_worker();
                 recorder_worker.stop_worker();
             })),
+            _test_lock,
         }
     }
 
