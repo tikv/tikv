@@ -67,6 +67,27 @@ pub fn prewrite_with_generation<S: Snapshot>(
 ) -> Result<(TimeStamp, OldValue)> {
     let mut mutation =
         PrewriteMutation::from_mutation(mutation, secondary_keys, pessimistic_action, txn_props)?;
+    if mutation.is_shared_lock {
+        if generation > 0 {
+            return Err(ErrorInner::Other(box_err!(
+                "shared lock prewrite does not support non-zero generation, generation: {}",
+                generation
+            ))
+            .into());
+        }
+        if matches!(txn_props.commit_kind, CommitKind::OnePc(_)) {
+            return Err(ErrorInner::Other(box_err!(
+                "shared lock prewrite is incompatible with one-phase commit"
+            ))
+            .into());
+        }
+        if matches!(txn_props.commit_kind, CommitKind::Async(_)) || secondary_keys.is_some() {
+            return Err(ErrorInner::Other(box_err!(
+                "shared lock prewrite cannot use async-commit, falling back to 2PC"
+            ))
+            .into());
+        }
+    }
 
     // Update max_ts for Insert operation to guarantee linearizability and snapshot
     // isolation
@@ -96,11 +117,17 @@ pub fn prewrite_with_generation<S: Snapshot>(
     let (shared_locks, lock_status) = match reader.load_lock(&mutation.key)? {
         Some(lock_or_shared) => match lock_or_shared {
             Either::Left(lock) => {
-                if mutation.is_shared_lock {
-                    // Shared lock prewrite on existing exclusive lock
-                    return Err(ErrorInner::KeyIsLocked(
-                        lock.into_lock_info(mutation.key.to_raw()?),
-                    )
+                if mutation.is_shared_lock
+                    && lock.ts == reader.start_ts
+                    && (lock.primary != txn_props.primary
+                        || !(lock.is_pessimistic_lock()
+                            || (lock.lock_type == LockType::Lock && !lock.for_update_ts.is_zero())))
+                {
+                    return Err(ErrorInner::PessimisticLockNotFound {
+                        start_ts: reader.start_ts,
+                        key: mutation.key.to_raw()?,
+                        reason: PessimisticLockNotFoundReason::LockTsMismatch,
+                    }
                     .into());
                 }
                 let lock_status = mutation.check_lock(
@@ -113,65 +140,58 @@ pub fn prewrite_with_generation<S: Snapshot>(
             }
             Either::Right(mut shared_locks) => {
                 // Check if our transaction has a lock in the shared locks
-                if shared_locks.contains_start_ts(reader.start_ts) {
-                    // Our transaction has a lock in the shared locks
-                    if !mutation.is_shared_lock {
-                        // Wrong mutation type for shared lock prewrite
-                        return Err(ErrorInner::Other(box_err!(
-                            "use Op::SharedLock to prewrite on a shared lock"
-                        ))
-                        .into());
-                    }
-                    // Remove our lock and proceed
-                    match shared_locks.get_lock(&reader.start_ts)? {
-                        Some(lock) => {
-                            let lock_status = mutation.check_lock(
-                                lock.clone(),
-                                pessimistic_action,
-                                expected_for_update_ts,
-                                generation,
-                            )?;
-                            (Some(shared_locks), lock_status)
+                match shared_locks.get_lock(&reader.start_ts)? {
+                    Some(lock) => {
+                        if !mutation.is_shared_lock {
+                            // Wrong mutation type for shared lock prewrite
+                            return Err(ErrorInner::Other(box_err!(
+                                "use Op::SharedLock to prewrite on a shared lock"
+                            ))
+                            .into());
                         }
-                        None => {
-                            // Should not happen since we checked contains_start_ts
+                        if lock.primary != txn_props.primary
+                            || (!lock.is_pessimistic_lock() && lock.lock_type != LockType::Lock)
+                        {
                             return Err(ErrorInner::PessimisticLockNotFound {
                                 start_ts: reader.start_ts,
-                                key: mutation.key.into_raw()?,
+                                key: mutation.key.to_raw()?,
+                                reason: PessimisticLockNotFoundReason::LockTsMismatch,
+                            }
+                            .into());
+                        }
+                        let lock_status = mutation.check_lock(
+                            lock.clone(),
+                            pessimistic_action,
+                            expected_for_update_ts,
+                            generation,
+                        )?;
+                        (Some(shared_locks), lock_status)
+                    }
+                    None => {
+                        if mutation.is_shared_lock {
+                            return Err(ErrorInner::PessimisticLockNotFound {
+                                start_ts: reader.start_ts,
+                                key: mutation.key.to_raw()?,
                                 reason: PessimisticLockNotFoundReason::LockMissingAmendFail,
                             }
                             .into());
                         }
+                        let lock_info = shared_locks.into_lock_info(mutation.key.to_raw()?);
+                        return Err(ErrorInner::KeyIsLocked(lock_info).into());
                     }
-                } else {
-                    // Our transaction doesn't have a lock in the shared locks
-                    if mutation.is_shared_lock {
-                        // Trying to prewrite shared lock but no pessimistic lock to upgrade
-                        return Err(ErrorInner::PessimisticLockNotFound {
-                            start_ts: reader.start_ts,
-                            key: mutation.key.into_raw()?,
-                            reason: PessimisticLockNotFoundReason::LockMissingAmendFail,
-                        }
-                        .into());
-                    }
-                    // Non-shared prewrite blocked by existing shared locks
-                    let lock_info = shared_locks.into_lock_info(mutation.key.to_raw()?);
-                    return Err(ErrorInner::KeyIsLocked(lock_info).into());
                 }
             }
         },
         None if matches!(pessimistic_action, DoPessimisticCheck) => {
             if mutation.is_shared_lock {
-                // Shared lock prewrite must have an existing shared pessimistic lock
                 return Err(ErrorInner::PessimisticLockNotFound {
                     start_ts: reader.start_ts,
-                    key: mutation.key.into_raw()?,
+                    key: mutation.key.to_raw()?,
                     reason: PessimisticLockNotFoundReason::LockMissingAmendFail,
                 }
                 .into());
             }
-            // pipelined DML can't go into this. Otherwise, assertions may need to be
-            // skipped for non-first flushes.
+            // Pipelined DML cannot enter the amend path.
             assert_eq!(generation, 0);
             amend_pessimistic_lock(&mut mutation, reader)?;
             lock_amended = true;
@@ -394,6 +414,13 @@ impl<'a> PrewriteMutation<'a> {
 
         let should_not_exist = mutation.should_not_exists();
         let is_shared_lock = matches!(mutation, Mutation::SharedLock(..));
+        if is_shared_lock
+            && (!txn_props.is_pessimistic() || !matches!(pessimistic_action, DoPessimisticCheck))
+        {
+            return Err(box_err!(
+                "shared prewrite requires a pessimistic shared-lock check"
+            ));
+        }
         let mutation_type = mutation.mutation_type();
         let lock_type = LockType::from_mutation(&mutation);
         let assertion = mutation.get_assertion();
@@ -727,38 +754,11 @@ impl<'a> PrewriteMutation<'a> {
 
         // safety check for shared lock.
         if let Some(mut shared) = shared_locks {
-            if generation > 0 {
-                return Err(ErrorInner::Other(box_err!(
-                    "shared lock prewrite does not support non-zero generation, generation: {}",
-                    generation
-                ))
-                .into());
-            }
-            if try_one_pc {
-                return Err(ErrorInner::Other(box_err!(
-                    "shared lock prewrite is incompatible with one-phase commit"
-                ))
-                .into());
-            }
-            if lock.use_async_commit {
-                return Err(ErrorInner::Other(box_err!(
-                    "shared lock prewrite cannot use async-commit, falling back to 2PC"
-                ))
-                .into());
-            }
-
+            debug_assert_eq!(generation, 0);
+            debug_assert!(!try_one_pc);
+            debug_assert!(!lock.use_async_commit);
+            debug_assert_eq!(lock.lock_type, LockType::Lock);
             shared.update_lock(lock)?;
-            #[cfg(debug_assertions)]
-            {
-                let sub_lock_type = shared
-                    .get_lock(&self.txn_props.start_ts)?
-                    .map(|l| l.lock_type);
-                debug_assert!(
-                    matches!(sub_lock_type, Some(LockType::Lock)),
-                    "shared lock sub lock stored as {:?}",
-                    sub_lock_type
-                );
-            }
             txn.put_shared_locks(self.key, &shared, false);
         } else if try_one_pc {
             txn.put_locks_for_1pc(self.key, lock, lock_status.has_pessimistic_lock());
@@ -2986,6 +2986,162 @@ pub mod tests {
         }
     }
 
+    #[cfg(test)]
+    fn prewrite_shared_member(
+        engine: &mut RocksEngine,
+        key: &[u8],
+        primary: &[u8],
+        start: u64,
+    ) -> Result<()> {
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let mut reader = SnapshotReader::new(start.into(), snapshot, true);
+        let cm = ConcurrencyManager::new_for_test(100.into());
+        let mut txn = MvccTxn::new(start.into(), cm);
+        let props = shared_pessimistic_props(primary, start.into(), 100.into(), 2000);
+        prewrite(
+            &mut txn,
+            &mut reader,
+            &props,
+            Mutation::make_shared_lock(Key::from_raw(key)),
+            &None,
+            DoPessimisticCheck,
+            None,
+        )?;
+        write(engine, &Context::default(), txn.into_modifies());
+        Ok(())
+    }
+
+    #[test]
+    fn test_shared_prewrite_with_commit_history() {
+        let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
+        let key = b"shared-history";
+        must_prewrite_put(&mut engine, key, b"initial", key, 1);
+        must_commit(&mut engine, key, 1, 2);
+        prepare_shared_pessimistic_lock(&mut engine, key, key, 10.into(), 10.into());
+        // T20 joins T10, prepares and commits. T10's own S remains throughout.
+        crate::storage::txn::actions::acquire_pessimistic_lock::tests::must_acquire_shared_pessimistic_lock(
+            &mut engine, key, key, 20, 20, 2000,
+        );
+        prewrite_shared_member(&mut engine, key, key, 20).unwrap();
+        must_commit(&mut engine, key, 20, 30);
+        prewrite_shared_member(&mut engine, key, key, 10).unwrap();
+        // A repeated prepare must retain its idempotent result despite Lock@30.
+        prewrite_shared_member(&mut engine, key, key, 10).unwrap();
+        let mut shared = must_load_shared_lock(&mut engine, key);
+        assert_eq!(shared.len(), 1);
+        assert_eq!(
+            shared.get_lock(&10.into()).unwrap().unwrap().lock_type,
+            LockType::Lock
+        );
+        must_commit(&mut engine, key, 10, 40);
+
+        // A live shared member acquired after a prior Put also prewrites cleanly.
+        let key2 = b"pre-read-write";
+        must_prewrite_put(&mut engine, key2, b"changed-before-read", key2, 20);
+        must_commit(&mut engine, key2, 20, 30);
+        prepare_shared_pessimistic_lock(&mut engine, key2, key2, 10.into(), 100.into());
+        prewrite_shared_member(&mut engine, key2, key2, 10).unwrap();
+    }
+
+    #[test]
+    fn test_shared_prewrite_requires_matching_own_lock() {
+        let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
+
+        // 1. Missing own member (unlocked or foreign S), with and without history.
+        for (key, has_history) in [
+            (b"missing-no-history".as_slice(), false),
+            (b"missing-with-history".as_slice(), true),
+        ] {
+            if has_history {
+                must_prewrite_lock(&mut engine, key, key, 20);
+                must_commit(&mut engine, key, 20, 30);
+            }
+            for step in 0..2 {
+                assert!(matches!(
+                    prewrite_shared_member(&mut engine, key, b"primary", 10),
+                    Err(Error(box ErrorInner::PessimisticLockNotFound {
+                        reason: PessimisticLockNotFoundReason::LockMissingAmendFail,
+                        ..
+                    }))
+                ));
+                if step == 0 {
+                    must_unlocked(&mut engine, key);
+                    prepare_shared_pessimistic_lock(&mut engine, key, key, 40.into(), 40.into());
+                } else {
+                    let shared = must_load_shared_lock(&mut engine, key);
+                    assert_eq!(shared.len(), 1);
+                    assert!(shared.contains_start_ts(40.into()));
+                }
+            }
+        }
+
+        // 2. Foreign draining (shrink-only) shared wrapper.
+        let draining = b"draining-primary";
+        prepare_shared_pessimistic_lock(&mut engine, draining, draining, 20.into(), 30.into());
+        let mut holders = must_load_shared_lock(&mut engine, draining);
+        holders.set_shrink_only();
+        let mut txn = MvccTxn::new(20.into(), ConcurrencyManager::new_for_test(30.into()));
+        txn.put_shared_locks(Key::from_raw(draining), &holders, false);
+        write(&engine, &Context::default(), txn.into_modifies());
+        assert!(matches!(
+            prewrite_shared_member(&mut engine, draining, draining, 10),
+            Err(Error(box ErrorInner::PessimisticLockNotFound { .. }))
+        ));
+        assert_eq!(
+            must_load_shared_lock(&mut engine, draining).to_bytes(),
+            holders.to_bytes()
+        );
+        prewrite_shared_member(&mut engine, draining, draining, 20).unwrap();
+
+        // 3. Foreign exclusive lock (pessimistic or prepared) returns
+        //    PessimisticLockNotFound.
+        for (key, prepared) in [
+            (b"foreign-pessimistic-x".as_slice(), false),
+            (b"foreign-prepared-x".as_slice(), true),
+        ] {
+            if prepared {
+                must_prewrite_lock(&mut engine, key, key, 20);
+            } else {
+                crate::storage::txn::actions::acquire_pessimistic_lock::tests::must_succeed(
+                    &mut engine,
+                    key,
+                    key,
+                    20,
+                    20,
+                );
+            }
+            assert!(matches!(
+                prewrite_shared_member(&mut engine, key, key, 10),
+                Err(Error(box ErrorInner::PessimisticLockNotFound { .. }))
+            ));
+            let snapshot = engine.snapshot(Default::default()).unwrap();
+            let mut reader = SnapshotReader::new(10.into(), snapshot, true);
+            let Some(Either::Left(lock)) = reader.load_lock(&Key::from_raw(key)).unwrap() else {
+                panic!("foreign exclusive holder was changed");
+            };
+            assert_eq!(lock.ts, 20.into());
+            assert_eq!(lock.is_pessimistic_lock(), !prepared);
+        }
+
+        // 4. Own optimistic Lock and primary mismatch (pessimistic & prepared).
+        let own_x = b"own-exclusive";
+        must_prewrite_lock(&mut engine, own_x, own_x, 10);
+        assert!(matches!(
+            prewrite_shared_member(&mut engine, own_x, own_x, 10),
+            Err(Error(box ErrorInner::PessimisticLockNotFound {
+                reason: PessimisticLockNotFoundReason::LockTsMismatch,
+                ..
+            }))
+        ));
+        must_locked(&mut engine, own_x, 10);
+
+        let own_s = b"own-shared";
+        prepare_shared_pessimistic_lock(&mut engine, own_s, b"primary", 10.into(), 20.into());
+        assert!(prewrite_shared_member(&mut engine, own_s, b"wrong-primary", 10).is_err());
+        prewrite_shared_member(&mut engine, own_s, b"primary", 10).unwrap();
+        assert!(prewrite_shared_member(&mut engine, own_s, b"wrong-primary", 10).is_err());
+    }
+
     #[test]
     fn test_prewrite_shared_lock_merges_sub_lock() {
         let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
@@ -3031,62 +3187,41 @@ pub mod tests {
     }
 
     #[test]
-    fn test_prewrite_shared_lock_rejects_async_commit_and_one_pc() {
+    fn test_prewrite_shared_lock_rejects_unsupported_modes() {
         let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
-        let key = b"shared-lock-key";
         let pk = b"shared-lock-pk";
         let start_ts = TimeStamp::from(10);
         let for_update_ts = TimeStamp::from(20);
+        let shared_key = b"shared-lock-key";
+        let retained_x_key = b"retained-exclusive-key";
+        prepare_shared_pessimistic_lock(&mut engine, shared_key, pk, start_ts, for_update_ts);
+        must_acquire_pessimistic_lock(&mut engine, retained_x_key, pk, start_ts, for_update_ts);
 
-        prepare_shared_pessimistic_lock(&mut engine, key, pk, start_ts, for_update_ts);
-
-        for commit_kind in [CommitKind::Async(50.into()), CommitKind::OnePc(50.into())] {
-            let snapshot = engine.snapshot(Default::default()).unwrap();
-            let cm = ConcurrencyManager::new_for_test(for_update_ts);
-            let mut txn = MvccTxn::new(start_ts, cm);
-            let mut reader = SnapshotReader::new(start_ts, snapshot, true);
-            let mut props = shared_pessimistic_props(pk, start_ts, for_update_ts, 100);
-            props.commit_kind = commit_kind;
-            prewrite(
-                &mut txn,
-                &mut reader,
-                &props,
-                Mutation::make_shared_lock(Key::from_raw(key)),
-                &Some(vec![b"s".to_vec()]),
-                DoPessimisticCheck,
-                None,
-            )
-            .unwrap_err();
+        for key in [shared_key.as_slice(), retained_x_key.as_slice()] {
+            for (commit_kind, secondaries, generation) in [
+                (CommitKind::Async(50.into()), Some(vec![b"s".to_vec()]), 0),
+                (CommitKind::OnePc(50.into()), None, 0),
+                (CommitKind::TwoPc, None, 1),
+            ] {
+                let snapshot = engine.snapshot(Default::default()).unwrap();
+                let cm = ConcurrencyManager::new_for_test(for_update_ts);
+                let mut txn = MvccTxn::new(start_ts, cm);
+                let mut reader = SnapshotReader::new(start_ts, snapshot, true);
+                let mut props = shared_pessimistic_props(pk, start_ts, for_update_ts, 100);
+                props.commit_kind = commit_kind;
+                prewrite_with_generation(
+                    &mut txn,
+                    &mut reader,
+                    &props,
+                    Mutation::make_shared_lock(Key::from_raw(key)),
+                    &secondaries,
+                    DoPessimisticCheck,
+                    None,
+                    generation,
+                )
+                .unwrap_err();
+            }
         }
-    }
-
-    #[test]
-    fn test_prewrite_shared_lock_rejects_generation() {
-        let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
-        let key = b"shared-lock-key";
-        let pk = b"shared-lock-pk";
-        let start_ts = TimeStamp::from(10);
-        let for_update_ts = TimeStamp::from(20);
-
-        prepare_shared_pessimistic_lock(&mut engine, key, pk, start_ts, for_update_ts);
-
-        let snapshot = engine.snapshot(Default::default()).unwrap();
-        let cm = ConcurrencyManager::new_for_test(for_update_ts);
-        let mut txn = MvccTxn::new(start_ts, cm);
-        let mut reader = SnapshotReader::new(start_ts, snapshot, true);
-
-        let props = shared_pessimistic_props(pk, start_ts, for_update_ts, 100);
-        prewrite_with_generation(
-            &mut txn,
-            &mut reader,
-            &props,
-            Mutation::make_shared_lock(Key::from_raw(key)),
-            &None,
-            DoPessimisticCheck,
-            None,
-            1,
-        )
-        .unwrap_err();
     }
 
     #[test]

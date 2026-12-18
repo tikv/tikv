@@ -22,6 +22,7 @@ use kvproto::{
     },
     tikvpb::TikvClient,
 };
+use raftstore::store::TxnExt;
 use resource_control::ResourceGroupManager;
 use test_raftstore::*;
 use test_raftstore_macro::test_case;
@@ -477,6 +478,194 @@ fn test_scheduler_pool_auto_switch_for_resource_ctl() {
 }
 
 #[test]
+fn test_failed_mixed_write_restores_in_memory_lock() {
+    let ext = Arc::new(TxnExt::default());
+    let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+        .pipelined_pessimistic_lock(true)
+        .in_memory_pessimistic_lock(true)
+        .build_for_txn(ext.clone())
+        .unwrap();
+    let x = Key::from_raw(b"x");
+    acquire_pessimistic_lock(&storage, x.clone(), 10, 20);
+    for (fp, premarked) in [
+        ("rockskv_async_write", false),
+        ("rockskv_write_modifies", false),
+        ("rockskv_write_modifies", true),
+    ] {
+        ext.pessimistic_locks.write().get_mut(&x).unwrap().1 = premarked;
+        let req = new_acquire_pessimistic_lock_command_with_pk_with_shared(
+            vec![
+                (Key::from_raw(b"s"), false, true),
+                (x.clone(), false, false),
+            ],
+            Some(b"x"),
+            10,
+            40,
+            false,
+            false,
+        );
+        let (cb, f) = paired_future_callback();
+        fail::cfg(fp, "return()").unwrap();
+        storage.sched_txn_command(req, cb).unwrap();
+        let result = tikv_util::future::block_on_timeout(f, Duration::from_secs(5));
+        fail::remove(fp);
+        assert!(matches!(
+            result.unwrap().unwrap(),
+            Err(StorageError(box StorageErrorInner::Kv(_)))
+        ));
+        let locks = ext.pessimistic_locks.read();
+        let (lock, deleted) = locks.get(&x).unwrap();
+        assert_eq!(*deleted, premarked);
+        assert_eq!(lock.for_update_ts, 20.into());
+    }
+}
+
+#[test]
+fn test_failed_resolve_lock_preserves_pending_upgrade() {
+    let mgr = MockLockManager::new();
+    let storage = TestStorageBuilderApiV1::new(mgr.clone()).build().unwrap();
+    let acquire = |ts, upgrade| {
+        let mut req = kvrpcpb::PessimisticLockRequest::default();
+        req.set_primary_lock(b"k".to_vec());
+        req.set_start_version(ts);
+        req.set_for_update_ts(ts);
+        req.set_lock_ttl(3000);
+        req.set_wait_timeout(10000);
+        req.set_is_shared_lock_upgrade(upgrade);
+        let op = if upgrade {
+            Op::PessimisticLock
+        } else {
+            Op::SharedPessimisticLock
+        };
+        req.set_mutations(vec![new_mutation(op, b"k", b"")].into());
+        let (tx, rx) = channel();
+        storage
+            .sched_txn_command(req.into(), Box::new(move |r| tx.send(r).unwrap()))
+            .unwrap();
+        rx
+    };
+    let timeout = Duration::from_secs(5);
+    for ts in [10, 20] {
+        acquire(ts, false)
+            .recv_timeout(timeout)
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+    let upgrade = acquire(10, true);
+    let deadline = std::time::Instant::now() + timeout;
+    while mgr.get_all_tokens().is_empty() {
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
+    let resolve = |txns: &[u64]| {
+        let statuses = txns
+            .iter()
+            .copied()
+            .map(|ts| (ts.into(), TimeStamp::zero()))
+            .collect();
+        let (cb, f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                commands::ResolveLockReadPhase::new(statuses, None, Context::default()),
+                cb,
+            )
+            .unwrap();
+        tikv_util::future::block_on_timeout(f, timeout)
+            .unwrap()
+            .unwrap()
+    };
+    fail::cfg("rockskv_write_modifies", "return()").unwrap();
+    // Neither a failed partial release nor a failed deletion may refresh k.
+    let (tx, rx) = channel();
+    fail::cfg_callback("lock_wait_queue_before_refresh", move || {
+        tx.send(()).unwrap()
+    })
+    .unwrap();
+    for txns in [&[20][..], &[10, 20]] {
+        assert!(matches!(
+            resolve(txns),
+            Err(StorageError(box StorageErrorInner::Kv(_)))
+        ));
+    }
+    assert!(matches!(
+        rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+    fail::remove("lock_wait_queue_before_refresh");
+    fail::remove("rockskv_write_modifies");
+    assert!(matches!(
+        upgrade.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+
+    // Only the successful retry may remove and notify the original waiter.
+    resolve(&[10, 20]).unwrap();
+    let err = upgrade.recv_timeout(timeout).unwrap().unwrap_err();
+    assert!(extract_key_error(&err).has_shared_lock_lost());
+}
+
+#[test]
+fn test_shared_pessimistic_locks_report_apply_failure_in_memory() {
+    shared_pessimistic_locks_report_apply_failure(true);
+}
+
+#[test]
+fn test_shared_pessimistic_locks_report_apply_failure_pipelined() {
+    shared_pessimistic_locks_report_apply_failure(false);
+}
+
+fn shared_pessimistic_locks_report_apply_failure(in_memory: bool) {
+    let txn_ext = Arc::new(TxnExt::default());
+    let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+        .pipelined_pessimistic_lock(true)
+        .in_memory_pessimistic_lock(in_memory)
+        .build_for_txn(txn_ext.clone())
+        .unwrap();
+    let key = b"shared-apply";
+    let acquire = |op, start_ts, upgrade, fail_apply| {
+        let mut req = kvrpcpb::PessimisticLockRequest::default();
+        req.set_primary_lock(key.to_vec());
+        req.set_start_version(start_ts);
+        req.set_for_update_ts(start_ts);
+        req.set_lock_ttl(3000);
+        req.set_wait_timeout(1000);
+        req.set_is_shared_lock_upgrade(upgrade);
+        req.set_mutations(vec![new_mutation(op, key, b"")].into());
+
+        let write_failpoint = "rockskv_write_modifies";
+        if fail_apply {
+            fail::cfg(write_failpoint, "return()").unwrap();
+        }
+        let (cb, fut) = paired_future_callback();
+        storage.sched_txn_command(req.into(), cb).unwrap();
+        let result = tikv_util::future::block_on_timeout(fut, Duration::from_secs(5));
+        fail::remove(write_failpoint);
+        result.unwrap().unwrap()
+    };
+
+    let assert_apply_failed = |op, start_ts, upgrade| {
+        assert!(matches!(
+            acquire(op, start_ts, upgrade, true),
+            Err(StorageError(box StorageErrorInner::Kv(_)))
+        ));
+    };
+    // A response at Proposed would hide the injected apply error.
+    assert_apply_failed(Op::SharedPessimisticLock, 10, false);
+    acquire(Op::SharedPessimisticLock, 10, false, false)
+        .unwrap()
+        .unwrap();
+    // A competing X must persist the shrink-only change before reporting a
+    // conflict.
+    assert_apply_failed(Op::PessimisticLock, 20, false);
+    assert_apply_failed(Op::PessimisticLock, 10, true);
+    acquire(Op::PessimisticLock, 10, true, false)
+        .unwrap()
+        .unwrap();
+    assert!(txn_ext.pessimistic_locks.read().is_empty());
+}
+
+#[test]
 fn test_pipelined_pessimistic_lock() {
     let rockskv_async_write_fp = "rockskv_async_write";
     let rockskv_write_modifies_fp = "rockskv_write_modifies";
@@ -661,6 +850,7 @@ fn test_pipelined_pessimistic_lock() {
 fn test_pessimistic_lock_resumable_blocked_twice_impl(canceled_when_resumed: bool) {
     let lock_mgr = MockLockManager::new();
     let storage = TestStorageBuilderApiV1::new(lock_mgr.clone())
+        .pipelined_pessimistic_lock(false)
         .wake_up_delay_duration(100)
         .build()
         .unwrap();
@@ -761,8 +951,15 @@ fn test_pessimistic_lock_resumable_blocked_twice_impl(canceled_when_resumed: boo
     // The key should be unlocked at this time.
     must_have_locks(&storage, 100, b"", b"\xff\xff\xff", &[]);
 
-    // Simulate the transaction at ts=11 retries the pessimistic lock request, and
-    // succeeds.
+    // The exclusive retry must reply before refreshing waiter 12, but keep
+    // the key latch until the refresh finishes.
+    let timeout = Duration::from_secs(5);
+    let (refresh_tx, refresh_rx) = crossbeam::channel::bounded(0);
+    fail::cfg_callback("lock_wait_queue_before_refresh", move || {
+        refresh_tx.send_timeout((), timeout).unwrap();
+        refresh_tx.send_timeout((), timeout).unwrap();
+    })
+    .unwrap();
     let (tx, rx) = channel();
     storage
         .sched_txn_command(
@@ -770,7 +967,29 @@ fn test_pessimistic_lock_resumable_blocked_twice_impl(canceled_when_resumed: boo
             expect_pessimistic_lock_res_callback(tx, empty),
         )
         .unwrap();
-    rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    refresh_rx.recv_timeout(timeout).unwrap();
+    rx.try_recv().unwrap();
+    let (blocked_tx, blocked_rx) = channel();
+    fail::cfg_callback("txn_scheduler_acquire_fail", move || {
+        blocked_tx.send(()).unwrap()
+    })
+    .unwrap();
+    let (cb, f) = paired_future_callback();
+    storage
+        .sched_txn_command(
+            new_acquire_pessimistic_lock_command(vec![(key.clone(), false)], 11, 11, false, false),
+            cb,
+        )
+        .unwrap();
+    blocked_rx.recv_timeout(timeout).unwrap();
+    fail::remove("txn_scheduler_acquire_fail");
+    refresh_rx.recv_timeout(timeout).unwrap();
+    fail::remove("lock_wait_queue_before_refresh");
+    tikv_util::future::block_on_timeout(f, timeout)
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap();
 
     // Remove `pause` in delayed wake up, so that the request of txn 12 can be woken
     // up.
@@ -990,6 +1209,7 @@ fn test_async_apply_prewrite_impl<E: Engine, F: KvFormat>(
                     None,
                     false,
                     0.into(),
+                    false,
                     false,
                     false,
                     false,
@@ -1344,6 +1564,7 @@ fn test_async_apply_prewrite_1pc_impl<E: Engine, F: KvFormat>(
                     None,
                     false,
                     0.into(),
+                    false,
                     false,
                     false,
                     false,

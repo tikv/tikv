@@ -10,7 +10,7 @@ use crate::storage::{
     Error as StorageError, PessimisticLockKeyResult, ProcessResult, Result as StorageResult,
     Snapshot,
     kv::WriteData,
-    lock_manager::{LockManager, WaitTimeout},
+    lock_manager::{LockManager, WaitTimeout, lock_waiting_queue::LockWaitQueues},
     mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, MvccTxn, SnapshotReader},
     txn::{
         Error, ErrorInner, Result, acquire_pessimistic_lock,
@@ -54,6 +54,7 @@ command! {
             check_existence: bool,
             lock_only_if_exists: bool,
             allow_lock_with_conflict: bool,
+            is_shared_lock_upgrade: bool,
         }
         in_heap => {
             primary,
@@ -80,6 +81,17 @@ impl CommandExt for AcquirePessimisticLock {
 
 impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock {
     fn process_write(self, snapshot: S, context: WriteContext<'_, L>) -> Result<WriteResult> {
+        self.process_write_with_queues(snapshot, context, None)
+    }
+}
+
+impl AcquirePessimisticLock {
+    pub(crate) fn process_write_with_queues<S: Snapshot, L: LockManager>(
+        self,
+        snapshot: S,
+        context: WriteContext<'_, L>,
+        lock_wait_queues: Option<&LockWaitQueues<L>>,
+    ) -> Result<WriteResult> {
         if self.allow_lock_with_conflict && self.keys.len() > 1 {
             // Currently multiple keys with `allow_lock_with_conflict` set is not supported.
             return Err(Error::from(ErrorInner::Other(box_err!(
@@ -89,6 +101,14 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock 
         if self.allow_lock_with_conflict && self.keys.iter().any(|(_, _, is_shared)| *is_shared) {
             return Err(Error::from(ErrorInner::Other(box_err!(
                 "shared pessimistic lock with allow_lock_with_conflict set is not allowed"
+            ))));
+        }
+        if self.is_shared_lock_upgrade
+            && (self.allow_lock_with_conflict
+                || self.keys.iter().any(|(_, _, is_shared)| *is_shared))
+        {
+            return Err(Error::from(ErrorInner::Other(box_err!(
+                "shared lock upgrade requires exclusive PessimisticLock mutations and normal wake-up mode"
             ))));
         }
 
@@ -102,10 +122,20 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock 
         let total_keys = keys.len();
         let mut res = PessimisticLockResults::with_capacity(total_keys);
         let mut encountered_locks = vec![];
-        let mut updated_shared_lock_info = None;
+        let mut shrink_error = None;
         let need_old_value = context.extra_op == ExtraOp::ReadOldValue;
         let mut old_values = OldValues::default();
+        let release_upgrade_keys: Vec<Key> = if self.is_shared_lock_upgrade
+            && lock_wait_queues.is_some_and(|queues| queues.has_reservations())
+        {
+            keys.iter().map(|(k, ..)| k.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        let mut non_writing_upgrade_keys = Vec::new();
         for (k, should_not_exist, is_shared_lock) in keys {
+            let blocks_shared_admission = is_shared_lock
+                && lock_wait_queues.is_some_and(|queues| queues.blocks_shared_admission(&k));
             match acquire_pessimistic_lock(
                 &mut txn,
                 &mut reader,
@@ -121,8 +151,13 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock 
                 self.lock_only_if_exists,
                 self.allow_lock_with_conflict,
                 is_shared_lock,
+                self.is_shared_lock_upgrade,
+                blocks_shared_admission,
             ) {
-                Ok((key_res, old_value)) => {
+                Ok((key_res, old_value, key_locked)) => {
+                    if !key_locked && !release_upgrade_keys.is_empty() {
+                        non_writing_upgrade_keys.push(k.clone());
+                    }
                     res.push(key_res);
                     // MutationType is unknown in AcquirePessimisticLock stage.
                     insert_old_value_if_resolved(&mut old_values, k, txn.start_ts, old_value, None);
@@ -141,14 +176,18 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock 
                         is_first_lock: self.is_first_lock,
                         lock_only_if_exists: self.lock_only_if_exists,
                         allow_lock_with_conflict: self.allow_lock_with_conflict,
+                        is_shared_lock_upgrade: self.is_shared_lock_upgrade,
                     };
-                    let lock_info = WriteResultLockInfo::new(
+                    let blocked_by_upgrader =
+                        blocks_shared_admission && !lock_info.get_shared_lock_infos().is_empty();
+                    let mut lock_info = WriteResultLockInfo::new(
                         lock_info,
                         request_parameters,
                         k,
                         should_not_exist,
                         is_shared_lock,
                     );
+                    lock_info.blocked_by_upgrader = blocked_by_upgrader;
                     encountered_locks.push(lock_info);
                     // Do not lock previously succeeded keys.
                     txn.clear();
@@ -157,19 +196,43 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock 
                     break;
                 }
                 Err(MvccError(box MvccErrorInner::NotInShrinkMode(mut shared_locks))) => {
-                    // Clear previous mutations, mark `shared_locks` as shrink-only and write it
-                    // back.
+                    // Clear previous mutations; for waiting requests, mark `shared_locks`
+                    // as shrink-only and write it back. A failed NOWAIT must not close an
+                    // otherwise open wrapper.
                     let locked_raw_key = k.to_raw()?;
-                    shared_locks.set_shrink_only();
+                    debug_assert!(!self.is_shared_lock_upgrade);
                     txn.clear();
-                    txn.put_shared_locks(k, &shared_locks, false);
                     old_values.clear();
                     res.0.clear();
-
-                    updated_shared_lock_info = Some(shared_locks.into_lock_info(locked_raw_key));
+                    if self.wait_timeout.is_some() {
+                        shared_locks.set_shrink_only();
+                        txn.put_shared_locks(k, &shared_locks, false);
+                    }
+                    shrink_error = Some(MvccErrorInner::KeyIsLocked(
+                        shared_locks.into_lock_info(locked_raw_key),
+                    ));
                     break;
                 }
-                Err(e) => return Err(Error::from(e)),
+                Err(e) => {
+                    if let Some(queues) = lock_wait_queues {
+                        for key in &release_upgrade_keys {
+                            queues.release_upgrade_reservation_if_owner(key, start_ts);
+                        }
+                    }
+                    return Err(Error::from(e));
+                }
+            }
+        }
+
+        if let Some(queues) = lock_wait_queues {
+            if !encountered_locks.is_empty() && self.wait_timeout.is_none() {
+                for key in &release_upgrade_keys {
+                    queues.release_upgrade_reservation_if_owner(key, start_ts);
+                }
+            } else if encountered_locks.is_empty() && shrink_error.is_none() {
+                for key in &non_writing_upgrade_keys {
+                    queues.release_upgrade_reservation_if_owner(key, start_ts);
+                }
             }
         }
 
@@ -197,10 +260,8 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock 
         }
         // Return KeyIsLocked when xlock encounters slock and tries to convert it to
         // shrink-only.
-        if let Some(lock_info) = updated_shared_lock_info {
-            res = Err(StorageError::from(Error::from(MvccError::from(
-                MvccErrorInner::KeyIsLocked(lock_info),
-            ))));
+        if let Some(err) = shrink_error {
+            res = Err(StorageError::from(Error::from(MvccError::from(err))));
         }
 
         let rows = if res.is_ok() { total_keys } else { 0 };
@@ -208,6 +269,7 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock 
         record_network_out_bytes(res.as_ref().map_or(0, |v| v.estimate_resp_size()));
         let pr = ProcessResult::PessimisticLockRes { res };
 
+        let response_policy = pessimistic_lock_response_policy(&modifies);
         let to_be_write = make_write_data(modifies, old_values);
 
         Ok(WriteResult {
@@ -219,9 +281,20 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock 
             released_locks: ReleasedLocks::new(),
             new_acquired_locks,
             lock_guards: vec![],
-            response_policy: ResponsePolicy::OnProposed,
+            response_policy,
             known_txn_status: vec![],
         })
+    }
+}
+
+fn pessimistic_lock_response_policy(modifies: &[Modify]) -> ResponsePolicy {
+    if modifies
+        .iter()
+        .all(|m| matches!(m, Modify::PessimisticLock(..)))
+    {
+        ResponsePolicy::OnProposed
+    } else {
+        ResponsePolicy::OnApplied
     }
 }
 
@@ -430,6 +503,43 @@ mod tests {
         );
         engine.write(&ctx, res.to_be_write).unwrap();
 
+        // A NOWAIT exclusive lock on an open shared wrapper must fail without
+        // emitting modifies or flipping the wrapper to shrink-only.
+        let nowait_cmd = AcquirePessimisticLock::new(
+            vec![(Key::from_raw(key), false, false)],
+            pk.to_vec(),
+            9.into(),
+            3000,
+            false,
+            9.into(),
+            None,
+            false,
+            TimeStamp::zero(),
+            false,
+            false,
+            false,
+            false,
+            ctx.clone(),
+        );
+        let nowait_res = nowait_cmd
+            .cmd
+            .process_write(
+                engine.snapshot(Default::default()).unwrap(),
+                WriteContext {
+                    lock_mgr: &MockLockManager::new(),
+                    concurrency_manager: ConcurrencyManager::new_for_test(9.into()),
+                    extra_op: ExtraOp::Noop,
+                    statistics: &mut statistics,
+                    async_apply_prewrite: false,
+                    raw_ext: None,
+                    txn_status_cache: Arc::new(TxnStatusCache::new_for_test()),
+                },
+            )
+            .unwrap();
+        assert!(nowait_res.to_be_write.modifies.is_empty());
+        assert!(nowait_res.pr.get_key_lock_info().unwrap().is_shared_lock());
+        assert!(!must_load_shared_lock(&mut engine, key).is_shrink_only());
+
         // Acquire xlock on the same key, which should persist updated slock and return
         // KeyIsLocked.
         let res = must_process_acquire_pessimistic_cmd(
@@ -527,6 +637,7 @@ mod tests {
             false,
             false,
             true,
+            false,
             ctx,
         );
         let context = WriteContext {
@@ -544,6 +655,162 @@ mod tests {
             Ok(_) => panic!("expected ErrorInner::Other, got Ok"),
         }
         must_unlocked(&mut engine, key);
+    }
+
+    #[test]
+    fn test_invalid_shared_lock_upgrade_combinations_abort() {
+        use crate::storage::mvcc::tests::must_unlocked;
+
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut statistics = Statistics::default();
+        let key_a = b"upgrade-invalid-a";
+        let key_b = b"upgrade-invalid-b";
+        let cases = [
+            (
+                vec![
+                    (Key::from_raw(key_a), false, false),
+                    (Key::from_raw(key_b), false, true),
+                ],
+                false,
+            ),
+            (vec![(Key::from_raw(key_a), false, false)], true),
+        ];
+
+        for (keys, allow_lock_with_conflict) in cases {
+            let snap = engine.snapshot(Default::default()).unwrap();
+            let cmd = AcquirePessimisticLock::new(
+                keys,
+                key_a.to_vec(),
+                5.into(),
+                3000,
+                false,
+                5.into(),
+                Some(WaitTimeout::Default),
+                false,
+                TimeStamp::zero(),
+                false,
+                false,
+                allow_lock_with_conflict,
+                true,
+                kvrpcpb::Context::default(),
+            );
+            let context = WriteContext {
+                lock_mgr: &MockLockManager::new(),
+                concurrency_manager: ConcurrencyManager::new_for_test(5.into()),
+                extra_op: ExtraOp::Noop,
+                statistics: &mut statistics,
+                async_apply_prewrite: false,
+                raw_ext: None,
+                txn_status_cache: Arc::new(TxnStatusCache::new_for_test()),
+            };
+            match cmd.cmd.process_write(snap, context) {
+                Err(Error(box ErrorInner::Other(_))) => {}
+                Err(err) => panic!("expected ErrorInner::Other, got {:?}", err),
+                Ok(_) => panic!("expected ErrorInner::Other, got Ok"),
+            }
+        }
+        must_unlocked(&mut engine, key_a);
+        must_unlocked(&mut engine, key_b);
+    }
+
+    #[test]
+    fn test_sync_upgrade_reservation_release_without_expiry_timer() {
+        use crate::storage::lock_manager::lock_waiting_queue::tests::{
+            expect_write_conflict, install_upgrade_reservation,
+        };
+
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut statistics = Statistics::default();
+        let ctx = kvrpcpb::Context::default();
+        let pk = b"upgrade-sync-pk";
+        let key = b"upgrade-sync-k";
+
+        let res = must_process_acquire_pessimistic_cmd(
+            &mut engine,
+            &mut statistics,
+            ctx.clone(),
+            10,
+            10,
+            pk,
+            key,
+            true,
+        );
+        engine.write(&ctx, res.to_be_write).unwrap();
+
+        let queues = LockWaitQueues::new(MockLockManager::new());
+
+        // Both synchronous SharedLockLost (wrong primary) and non-writing
+        // `lock_only_if_exists` miss must release the reservation and wake the
+        // blocked reader immediately even with the expiry future unpolled.
+        for (primary, lock_only_if_exists) in
+            [(b"wrong-pk".as_slice(), false), (pk.as_slice(), true)]
+        {
+            let (reader, expiries) = install_upgrade_reservation(&queues, key, 10, 20, Some(30));
+            assert_eq!(expiries.len(), 1);
+            assert!(queues.has_reservations());
+
+            let typed = AcquirePessimisticLock::new(
+                vec![(Key::from_raw(key), false, false)],
+                primary.to_vec(),
+                10.into(),
+                3000,
+                false,
+                10.into(),
+                Some(WaitTimeout::Millis(10_000)),
+                lock_only_if_exists,
+                TimeStamp::zero(),
+                false,
+                lock_only_if_exists,
+                false,
+                true,
+                ctx.clone(),
+            );
+            let Command::AcquirePessimisticLock(cmd) = typed.cmd else {
+                unreachable!()
+            };
+            let result = cmd.process_write_with_queues(
+                engine.snapshot(Default::default()).unwrap(),
+                WriteContext {
+                    lock_mgr: &MockLockManager::new(),
+                    concurrency_manager: ConcurrencyManager::new_for_test(10.into()),
+                    extra_op: ExtraOp::Noop,
+                    statistics: &mut statistics,
+                    async_apply_prewrite: false,
+                    raw_ext: None,
+                    txn_status_cache: Arc::new(TxnStatusCache::new_for_test()),
+                },
+                Some(&queues),
+            );
+            if lock_only_if_exists {
+                let write_res = result.unwrap();
+                assert!(write_res.to_be_write.modifies.is_empty());
+                match write_res.pr {
+                    ProcessResult::PessimisticLockRes { res } => {
+                        assert!(matches!(
+                            res.unwrap().0.as_slice(),
+                            [PessimisticLockKeyResult::Value(None)]
+                        ));
+                    }
+                    other => panic!("unexpected process result: {:?}", other),
+                }
+            } else {
+                match result {
+                    Err(Error(box ErrorInner::Mvcc(MvccError(
+                        box MvccErrorInner::SharedLockLost { .. },
+                    )))) => {}
+                    Err(err) => panic!("expected SharedLockLost, got {:?}", err),
+                    Ok(_) => panic!("expected SharedLockLost, got Ok"),
+                }
+            }
+            assert!(!queues.has_reservations());
+            let wakeup = reader
+                .unwrap()
+                .wake_up_rx
+                .try_recv()
+                .expect("blocked reader must wake synchronously without polling expiry timer");
+            expect_write_conflict(&wakeup.unwrap_err().0, 0, 0);
+            drop(expiries);
+        }
     }
 
     fn must_process_acquire_pessimistic_cmd<E: Engine>(
@@ -568,6 +835,7 @@ mod tests {
             Some(WaitTimeout::Default),
             false,
             TimeStamp::zero(),
+            false,
             false,
             false,
             false,

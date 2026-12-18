@@ -74,7 +74,7 @@ use crate::storage::{
         lock_wait_context::LockWaitContextSharedState,
     },
     metrics,
-    mvcc::{ReleasedLock, SnapshotReader},
+    mvcc::{LockWaitUpdate, ReleasedLock, SnapshotReader},
     txn::{ProcessResult, Result, latch, txn_status_cache::TxnStatusCache},
     types::{
         MvccInfo, PessimisticLockParameters, PessimisticLockResults, PrewriteResult,
@@ -244,6 +244,7 @@ impl From<PessimisticLockRequest> for TypedCommand<StorageResult<PessimisticLock
             req.get_check_existence(),
             req.get_lock_only_if_exists(),
             allow_lock_with_conflict,
+            req.get_is_shared_lock_upgrade(),
             req.take_context(),
         )
     }
@@ -459,7 +460,7 @@ pub struct WriteResult {
     pub pr: ProcessResult,
     pub lock_info: Vec<WriteResultLockInfo>,
     pub released_locks: ReleasedLocks,
-    pub new_acquired_locks: Vec<LockInfo>,
+    pub new_acquired_locks: Vec<LockWaitUpdate>,
     pub lock_guards: Vec<KeyHandleGuard>,
     pub response_policy: ResponsePolicy,
     /// The txn status that can be inferred by the successful writing. This will
@@ -478,7 +479,7 @@ impl WriteResult {
         pr: ProcessResult,
         lock_info: Vec<WriteResultLockInfo>,
         released_locks: ReleasedLocks,
-        new_acquired_locks: Vec<LockInfo>,
+        new_acquired_locks: Vec<LockWaitUpdate>,
         lock_guards: Vec<KeyHandleGuard>,
         response_policy: ResponsePolicy,
         known_txn_status: Vec<(TimeStamp, TimeStamp)>,
@@ -508,6 +509,8 @@ pub struct WriteResultLockInfo {
     pub hash_for_latch: u64,
     /// Whether the pending request is trying to acquire a shared lock.
     pub is_shared_lock_request: bool,
+    /// A pending upgrader blocked this shared reader at the MVCC check.
+    pub blocked_by_upgrader: bool,
     /// If a request is woken up after waiting for some lock, and it encounters
     /// another lock again after resuming, this field will carry the token
     /// that was already allocated before.
@@ -538,6 +541,7 @@ impl WriteResultLockInfo {
             parameters,
             hash_for_latch,
             is_shared_lock_request,
+            blocked_by_upgrader: false,
             lock_wait_token: LockWaitToken(None),
             req_states: None,
         }
@@ -568,6 +572,10 @@ impl ReleasedLocks {
 
     pub fn into_iter(self) -> impl Iterator<Item = ReleasedLock> {
         self.0.into_iter()
+    }
+
+    pub(crate) fn extract_if(&mut self, mut predicate: impl FnMut(&Key) -> bool) -> Self {
+        Self(self.0.extract_if(.., |lock| predicate(&lock.key)).collect())
     }
 }
 
@@ -1139,6 +1147,7 @@ pub mod test_util {
             None,
             return_values,
             TimeStamp::zero(),
+            false,
             false,
             false,
             false,
