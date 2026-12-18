@@ -1687,8 +1687,7 @@ impl Decimal {
                     // Once the exponent overflows i64, only its sign affects the result.
                     if exp_bytes
                         .iter()
-                        .skip_while(|&&c| c == b' ' || c == b'\t')
-                        .next()
+                        .find(|&&c| c != b' ' && c != b'\t')
                         == Some(&b'-')
                     {
                         i64::MIN
