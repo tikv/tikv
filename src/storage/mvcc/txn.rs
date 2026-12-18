@@ -3,15 +3,22 @@
 // #[PerformanceCriticalPath]
 use std::fmt;
 
+use collections::HashMap;
 use concurrency_manager::{ConcurrencyManager, KeyHandleGuard};
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use kvproto::kvrpcpb::LockInfo;
+use tikv_util::Either;
 use txn_types::{Key, Lock, PessimisticLock, SharedLocks, TimeStamp, Value};
 
 use super::metrics::{GC_DELETE_VERSIONS_HISTOGRAM, MVCC_VERSIONS_HISTOGRAM};
 use crate::storage::kv::Modify;
 
 pub const MAX_TXN_WRITE_SIZE: usize = 32 * 1024;
+
+// Limit *admission* independently of updates and removal: an existing holder
+// must always be able to renew, prepare, or release its lock.
+const MAX_SHARED_LOCK_HOLDERS: usize = 1024;
+pub(crate) const MAX_SHARED_LOCK_BYTES: usize = 1024 * 1024;
 
 #[derive(Default, Clone, Copy, Debug)]
 pub struct GcInfo {
@@ -62,6 +69,22 @@ impl ReleasedLock {
     }
 }
 
+/// Keep the encoded key until a queue needs the raw key and blocker details.
+#[derive(Clone)]
+pub struct LockWaitUpdate {
+    pub key: Key,
+    pub lock: Either<LockInfo, SharedLocks>,
+}
+
+impl LockWaitUpdate {
+    pub fn is_shared(&self) -> bool {
+        match &self.lock {
+            Either::Left(info) => !info.get_shared_lock_infos().is_empty(),
+            Either::Right(_) => true,
+        }
+    }
+}
+
 /// An abstraction of a locally-transactional MVCC key-value store
 pub struct MvccTxn {
     pub(crate) start_ts: TimeStamp,
@@ -75,7 +98,9 @@ pub struct MvccTxn {
     // exists but updated in this MvccTxn won't be collected. The collected information will be
     // used to update the lock waiting information and redo deadlock detection, if there are some
     // pessimistic lock requests waiting on the keys.
-    pub(crate) new_locks: Vec<LockInfo>,
+    pub(crate) new_locks: Vec<LockWaitUpdate>,
+    // Only the final set of blockers per key may be reported after the write.
+    changed_shared_holders: HashMap<Key, SharedLocks>,
     // `concurrency_manager` is used to set memory locks for prewritten keys.
     // Prewritten locks of async commit transactions should be visible to
     // readers before they are written to the engine.
@@ -98,6 +123,7 @@ impl MvccTxn {
             modifies: vec![],
             locks_for_1pc: vec![],
             new_locks: vec![],
+            changed_shared_holders: HashMap::default(),
             concurrency_manager,
             guards: vec![],
         }
@@ -112,8 +138,36 @@ impl MvccTxn {
         std::mem::take(&mut self.guards)
     }
 
-    pub fn take_new_locks(&mut self) -> Vec<LockInfo> {
-        std::mem::take(&mut self.new_locks)
+    pub fn take_new_locks(&mut self) -> Vec<LockWaitUpdate> {
+        let mut locks = std::mem::take(&mut self.new_locks);
+        locks.extend(
+            self.changed_shared_holders
+                .drain()
+                .map(|(key, shared)| LockWaitUpdate {
+                    key,
+                    lock: Either::Right(shared),
+                }),
+        );
+        locks
+    }
+
+    pub(crate) fn put_remaining_shared_locks(&mut self, key: Key, shared: SharedLocks) {
+        self.put_shared_locks(key.clone(), &shared, false);
+        self.changed_shared_holders.insert(key, shared);
+    }
+
+    pub(crate) fn finish_shared_locks(
+        &mut self,
+        key: Key,
+        shared: SharedLocks,
+        commit_ts: TimeStamp,
+    ) -> Option<ReleasedLock> {
+        if shared.is_empty() {
+            self.unlock_key(key, true, commit_ts)
+        } else {
+            self.put_remaining_shared_locks(key, shared);
+            None
+        }
     }
 
     pub fn write_size(&self) -> usize {
@@ -127,9 +181,12 @@ impl MvccTxn {
     // Write a lock. If the key doesn't have lock before, `is_new` should be set.
     pub(crate) fn put_lock(&mut self, key: Key, lock: &Lock, is_new: bool) {
         if is_new {
-            self.new_locks
-                .push(lock.clone().into_lock_info(key.to_raw().unwrap()));
+            self.new_locks.push(LockWaitUpdate {
+                key: key.clone(),
+                lock: Either::Left(lock.clone().into_lock_info(vec![])),
+            });
         }
+        self.changed_shared_holders.remove(&key);
         let write = Modify::Put(CF_LOCK, key, lock.to_bytes());
         self.write_size += write.size();
         self.modifies.push(write);
@@ -143,17 +200,76 @@ impl MvccTxn {
     // should be set.
     pub(crate) fn put_pessimistic_lock(&mut self, key: Key, lock: PessimisticLock, is_new: bool) {
         if is_new {
-            self.new_locks
-                .push(lock.to_lock().into_lock_info(key.to_raw().unwrap()));
+            self.new_locks.push(LockWaitUpdate {
+                key: key.clone(),
+                lock: Either::Left(lock.to_lock().into_lock_info(vec![])),
+            });
         }
+        self.changed_shared_holders.remove(&key);
         self.modifies.push(Modify::PessimisticLock(key, lock))
     }
 
+    pub(crate) fn insert_shared_lock(
+        &mut self,
+        key: Key,
+        mut shared: SharedLocks,
+        lock: Lock,
+    ) -> super::Result<()> {
+        if shared.len() >= MAX_SHARED_LOCK_HOLDERS {
+            return Err(box_err!(
+                "shared lock holder limit ({}) exceeded",
+                MAX_SHARED_LOCK_HOLDERS
+            ));
+        }
+        let is_new = shared.is_empty();
+        shared.insert_lock(lock)?;
+        let value = shared.to_bytes();
+        if value.len() > MAX_SHARED_LOCK_BYTES {
+            return Err(box_err!(
+                "encoded shared lock exceeds {} bytes",
+                MAX_SHARED_LOCK_BYTES
+            ));
+        }
+        self.put_shared_lock_value(key.clone(), &shared, is_new, value);
+        if !is_new {
+            self.changed_shared_holders.insert(key, shared);
+        }
+        Ok(())
+    }
+
     pub(crate) fn put_shared_locks(&mut self, key: Key, shared_locks: &SharedLocks, is_new: bool) {
+        self.put_shared_lock_value(key, shared_locks, is_new, shared_locks.to_bytes());
+    }
+
+    pub(crate) fn update_shared_locks_checked(
+        &mut self,
+        key: Key,
+        shared_locks: &SharedLocks,
+        check_size: bool,
+    ) -> super::Result<()> {
         let value = shared_locks.to_bytes();
+        if check_size && value.len() > MAX_SHARED_LOCK_BYTES {
+            return Err(box_err!(
+                "encoded shared lock exceeds {} bytes",
+                MAX_SHARED_LOCK_BYTES
+            ));
+        }
+        self.put_shared_lock_value(key, shared_locks, false, value);
+        Ok(())
+    }
+
+    fn put_shared_lock_value(
+        &mut self,
+        key: Key,
+        shared_locks: &SharedLocks,
+        is_new: bool,
+        value: Vec<u8>,
+    ) {
         if is_new {
-            self.new_locks
-                .push(shared_locks.clone().into_lock_info(key.to_raw().unwrap()));
+            self.new_locks.push(LockWaitUpdate {
+                key: key.clone(),
+                lock: Either::Right(shared_locks.clone()),
+            });
         }
         let write = Modify::Put(CF_LOCK, key, value);
         self.write_size += write.size();
@@ -171,6 +287,7 @@ impl MvccTxn {
         commit_ts: TimeStamp,
     ) -> Option<ReleasedLock> {
         let released = ReleasedLock::new(self.start_ts, commit_ts, key.clone(), pessimistic);
+        self.changed_shared_holders.remove(&key);
         let write = Modify::Delete(CF_LOCK, key);
         self.write_size += write.size();
         self.modifies.push(write);
@@ -244,6 +361,7 @@ impl MvccTxn {
         self.write_size = 0;
         self.modifies.clear();
         self.new_locks.clear();
+        self.changed_shared_holders.clear();
         self.locks_for_1pc.clear();
         self.guards.clear();
     }
@@ -1783,6 +1901,52 @@ pub(crate) mod tests {
                 false,
             )
         };
+
+        // A partial release publishes only the final holder set per key, and a
+        // subsequent full unlock clears any pending shared-holder update.
+        {
+            let cm = ConcurrencyManager::new_for_test(100.into());
+            let mut txn = MvccTxn::new(10.into(), cm);
+            let mut holders = SharedLocks::new();
+            holders.insert_lock(make_lock(10, 1000)).unwrap();
+            holders.insert_lock(make_lock(20, 1000)).unwrap();
+            holders.set_shrink_only();
+            txn.put_remaining_shared_locks(key.clone(), holders.clone());
+            holders.remove_lock(&20.into()).unwrap();
+            txn.put_remaining_shared_locks(key.clone(), holders.clone());
+            let states = txn.take_new_locks();
+            assert_eq!(states.len(), 1);
+            assert_eq!(states[0].key, key);
+            assert!(matches!(&states[0].lock, Either::Right(shared) if shared.len() == 1));
+            txn.put_remaining_shared_locks(key.clone(), holders);
+            txn.unlock_key(key.clone(), true, TimeStamp::zero());
+            assert!(txn.take_new_locks().is_empty());
+        }
+
+        {
+            let mut txn = MvccTxn::new(1.into(), ConcurrencyManager::new_for_test(1.into()));
+            let mut holders = SharedLocks::new();
+            for ts in 1..=MAX_SHARED_LOCK_HOLDERS {
+                holders.insert_lock(make_lock(ts as u64, 1000)).unwrap();
+            }
+            let extra = make_lock((MAX_SHARED_LOCK_HOLDERS + 1) as u64, 1000);
+            let err = txn
+                .insert_shared_lock(key.clone(), holders.clone(), extra.clone())
+                .unwrap_err();
+            assert!(err.to_string().contains("holder limit"));
+            assert!(txn.is_empty());
+            holders.remove_lock(&1.into()).unwrap();
+            txn.insert_shared_lock(key.clone(), holders, extra).unwrap();
+
+            let mut large = make_lock(1, 1000);
+            large.primary = vec![0; MAX_SHARED_LOCK_BYTES];
+            txn.clear();
+            let err = txn
+                .insert_shared_lock(key.clone(), SharedLocks::new(), large)
+                .unwrap_err();
+            assert!(err.to_string().contains("exceeds"));
+            assert!(txn.is_empty());
+        }
 
         let make_pessimistic_lock = |ts: u64, ttl: u64| PessimisticLock {
             primary: b"key".to_vec().into_boxed_slice(),

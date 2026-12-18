@@ -67,6 +67,14 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
         self.reader.load_lock(key)
     }
 
+    /// The flag is true when the in-memory table supplied the lock.
+    pub(crate) fn load_lock_with_source(
+        &mut self,
+        key: &Key,
+    ) -> Result<(Option<LockOrSharedLocks>, bool)> {
+        self.reader.load_lock_with_source(key)
+    }
+
     #[inline(always)]
     pub fn key_exist(&mut self, key: &Key, ts: TimeStamp) -> Result<bool> {
         Ok(self
@@ -231,8 +239,12 @@ impl<S: EngineSnapshot> MvccReader<S> {
     }
 
     pub fn load_lock(&mut self, key: &Key) -> Result<Option<LockOrSharedLocks>> {
+        self.load_lock_with_source(key).map(|(lock, _)| lock)
+    }
+
+    fn load_lock_with_source(&mut self, key: &Key) -> Result<(Option<LockOrSharedLocks>, bool)> {
         if let Some(pessimistic_lock) = self.load_in_memory_pessimistic_lock(key)? {
-            return Ok(Some(Either::Left(pessimistic_lock)));
+            return Ok((Some(Either::Left(pessimistic_lock)), true));
         }
 
         if self.scan_mode.is_some() {
@@ -252,7 +264,7 @@ impl<S: EngineSnapshot> MvccReader<S> {
             }
         };
 
-        Ok(res)
+        Ok((res, false))
     }
 
     fn check_term_version_status(&self, locks: &PeerPessimisticLocks) -> Result<()> {
@@ -372,8 +384,9 @@ impl<S: EngineSnapshot> MvccReader<S> {
         let mut memory_iter = memory_locks.into_iter();
         let mut memory_pair = memory_iter.next();
         let mut storage_pair = next_pair_from_storage()?;
+        let mut lock_count = 0;
         let has_remain = loop {
-            let next_key = match (memory_pair.as_ref(), storage_pair.as_ref()) {
+            let mut next_key = match (memory_pair.as_ref(), storage_pair.as_ref()) {
                 (Some((memory_key, _)), Some((storage_key, _))) => {
                     if storage_key <= memory_key {
                         let next_key = storage_pair.take().unwrap();
@@ -400,10 +413,22 @@ impl<S: EngineSnapshot> MvccReader<S> {
             // The same key could exist in both memory and storage when there is ongoing
             // leader transfer, split or merge on this region. In this case, duplicated
             // keys should be ignored.
-            if locks.is_empty() || locks.last().unwrap().0 != next_key.0 {
-                locks.push(next_key);
+            if locks.last().is_some_and(|(key, _)| *key == next_key.0) {
+                continue;
             }
-            if limit > 0 && locks.len() >= limit {
+            match &mut next_key.1 {
+                Either::Left(_) => lock_count += 1,
+                Either::Right(shared) => {
+                    if limit > 0 && shared.len() > limit - lock_count {
+                        shared.truncate_to(limit - lock_count);
+                        locks.push(next_key);
+                        break true;
+                    }
+                    lock_count += shared.len();
+                }
+            }
+            locks.push(next_key);
+            if limit > 0 && lock_count >= limit {
                 break memory_pair.is_some() || storage_pair.is_some() || memory_has_remain;
             }
         };
@@ -1172,6 +1197,8 @@ pub mod tests {
                 false,
                 TimeStamp::zero(),
                 true,
+                false,
+                false,
                 false,
                 false,
                 false,
