@@ -768,7 +768,7 @@ impl<EK: KvEngine, S: StoreHandle> Runner<EK, S> {
             "end_key" => log_wrappers::Value::key(&end_key),
             "policy" => ?policy,
         );
-        CHECK_SPILT_COUNTER.all.inc();
+        CHECK_SPLIT_COUNTER.all.inc();
         if reason != SplitReason::Admin && self.coprocessor.split_validator.is_disabled(region_id) {
             // PD may prohibit automatic splits of affinity Regions. Their size
             // and keys must still be refreshed for PD's merge and split decisions.
@@ -790,7 +790,7 @@ impl<EK: KvEngine, S: StoreHandle> Runner<EK, S> {
                     warn!("failed to refresh disabled region buckets"; "region_id" => region_id, "err" => %e);
                 }
             }
-            CHECK_SPILT_COUNTER.ignore.inc();
+            CHECK_SPLIT_COUNTER.ignore.inc();
             fail::fail_point!("split_check_disabled");
             return;
         }
@@ -951,14 +951,14 @@ impl<EK: KvEngine, S: StoreHandle> Runner<EK, S> {
             };
             self.router
                 .ask_split(region_id, region_epoch, split_keys, source.into());
-            CHECK_SPILT_COUNTER.success.inc();
+            CHECK_SPLIT_COUNTER.success.inc();
         } else {
             debug!(
                 "no need to send, split key not found";
                 "region_id" => region_id,
             );
 
-            CHECK_SPILT_COUNTER.ignore.inc();
+            CHECK_SPLIT_COUNTER.ignore.inc();
         }
     }
 
@@ -1158,7 +1158,7 @@ impl<EK: KvEngine, S: StoreHandle> Runner<EK, S> {
         bucket_ranges: Option<Vec<BucketRange>>,
     ) -> Result<Vec<Vec<u8>>> {
         fail::fail_point!("scan_split_keys");
-        let timer = CHECK_SPILT_HISTOGRAM.start_coarse_timer();
+        let timer = CHECK_SPLIT_HISTOGRAM.start_coarse_timer();
         let mut buckets = Vec::new();
         let mut bucket = Bucket::default();
         let empty_bucket = vec![];
