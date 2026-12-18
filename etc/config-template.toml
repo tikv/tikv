@@ -1061,10 +1061,10 @@
 
 ## Options for "Default" Column Family for `Titan`.
 [rocksdb.defaultcf.titan]
-## Persist per-blob raw sizes in SST properties for range-size statistics.
+## Record raw blob sizes in SSTs for Region size estimates.
 ## Requires restart. Existing SSTs are repaired when rewritten by compaction, which
 ## may read blob values. WAL and BlobIndex encodings remain compatible with old versions.
-# enable-blob-raw-size-properties = false
+# enable-blob-raw-size = false
 
 ## The smallest value to store in blob files. Value smaller than
 ## this threshold will be inlined in base DB.

@@ -704,7 +704,7 @@ mod tests {
         raw::{DBEntryType, TablePropertiesCollector},
     };
 
-    fn check_titan_raw_size_properties(missing_blob: bool) {
+    fn check_titan_raw_size(missing_blob: bool) {
         use rocksdb::{
             ColumnFamilyOptions, CompactOptions, DB, DBBottommostLevelCompaction,
             DBCompressionType, DBOptions, DBStatisticsTickerType as TickerType, FlushOptions,
@@ -723,10 +723,7 @@ mod tests {
                 }
             }
         }
-        let path = Builder::new()
-            .prefix("raw-size-properties")
-            .tempdir()
-            .unwrap();
+        let path = Builder::new().prefix("titan-raw-size").tempdir().unwrap();
         let total_raw_size: u64 = (0..32).map(|i| 4096 + i * 257).sum();
         for enabled in [false, true] {
             if enabled && missing_blob {
@@ -742,7 +739,7 @@ mod tests {
             }
             let mut titan = TitanDBOptions::new();
             titan.set_min_blob_size(32);
-            titan.set_blob_raw_size_properties(enabled);
+            titan.enable_blob_raw_size(enabled);
             titan.set_disable_background_gc(true);
             titan.set_blob_file_compression(DBCompressionType::Zstd);
             titan.set_level_merge(false);
@@ -835,30 +832,9 @@ mod tests {
                         }
                         assert!(blob_sizes.is_empty());
                     }
-                    let plain = properties.get(b"TitanDB.blob_raw_sizes");
-                    let compressed = properties.get(b"TitanDB.blob_raw_sizes.zstd");
-                    if !enabled || missing_blob {
-                        assert!(plain.is_none() && compressed.is_none());
-                    } else {
-                        // Each entry stores a file number, offset and raw size (8 + 8 + 4).
-                        const ENTRY_BYTES: usize = 20;
-                        let entries = match (plain, compressed) {
-                            (Some(bytes), None) => bytes.to_vec(),
-                            (None, Some(bytes)) => {
-                                zstd::bulk::decompress(bytes, 32 * ENTRY_BYTES).unwrap()
-                            }
-                            _ => panic!("expected exactly one Titan raw size property"),
-                        };
-                        assert_eq!(entries.len(), 32 * ENTRY_BYTES);
-                        let mut raw_sizes: Vec<_> = entries
-                            .chunks_exact(ENTRY_BYTES)
-                            .map(|entry| u32::from_le_bytes(entry[16..].try_into().unwrap()))
-                            .collect();
-                        raw_sizes.sort_unstable();
-                        for (i, raw_size) in raw_sizes.into_iter().enumerate() {
-                            assert_eq!(raw_size, 4096 + i as u32 * 257);
-                        }
-                    }
+                    // Raw sizes belong in a separate meta block. Reading table properties
+                    // for a Region estimate should never return the per-blob list.
+                    assert!(properties.get(b"TitanDB.blob_raw_sizes").is_none());
                 }
                 if enabled && missing_blob {
                     // Include key/index overhead, without multiplying the blob lengths.
@@ -879,13 +855,13 @@ mod tests {
     }
 
     #[test]
-    fn test_titan_raw_size_properties_repair_estimates() {
-        check_titan_raw_size_properties(false);
+    fn test_titan_raw_sizes_repair_estimates() {
+        check_titan_raw_size(false);
     }
 
     #[test]
-    fn test_titan_raw_size_properties_missing_blob_uses_compressed_size() {
-        check_titan_raw_size_properties(true);
+    fn test_titan_raw_size_missing_blob_uses_compressed_size() {
+        check_titan_raw_size(true);
     }
 
     #[allow(clippy::many_single_char_names)]
