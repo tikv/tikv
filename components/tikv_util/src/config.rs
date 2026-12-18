@@ -177,6 +177,18 @@ impl Serialize for ReadableSize {
     }
 }
 
+fn is_negative_nonzero_decimal(size: &str) -> bool {
+    let Some(unsigned_size) = size.strip_prefix('-') else {
+        return false;
+    };
+    let mantissa_len = unsigned_size
+        .find(['e', 'E'])
+        .unwrap_or(unsigned_size.len());
+    unsigned_size[..mantissa_len]
+        .chars()
+        .any(|c| c.is_ascii_digit() && c != '0')
+}
+
 // Parses a finite decimal size exactly, returning the truncated byte count or
 // None when the exact value exceeds u64::MAX. This avoids f64 rounding near
 // the u64::MAX boundary.
@@ -218,11 +230,11 @@ fn parse_decimal_size(size: &str, unit: u64) -> Option<u64> {
         },
         None => 0,
     };
-    let mut decimal_exponent = exponent - fractional_digits;
+    let mut decimal_exponent = exponent.saturating_sub(fractional_digits);
 
     while digits.last() == Some(&0) {
         digits.pop();
-        decimal_exponent += 1;
+        decimal_exponent = decimal_exponent.saturating_add(1);
     }
 
     for _ in 0..unit.trailing_zeros() {
@@ -239,11 +251,11 @@ fn parse_decimal_size(size: &str, unit: u64) -> Option<u64> {
 
     while digits.last() == Some(&0) {
         digits.pop();
-        decimal_exponent += 1;
+        decimal_exponent = decimal_exponent.saturating_add(1);
     }
 
     const U64_MAX_DIGITS: &[u8; 20] = b"18446744073709551615";
-    let integer_len = digits.len() as i128 + decimal_exponent;
+    let integer_len = (digits.len() as i128).saturating_add(decimal_exponent);
     if integer_len > U64_MAX_DIGITS.len() as i128 {
         return None;
     }
@@ -322,7 +334,9 @@ impl FromStr for ReadableSize {
         };
 
         match size.parse::<f64>() {
-            Ok(n) if n < 0.0 => Err(format!("size should be positive: {s:?}")),
+            Ok(n) if n < 0.0 || is_negative_nonzero_decimal(size) => {
+                Err(format!("size should be positive: {s:?}"))
+            }
             Ok(n) if !n.is_finite() => Err(format!("size is too large: {s:?}")),
             Ok(_) => parse_decimal_size(size, unit)
                 .map(ReadableSize)
@@ -2184,8 +2198,10 @@ mod tests {
             ("-0", 0),
             ("-0B", 0),
             ("-0.0KB", 0),
+            ("-0e1", 0),
             ("1024B", KIB),
             ("18446744073709551615.0B", u64::MAX),
+            ("18446744073709551614.9999999999999999999B", u64::MAX - 1),
             ("18014398509481983.9990234375KB", u64::MAX),
             // units with binary prefixes
             (" 0.5 PiB", PIB / 2),
@@ -2205,6 +2221,7 @@ mod tests {
             ("8E6B", B * 8000000),
             ("8e7", B * 80000000),
             ("1e-1MB", MIB / 10),
+            ("1.1e-170141183460469231731687303715884105728KB", 0),
             ("1e+1MB", MIB * 10),
             ("0e+10MB", 0),
         ];
@@ -2231,7 +2248,9 @@ mod tests {
             "-5KB",
             "-0.5MB",
             "-1",
+            "-1e-400KB",
             "1e999KB",
+            "18446744073709551615.0000000000000000001B",
             "18446744073709551616.0B",
             "18014398509481984KB",
             "18446744073709551616KiB",
