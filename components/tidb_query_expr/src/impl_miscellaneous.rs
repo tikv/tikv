@@ -10,7 +10,7 @@ use rand::Rng;
 use tidb_query_codegen::rpn_fn;
 use tidb_query_common::Result;
 use tidb_query_datatype::codec::{data_type::*, mysql::RoundMode};
-use uuid::Uuid;
+use uuid::{Uuid, timestamp::UUID_TICKS_BETWEEN_EPOCHS};
 
 const IPV4_LENGTH: usize = 4;
 const IPV6_LENGTH: usize = 16;
@@ -236,15 +236,25 @@ pub fn uuid_timestamp(input: Option<BytesRef>) -> Result<Option<Decimal>> {
         return Ok(None);
     };
     let ts = uuid.unwrap().get_timestamp();
-    let (s, ns) = match ts {
+    // `Timestamp::to_unix` subtracts the epoch offset with wrapping arithmetic,
+    // so a v1 or v6 UUID that encodes a time before the UNIX epoch yields a huge
+    // positive number of seconds. Convert the ticks with the same wrapping
+    // subtraction and read the result as signed, which keeps such timestamps
+    // negative as TiDB does.
+    let (ticks, _) = match ts {
         None => return Ok(None),
-        Some(t) => t.to_unix(),
+        Some(t) => t.to_gregorian(),
     };
+    let unix_ticks = ticks.wrapping_sub(UUID_TICKS_BETWEEN_EPOCHS) as i64;
+    // unix_ticks / 10_000_000 to convert from 100ns ticks to seconds
+    // unix_ticks % 10_000_000 * 100 to convert the remainder to nanoseconds
     // s * 1_000_000 to convert from seconds to microseconds
     // ns / 1_000 to convert from nanoseconds to microseconds
     // shift by -6 to get from microseconds to seconds
     // in the end we return a decimal of seconds since the UNIX epoch.
-    let r = Decimal::from(s * 1_000_000 + ((ns as u64) / 1_000))
+    let s = unix_ticks / 10_000_000;
+    let ns = unix_ticks % 10_000_000 * 100;
+    let r = Decimal::from(s * 1_000_000 + ns / 1_000)
         .shift(-6)
         .round(6, RoundMode::Truncate);
     Ok(Some(*r))
@@ -723,6 +733,21 @@ mod tests {
             (
                 "019b1440-87b7-7380-ab00-ce413e795004",
                 Some(Decimal::from_str("1765571332.023000").unwrap()),
+            ),
+            // v1 and v6 UUIDs one second before the UNIX epoch, and one exactly
+            // at it. They must stay negative (or zero) instead of turning into
+            // roughly 1.8e12 seconds.
+            (
+                "12e8a980-1dd2-11b2-8000-000000000001",
+                Some(Decimal::from_str("-1.000000").unwrap()),
+            ),
+            (
+                "1b21dd21-2e8a-6980-8000-000000000001",
+                Some(Decimal::from_str("-1.000000").unwrap()),
+            ),
+            (
+                "13814000-1dd2-11b2-8000-000000000001",
+                Some(Decimal::from_str("0.000000").unwrap()),
             ),
         ];
 
