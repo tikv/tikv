@@ -194,6 +194,11 @@ Repository-wide metadata and state contracts include:
   resource-group definitions, request metadata, RU accounting
 - Store metadata:
   store id, addresses, labels, advertised endpoints, deployment info
+- Titan range-size statistics:
+  with `enable-blob-raw-size` enabled, Titan stores known lengths in an
+  optional SST meta block. TiKV uses them to build the range index. For
+  missing lengths it counts encoded blob bytes until a rewrite can backfill
+  the length.
 
 Cross-component rule:
 

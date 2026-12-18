@@ -60,6 +60,54 @@ Concrete startup anchors:
 - Read metadata:
   lease/read progress, read-index contexts, local reader delegates
 
+With `rocksdb.defaultcf.titan.enable-blob-raw-size` enabled, TiKV
+uses the original blob value length when building `tikv.range_index`. The
+range index, BlobIndex and WAL encodings stay unchanged.
+
+Titan stores known lengths in the optional `TitanDB.blob_raw_sizes` SST
+meta block. V1 starts with a version byte and a compression byte. Each entry
+uses 20 bytes before compression (8-byte file number, 8-byte offset, 4-byte
+raw length). Titan uses Zstd only when it saves space. The table reader
+keeps the block handle. Reading table properties during GC initialization
+or Region size estimation does not load the list of lengths.
+
+Each input iterator loads the block on its first lookup for a BlobIndex
+retained by compaction. Titan searches the sorted entries by blob address.
+If the length is missing or the format is unknown, Titan checks the GC
+cache and can read the blob to backfill its length.
+Backfill uses the job's I/O priority and keeps at most one reader per builder
+for these reads.
+
+If backfill fails or a recovery flush runs before Titan's metadata opens,
+Titan keeps the BlobIndex and omits the missing length from the meta block.
+TiKV counts the encoded blob length plus key and index bytes. A later
+compaction can retry. Existing SSTs need a rewrite to update their estimates.
+Before downgrading, check the target build. Older RocksDB builds with
+assertions enabled can abort when verifying an SST with this block.
+
+`tikv_engine_titan_blob_raw_size_entries_total{state="known|unknown"}` counts
+valid BlobIndex entries observed while building range properties. Counts are
+reported at collector finish; repeated compactions count entries again, and a
+later build/install failure does not roll them back. This measures construction
+activity, not the current live-data inventory. `unknown` includes the legacy
+callback without a raw-size hint. Counts accumulate locally, with no per-entry
+global metric update. Existing `tikv_engine_blob_gc_flow_bytes` series expose
+GC keys relocated, encoded blob bytes relocated/read, and raw record bytes
+written (key plus value); these are distinct byte measures.
+
+`tikv_engine_titan_blob_raw_size_backfill_reads_total{db="kv"}` counts logical
+blob-read attempts in `ResolveRawSize` during normal flush/compaction. Early
+recovery flush makes no attempts. Its subset
+`tikv_engine_titan_blob_raw_size_backfill_read_failures_total{db="kv"}` counts
+all failed attempts, including NotFound, I/O and corruption errors. Known
+meta block entries and GC size-cache hits do not increment either counter;
+ordinary value reads, level merge and GC relocation reads are also excluded.
+These use Titan tickers exported by the existing engine-statistics reporter,
+so they include attempts even if the output build later fails. The exported
+Prometheus counters accumulate across reporting intervals and reset on process
+restart; `rate()` gives attempt frequency and failures/attempts gives the failure
+ratio over the same interval. Auxiliary read failures still preserve the index.
+
 High-risk contracts:
 
 - `RaftCmdRequest` header validation against region epoch and peer identity
