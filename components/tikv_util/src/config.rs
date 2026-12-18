@@ -177,6 +177,116 @@ impl Serialize for ReadableSize {
     }
 }
 
+fn is_negative_nonzero_decimal(size: &str) -> bool {
+    let Some(unsigned_size) = size.strip_prefix('-') else {
+        return false;
+    };
+    let mantissa_len = unsigned_size
+        .find(['e', 'E'])
+        .unwrap_or(unsigned_size.len());
+    unsigned_size[..mantissa_len]
+        .chars()
+        .any(|c| c.is_ascii_digit() && c != '0')
+}
+
+// Parses a finite decimal size exactly, returning the truncated byte count or
+// None when the exact value exceeds u64::MAX. This avoids f64 rounding near
+// the u64::MAX boundary.
+fn parse_decimal_size(size: &str, unit: u64) -> Option<u64> {
+    let unsigned_size = size
+        .strip_prefix('+')
+        .or_else(|| size.strip_prefix('-'))
+        .unwrap_or(size);
+    let exponent_pos = unsigned_size.find(['e', 'E']);
+    let (mantissa, exponent_str) = match exponent_pos {
+        Some(pos) => (&unsigned_size[..pos], Some(&unsigned_size[pos + 1..])),
+        None => (unsigned_size, None),
+    };
+
+    let mut digits = Vec::new();
+    let mut fractional_digits = 0i128;
+    let mut after_decimal_point = false;
+    for c in mantissa.chars() {
+        if c == '.' {
+            after_decimal_point = true;
+        } else if c.is_ascii_digit() {
+            digits.push(c as u8 - b'0');
+            if after_decimal_point {
+                fractional_digits += 1;
+            }
+        }
+    }
+
+    let Some(first_nonzero) = digits.iter().position(|&d| d != 0) else {
+        return Some(0);
+    };
+    digits.drain(..first_nonzero);
+
+    let exponent = match exponent_str {
+        Some(exponent_str) => match exponent_str.parse::<i128>() {
+            Ok(exponent) => exponent,
+            Err(_) if exponent_str.starts_with('-') => return Some(0),
+            Err(_) => return None,
+        },
+        None => 0,
+    };
+    let mut decimal_exponent = exponent.saturating_sub(fractional_digits);
+
+    while digits.last() == Some(&0) {
+        digits.pop();
+        decimal_exponent = decimal_exponent.saturating_add(1);
+    }
+
+    for _ in 0..unit.trailing_zeros() {
+        let mut carry = 0u8;
+        for digit in digits.iter_mut().rev() {
+            let n = *digit * 2 + carry;
+            *digit = n % 10;
+            carry = n / 10;
+        }
+        if carry != 0 {
+            digits.insert(0, carry);
+        }
+    }
+
+    while digits.last() == Some(&0) {
+        digits.pop();
+        decimal_exponent = decimal_exponent.saturating_add(1);
+    }
+
+    const U64_MAX_DIGITS: &[u8; 20] = b"18446744073709551615";
+    let integer_len = (digits.len() as i128).saturating_add(decimal_exponent);
+    if integer_len > U64_MAX_DIGITS.len() as i128 {
+        return None;
+    }
+    if integer_len <= 0 {
+        return Some(0);
+    }
+    let integer_len = integer_len as usize;
+
+    if integer_len == U64_MAX_DIGITS.len() {
+        let mut integer_digits = [0u8; 20];
+        for (i, digit) in integer_digits.iter_mut().enumerate() {
+            *digit = digits.get(i).copied().unwrap_or(0);
+        }
+        let cmp = integer_digits
+            .iter()
+            .copied()
+            .cmp(U64_MAX_DIGITS.iter().map(|digit| digit - b'0'));
+        if cmp == std::cmp::Ordering::Greater
+            || (cmp == std::cmp::Ordering::Equal && digits.len() > U64_MAX_DIGITS.len())
+        {
+            return None;
+        }
+    }
+
+    let mut value = 0u64;
+    for i in 0..integer_len {
+        value = value * 10 + digits.get(i).copied().unwrap_or(0) as u64;
+    }
+    Some(value)
+}
+
 impl FromStr for ReadableSize {
     type Err = String;
 
@@ -224,7 +334,13 @@ impl FromStr for ReadableSize {
         };
 
         match size.parse::<f64>() {
-            Ok(n) => Ok(ReadableSize((n * unit as f64) as u64)),
+            Ok(n) if n < 0.0 || is_negative_nonzero_decimal(size) => {
+                Err(format!("size should be positive: {s:?}"))
+            }
+            Ok(n) if !n.is_finite() => Err(format!("size is too large: {s:?}")),
+            Ok(_) => parse_decimal_size(size, unit)
+                .map(ReadableSize)
+                .ok_or_else(|| format!("size is too large: {s:?}")),
             Err(_) => Err(format!("invalid size string: {s:?}")),
         }
     }
@@ -2079,7 +2195,14 @@ mod tests {
             ("0.5K", KIB / 2),
             ("23", 23),
             ("1", 1),
+            ("-0", 0),
+            ("-0B", 0),
+            ("-0.0KB", 0),
+            ("-0e1", 0),
             ("1024B", KIB),
+            ("18446744073709551615.0B", u64::MAX),
+            ("18446744073709551614.9999999999999999999B", u64::MAX - 1),
+            ("18014398509481983.9990234375KB", u64::MAX),
             // units with binary prefixes
             (" 0.5 PiB", PIB / 2),
             ("1PiB", PIB),
@@ -2098,6 +2221,7 @@ mod tests {
             ("8E6B", B * 8000000),
             ("8e7", B * 80000000),
             ("1e-1MB", MIB / 10),
+            ("1.1e-170141183460469231731687303715884105728KB", 0),
             ("1e+1MB", MIB * 10),
             ("0e+10MB", 0),
         ];
@@ -2108,8 +2232,28 @@ mod tests {
         }
 
         let illegal_cases = vec![
-            "0.5kb", "0.5kB", "0.5Kb", "0.5k", "0.5g", "b", "gb", "1b", "B", "1K24B", " 5_KB",
-            "4B7", "5M_",
+            "0.5kb",
+            "0.5kB",
+            "0.5Kb",
+            "0.5k",
+            "0.5g",
+            "b",
+            "gb",
+            "1b",
+            "B",
+            "1K24B",
+            " 5_KB",
+            "4B7",
+            "5M_",
+            "-5KB",
+            "-0.5MB",
+            "-1",
+            "-1e-400KB",
+            "1e999KB",
+            "18446744073709551615.0000000000000000001B",
+            "18446744073709551616.0B",
+            "18014398509481984KB",
+            "18446744073709551616KiB",
         ];
         for src in illegal_cases {
             let src_str = format!("s = {:?}", src);
