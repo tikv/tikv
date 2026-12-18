@@ -7,7 +7,7 @@ use futures::FutureExt;
 use kvproto::metapb::Region;
 use raft::StateRole;
 use raftstore::{
-    coprocessor::{ObserveHandle, RegionInfoProvider},
+    coprocessor::{ObserveHandle, ObserveId, RegionInfoProvider},
     router::CdcHandle,
     store::fsm::ChangeObserver,
 };
@@ -302,7 +302,7 @@ pub struct RegionSubscriptionManager<S, R> {
     scheduler: Scheduler<Task>,
     subs: SubscriptionTracer,
 
-    failure_count: HashMap<u64, u8>,
+    failure_count: HashMap<u64, ((uuid::Uuid, u64), u8)>,
     memory_manager: Arc<MemoryQuota>,
 
     messenger: WeakSender<ObserveOp>,
@@ -378,13 +378,10 @@ where
             .await
     }
 
-    fn issue_fatal_of(&self, region: &Region, err: Error) {
+    fn issue_fatal_of(&self, registration: uuid::Uuid, err: Error) {
         try_send!(
             self.scheduler,
-            Task::FatalError(
-                TaskSelector::ByRange(region.start_key.to_owned(), region.end_key.to_owned()),
-                Box::new(err)
-            )
+            Task::FatalError(TaskSelector::ByRegistration(registration), Box::new(err))
         );
     }
 
@@ -433,7 +430,7 @@ where
                     handle,
                     err,
                 } => {
-                    self.on_observe_result(region, handle, err).await;
+                    self.on_observe_result(region, handle, err);
                 }
                 ObserveOp::ResolveRegions { callback, min_ts } => {
                     fail::fail_point!("subscription_manager_resolve_regions");
@@ -467,14 +464,14 @@ where
                     }
                     callback(ResolvedRegions::new(rts, cps));
                 }
-                ObserveOp::HighMemUsageWarning { region_id } => {
-                    self.on_high_memory_usage(region_id);
+                ObserveOp::HighMemUsageWarning { region_id, id } => {
+                    self.on_high_memory_usage(region_id, id);
                 }
             }
         }
     }
 
-    async fn on_observe_result(
+    fn on_observe_result(
         &mut self,
         region: Region,
         handle: ObserveHandle,
@@ -482,69 +479,47 @@ where
     ) {
         let err = match err {
             None => {
-                self.failure_count.remove(&region.id);
                 let sub = self.subs.get_subscription_of(region.id);
                 if let Some(mut sub) = sub {
                     if sub.value().handle.id == handle.id {
+                        self.failure_count.remove(&region.id);
                         sub.value_mut().resolver.phase_one_done();
                     }
                 }
                 return;
             }
             Some(err) => {
-                self.subs
-                    .set_pending_if(&region, |sub, _| sub.handle.id == handle.id);
+                if !self.subs.set_pending_if(region.id, handle.id) {
+                    return;
+                }
                 if !should_retry(&err) {
+                    // A topology update may already have been processed. Recheck
+                    // leadership after backoff without charging a transient failure.
                     self.failure_count.remove(&region.id);
-                    // The pending record will be cleaned up by `Stop` command.
+                    self.schedule_start_observe(RETRY_AWAIT_BASIC_DURATION, region.id, handle.id);
                     return;
                 }
                 err
             }
         };
-
-        let region_id = region.id;
-        match self.retry_observe(region.clone(), handle).await {
-            Ok(has_resent_req) => {
-                if !has_resent_req {
-                    self.failure_count.remove(&region_id);
-                }
-            }
-            Err(e) => {
-                self.issue_fatal_of(
-                    &region,
-                    e.context(format_args!(
-                        "retry encountered error, origin error is {}",
-                        err
-                    )),
-                );
-                self.failure_count.remove(&region_id);
-            }
-        }
+        self.retry_observe(&region, handle.id, *err);
     }
 
-    fn on_high_memory_usage(&mut self, inconsistent_region_id: u64) {
-        let mut lame_region = Region::new();
-        lame_region.set_id(inconsistent_region_id);
-        let mut act_region = None;
-        self.subs.deregister_region_if(&lame_region, |act, _| {
-            act_region = Some(act.meta.clone());
-            true
-        });
+    fn on_high_memory_usage(&mut self, inconsistent_region_id: u64, id: ObserveId) {
+        if !self.subs.set_pending_if(inconsistent_region_id, id) {
+            return;
+        }
         let delay = OOM_BACKOFF_BASE
             + Duration::from_secs(rand::thread_rng().gen_range(0..OOM_BACKOFF_JITTER_SECS));
         info!("log backup triggering high memory usage.";
             "region" => %inconsistent_region_id,
             "mem_usage" => %self.memory_manager.used_ratio(),
             "mem_max" => %self.memory_manager.capacity());
-        if let Some(region) = act_region {
-            self.schedule_start_observe(delay, region);
-        }
+        self.schedule_start_observe(delay, inconsistent_region_id, id);
     }
 
-    fn schedule_start_observe(&self, backoff: Duration, region: Region) {
+    fn schedule_start_observe(&self, backoff: Duration, region_id: u64, id: ObserveId) {
         let tx = self.messenger.upgrade();
-        let region_id = region.id;
         if tx.is_none() {
             warn!(
                 "log backup subscription manager: cannot upgrade self-sender, are we shutting down?"
@@ -552,115 +527,85 @@ where
             return;
         }
         let tx = tx.unwrap();
+        let subs = self.subs.clone();
         // tikv_util::Instant cannot be converted to std::time::Instant :(
         let start = tokio::time::Instant::now();
-        debug!("Scheduing subscription."; utils::slog_region(&region), "after" => ?backoff);
+        debug!("Scheduling subscription."; "region_id" => region_id, "after" => ?backoff);
         let scheduled = async move {
             tokio::time::sleep_until(start + backoff).await;
-            if let Err(err) = tx.send(ObserveOp::Start { region }).await {
-                warn!("log backup failed to schedule start observe."; "err" => %err);
+            if let Some(region) = subs.take_pending(region_id, id) {
+                if let Err(err) = tx.send(ObserveOp::Start { region }).await {
+                    warn!("log backup failed to schedule start observe."; "err" => %err);
+                }
             }
         };
         tokio::spawn(root!("scheduled_subscription"; scheduled; "after" = ?backoff, region_id));
     }
 
     #[instrument(skip_all, fields(id = region.id))]
-    async fn refresh_resolver(&self, region: &Region) {
+    async fn refresh_resolver(&mut self, region: &Region) {
         if self.subs.try_update_region(region) {
             return;
         }
-
-        if !self.subs.deregister_region_if(region, |_, _| true) {
-            // A split during retry backoff can refresh a region whose
-            // subscription has already been removed.
+        self.subs.deregister_region_if(region, |_, _| true);
+        if self.find_task_by_region(region).is_some() {
             self.start_observe(region).await;
-            return;
-        }
-
-        let Some(for_task) = self.subs.begin_observe(region, &self.range_router) else {
-            return;
-        };
-        metrics::INITIAL_SCAN_REASON
-            .with_label_values(&["region-changed"])
-            .inc();
-        let handle = ObserveHandle::new();
-        let result = async {
-            self.observe_over_with_initial_data_from_checkpoint(
-                region,
-                self.get_last_checkpoint_of(&for_task, region).await?,
-                handle.clone(),
-            )
-            .await;
-            Result::Ok(())
-        }
-        .await;
-        if let Err(err) = result {
-            warn!("failed to refresh region: will retry."; "err" => %err, utils::slog_region(region));
-            try_send!(
-                self.scheduler,
-                Task::ModifyObserve(ObserveOp::NotifyStartObserveResult {
-                    region: region.clone(),
-                    handle,
-                    err: Some(Box::new(err)),
-                })
-            );
+            metrics::INITIAL_SCAN_REASON
+                .with_label_values(&["region-changed"])
+                .inc();
         }
     }
 
     #[instrument(skip_all)]
-    async fn try_start_observe(
-        &self,
-        task: &str,
-        region: &Region,
-        handle: ObserveHandle,
-    ) -> Result<()> {
-        // the extra failpoint is used to pause the thread.
-        // once it triggered "pause" it cannot trigger early return then.
-        fail::fail_point!("try_start_observe0");
-        fail::fail_point!("try_start_observe", |_| {
-            Err(Error::Other(box_err!("Nature is boring")))
-        });
-        let tso = self.get_last_checkpoint_of(task, region).await?;
-        self.observe_over_with_initial_data_from_checkpoint(region, tso, handle)
-            .await;
+    async fn try_start_observe(&self, region: &Region, handle: ObserveHandle) -> Result<()> {
+        match self.find_task_by_region(region) {
+            None => {
+                self.subs.take_pending(region.id, handle.id);
+                warn!(
+                    "the region is register to no task but being observed: maybe stale, skipping";
+                    utils::slog_region(region),
+                    "task_status" => ?self.range_router,
+                );
+            }
+
+            Some(for_task) => {
+                // the extra failpoint is used to pause the thread.
+                // once it triggered "pause" it cannot trigger early return then.
+                fail::fail_point!("try_start_observe0");
+                fail::fail_point!("try_start_observe", |_| {
+                    Err(Error::Other(box_err!("Nature is boring")))
+                });
+                let tso = self.get_last_checkpoint_of(&for_task, region).await?;
+                self.observe_over_with_initial_data_from_checkpoint(region, tso, handle.clone())
+                    .await;
+            }
+        }
         Ok(())
     }
 
-    async fn start_observe(&self, region: &Region) {
+    async fn start_observe(&mut self, region: &Region) {
         let handle = ObserveHandle::new();
-        match self.is_available(region, &handle).await {
-            Ok(false) => {
-                warn!("stale start observe command."; utils::slog_region(region), "handle" => ?handle);
-                return;
-            }
-            Err(err) => {
-                self.issue_fatal_of(region, err.context("failed to check stale"));
-                return;
-            }
-            _ => {}
-        }
-        // The endpoint can pause the task while is_available awaits region info.
-        // Check membership here so a stale subscription cannot block the
-        // initial scan on resume.
-        let Some(task) = self.subs.begin_observe(region, &self.range_router) else {
+        if !self.subs.add_pending_region(region, handle.id) {
             return;
+        }
+        // A timer may outlive any number of splits or peer changes.
+        let region = match self.current_leader(region).await {
+            Ok(Some(region)) => region,
+            Ok(None) => {
+                self.subs.take_pending(region.id, handle.id);
+                return;
+            }
+            Err(err) => return self.retry_observe(region, handle.id, err),
         };
-        let res = self.try_start_observe(&task, region, handle.clone()).await;
+        let res = self.try_start_observe(&region, handle.clone()).await;
         if let Err(err) = res {
-            warn!("failed to start observe, would retry"; "err" => %err, utils::slog_region(region));
-            try_send!(
-                self.scheduler,
-                Task::ModifyObserve(ObserveOp::NotifyStartObserveResult {
-                    region: region.clone(),
-                    handle,
-                    err: Some(Box::new(err)),
-                })
-            );
+            warn!("failed to start observe, would retry"; "err" => %err, utils::slog_region(&region));
+            self.retry_observe(&region, handle.id, err);
         }
     }
 
     #[instrument(skip_all)]
-    async fn is_available(&self, region: &Region, handle: &ObserveHandle) -> Result<bool> {
+    async fn current_leader(&self, region: &Region) -> Result<Option<Region>> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.regions
             .find_region_by_id(
@@ -684,68 +629,49 @@ where
             metrics::SKIP_RETRY
                 .with_label_values(&["region-absent"])
                 .inc();
-            return Ok(false);
+            return Ok(None);
         }
         let new_region_info = new_region_info.unwrap();
         if new_region_info.role != StateRole::Leader {
             metrics::SKIP_RETRY.with_label_values(&["not-leader"]).inc();
-            return Ok(false);
+            return Ok(None);
         }
-        if raftstore::store::util::is_epoch_stale(
-            region.get_region_epoch(),
-            new_region_info.region.get_region_epoch(),
-        ) {
-            metrics::SKIP_RETRY
-                .with_label_values(&["epoch-not-match"])
-                .inc();
-            return Ok(false);
-        }
-        // Note: we may fail before we insert the region info to the subscription map.
-        // At that time, the command isn't steal and we should retry it.
-        let mut exists = false;
-        let removed = self.subs.deregister_region_if(region, |old, _| {
-            exists = true;
-            let should_remove = old.handle().id == handle.id;
-            if !should_remove {
-                warn!("stale retry command"; utils::slog_region(region), "handle" => ?handle, "old_handle" => ?old.handle());
-            }
-            should_remove
-        });
-        if !removed && exists {
-            metrics::SKIP_RETRY
-                .with_label_values(&["stale-command"])
-                .inc();
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(Some(new_region_info.region))
     }
 
-    async fn retry_observe(&mut self, region: Region, handle: ObserveHandle) -> Result<bool> {
-        let failure_count = self.failure_count.entry(region.id).or_insert(0);
-        *failure_count += 1;
-        let failure_count = *failure_count;
-
-        info!("retry observe region"; "region" => %region.get_id(), "failure_count" => %failure_count, "handle" => ?handle);
+    fn retry_observe(&mut self, region: &Region, id: ObserveId, err: Error) {
+        let Some(task) = self
+            .find_task_by_region(region)
+            .and_then(|name| self.range_router.get_task_handler(&name).ok())
+        else {
+            self.subs.take_pending(region.id, id);
+            return;
+        };
+        // The task may have been unloaded during the lookup. Check the
+        // reservation after capturing the registration that owns this error.
+        if !self.subs.is_pending(region.id, id) {
+            return;
+        }
+        let (owner, failures) = self.failure_count.entry(region.id).or_default();
+        // A split reuses the region ID for a different range. Give it a fresh budget.
+        let current = (task.registration, region.get_region_epoch().version);
+        if *owner != current {
+            *owner = current;
+            *failures = 0;
+        }
+        *failures += 1;
+        let failure_count = *failures;
+        info!("retry observe region"; "region" => %region.get_id(), "failure_count" => %failure_count, "err" => %err);
         if failure_count > TRY_START_OBSERVE_MAX_RETRY_TIME {
-            return Err(Error::Other(
-                format!(
-                    "retry time exceeds for region {:?}",
-                    utils::debug_region(&region)
-                )
-                .into(),
-            ));
+            self.failure_count.remove(&region.id);
+            let err = err.context(format_args!("retry time exceeds for region {}", region.id));
+            self.issue_fatal_of(task.registration, err);
+            return;
         }
-
-        let should_retry = self.is_available(&region, &handle).await?;
-        if !should_retry {
-            warn!("give up retry retion."; utils::slog_region(&region), "handle" => ?handle);
-            return Ok(false);
-        }
-        self.schedule_start_observe(backoff_for_start_observe(failure_count), region);
+        self.schedule_start_observe(backoff_for_start_observe(failure_count), region.id, id);
         metrics::INITIAL_SCAN_REASON
             .with_label_values(&["retry"])
             .inc();
-        Ok(true)
     }
 
     #[instrument(skip_all)]
@@ -791,10 +717,8 @@ where
         last_checkpoint: TimeStamp,
         handle: ObserveHandle,
     ) {
-        if !self
-            .subs
-            .activate_region(region, handle.clone(), Some(last_checkpoint))
-        {
+        let start_ts = Some(last_checkpoint);
+        if !self.subs.activate_region(region, handle.clone(), start_ts) {
             return;
         }
         let feedback_channel = match self.messenger.upgrade() {
@@ -813,6 +737,11 @@ where
             _work: self.scans.clone().work(),
         })
         .await
+    }
+
+    fn find_task_by_region(&self, r: &Region) -> Option<String> {
+        self.range_router
+            .find_task_by_range(&r.start_key, &r.end_key)
     }
 }
 
@@ -854,7 +783,7 @@ mod test {
         metadata::{MetadataClient, StreamTask, store::SlashEtcStore},
         router::{Router, RouterInner},
         subscription_manager::{OOM_BACKOFF_BASE, OOM_BACKOFF_JITTER_SECS},
-        subscription_track::{CheckpointType, SubscriptionTracer},
+        subscription_track::{CheckpointType, Ref, SubscriptionTracer},
         utils::FutureWaitGroup,
     };
 
@@ -989,6 +918,7 @@ mod test {
                 }
                 ObserveOp::HighMemUsageWarning {
                     region_id: inconsistent_region_id,
+                    ..
                 } => Some(Self::HighMemUse(*inconsistent_region_id)),
                 ObserveOp::RefreshResolver { region } => Some(Self::RefreshObs(region.id)),
 
@@ -1289,13 +1219,17 @@ mod test {
         rs.sort();
         assert_eq!(rs, [1, 2]);
         suite.wait_initial_scan_all_finish(2);
-        suite.run(ObserveOp::HighMemUsageWarning { region_id: 1 });
+        let id = suite.subs.get_subscription_of(1).unwrap().value().handle.id;
+        suite.run(ObserveOp::HighMemUsageWarning { region_id: 1, id });
         suite.advance_ms(0);
-        assert_eq!(suite.subs.current_regions(), [2]);
+        assert!(!suite.subs.is_observing(1));
+        suite.insert_region(suite.region(1, 1, 2, b"a", b"b"));
         suite.advance_ms(
             (OOM_BACKOFF_BASE + Duration::from_secs(OOM_BACKOFF_JITTER_SECS + 1)).as_millis() as _,
         );
         suite.wait_initial_scan_all_finish(2);
+        // A second batch from the old scan can report memory pressure late.
+        suite.run(ObserveOp::HighMemUsageWarning { region_id: 1, id });
         suite.wait_shutdown();
         let mut rs = suite.subs.current_regions();
         rs.sort();
@@ -1312,6 +1246,7 @@ mod test {
                 HighMemUse(1),
                 Start(1),
                 StartResult(1, true),
+                HighMemUse(1),
             ]
         );
     }
@@ -1339,58 +1274,29 @@ mod test {
     #[test]
     fn test_region_split_during_observe_retry_backoff() {
         let mut suite = Suite::new(FuncInitialScan(|region, _, _| {
-            if region.get_region_epoch().version == 1 {
+            if region.get_region_epoch().conf_ver == 1 {
                 return Err(Error::Other(box_err!("transient scan failure")));
             }
             Ok(Statistics::default())
         }));
         suite.insert_and_start_region(suite.region(1, 1, 1, b"a", b"b"));
-        // The first barrier waits for the failed scan to send its result. The
-        // second waits for the manager to process that result and schedule the retry.
         suite.sync();
         suite.sync();
-        assert_eq!(
-            *suite.events.lock().unwrap(),
-            [ObserveEvent::Start(1), ObserveEvent::StartResult(1, false)]
-        );
-
-        let split_region = suite.region(1, 2, 1, b"a", b"az");
-        suite.insert_region(split_region.clone());
+        // Queue ChangePeer behind the split but ahead of the failed scan's
+        // result. Only a retry using the new peer configuration can succeed.
+        let split = suite.region(1, 2, 1, b"a", b"az");
+        suite.insert_region(split.clone());
+        suite.run(ObserveOp::RefreshResolver { region: split });
+        let split_region = suite.region(1, 2, 2, b"a", b"az");
         suite.run(ObserveOp::RefreshResolver {
             region: split_region.clone(),
         });
         suite.sync();
-
-        suite.advance_ms(super::backoff_for_start_observe(1).as_millis() as u64 + 1);
-        suite.sync();
-
-        let min_ts = suite.task_start_ts.next();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        suite.run(ObserveOp::ResolveRegions {
-            min_ts,
-            callback: Box::new(move |resolved| tx.send(resolved).ok().unwrap()),
-        });
-        let resolved = suite.rt.block_on(rx).unwrap();
+        suite.insert_region(split_region.clone());
+        suite.wait_initial_scan_all_finish(1);
         suite.wait_shutdown();
-        assert_eq!(
-            suite
-                .events
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|event| **event == ObserveEvent::Start(1))
-                .count(),
-            2,
-            "the delayed Start must run after the split"
-        );
-        let [checkpoint] = resolved.resolve_results() else {
-            panic!(
-                "expected a checkpoint for the split region, got {:?}",
-                resolved.resolve_results()
-            );
-        };
-        assert_eq!(checkpoint.region, split_region);
-        assert_eq!(checkpoint.checkpoint, min_ts);
+        let sub = suite.subs.get_subscription_of(1).unwrap();
+        assert_eq!(sub.value().meta, split_region);
     }
 
     #[test]
