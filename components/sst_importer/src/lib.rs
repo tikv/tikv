@@ -27,7 +27,7 @@ pub use self::{
     errors::{Error, Result, error_inc},
     import_file::{API_VERSION_2, sst_meta_to_path},
     import_mode2::range_overlaps,
-    sst_importer::SstImporter,
+    sst_importer::{SstImporter, sst_cf_for_ingestion},
     sst_merge_iter::BinaryIterator,
     sst_writer::{RawSstWriter, TxnSstWriter},
     util::{copy_sst_for_ingestion, prepare_sst_for_ingestion},

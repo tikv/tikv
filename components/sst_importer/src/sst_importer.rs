@@ -20,7 +20,7 @@ use engine_rocks::{RocksInMemoryFile, RocksInMemorySst, RocksSstReader, get_env}
 use engine_traits::{
     CF_DEFAULT, CF_WRITE, CfName, ExternalSstFileInfo, IterOptions, Iterator, KvEngine,
     RefIterable, SstCompressionType, SstExt, SstMetaInfo, SstReader, SstWriter, SstWriterBuilder,
-    name_to_cf, util::check_key_in_range,
+    util::check_key_in_range,
 };
 use external_storage::{
     ExternalStorage, RestoreConfig, compression_reader_dispatcher, encrypt_wrap_reader,
@@ -37,7 +37,7 @@ use kvproto::{
 use tikv_util::{
     Either, HandyRwLock,
     codec::{
-        bytes::{decode_bytes_in_place, encode_bytes},
+        bytes::{BytesEncoder, decode_bytes_in_place, encode_bytes},
         number::{NumberEncoder, U64_SIZE},
         stream_event::{EventEncoder, EventIterator, Iterator as EIterator},
     },
@@ -171,6 +171,32 @@ fn error(message: impl std::fmt::Display) -> Error {
         "internal error in TiKV: {}",
         message
     )))
+}
+
+/// Raftstore ingests SSTs only into explicitly named default and write CFs.
+/// In particular, an empty name cannot be treated as an alias for default.
+pub fn sst_cf_for_ingestion(name: &str) -> Option<CfName> {
+    match name {
+        CF_DEFAULT => Some(CF_DEFAULT),
+        CF_WRITE => Some(CF_WRITE),
+        _ => None,
+    }
+}
+
+fn sst_path_str(path: &Path) -> Result<&str> {
+    path.to_str()
+        .ok_or_else(|| Error::InvalidSstPath(path.to_path_buf()))
+}
+
+fn download_cf(name: &str, engine_cfs: &[&str]) -> Result<CfName> {
+    sst_cf_for_ingestion(name)
+        .filter(|cf| engine_cfs.contains(cf))
+        .ok_or_else(|| {
+            Error::Io(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("unsupported column family {name:?} for SST download"),
+            ))
+        })
 }
 
 fn restore_config_from_crypter(crypter: Option<CipherInfo>, cipher_iv: &[u8]) -> RestoreConfig {
@@ -537,13 +563,23 @@ impl<E: KvEngine> SstImporter<E> {
         });
     }
 
-    fn read_existing_sst_range(&self, path: &Path) -> Result<Option<Range>> {
-        let path_str = path
-            .to_str()
-            .ok_or_else(|| Error::InvalidSstPath(path.to_path_buf()))?;
-        let sst_reader = E::SstReader::open(path_str, self.key_manager.clone())?;
-        sst_reader.verify_checksum()?;
+    // Reuse must not delete or rebuild published files: raftstore may already
+    // be ingesting or cleaning them up. BR retries with a new UUID on error.
+    fn open_existing_sst(&self, path: &Path) -> Result<(E::SstReader, Option<Range>)> {
+        let reader = E::SstReader::open(sst_path_str(path)?, self.key_manager.clone())?;
+        reader.verify_checksum()?;
+        let range = Self::read_existing_sst_range(&reader)?;
+        Ok((reader, range))
+    }
 
+    fn reuse_error(path: &Path, err: Error) -> Error {
+        // BR interprets some RocksDB messages as backup decryption failures.
+        // Keep the underlying local error in the TiKV log.
+        warn!("failed to reuse local SST"; "path" => ?path, "err" => %err);
+        Error::Io(io::Error::other("failed to reuse local SST"))
+    }
+
+    fn read_existing_sst_range(sst_reader: &E::SstReader) -> Result<Option<Range>> {
         let mut iter = sst_reader.iter(IterOptions::default())?;
         if !iter.seek_to_first()? {
             return Ok(None);
@@ -558,21 +594,15 @@ impl<E: KvEngine> SstImporter<E> {
         Ok(Some(range))
     }
 
-    fn read_existing_sst_range_and_length(&self, path: &PathBuf) -> Result<Option<(Range, u64)>> {
-        let Some(range) = self.read_existing_sst_range(path)? else {
-            return Ok(None);
-        };
-        let length = file_system::get_file_size(path)?;
-        Ok(Some((range, length)))
+    fn open_latest_mvcc_output(&self, path: &Path) -> Result<(Range, u64, E::SstReader)> {
+        let (reader, range) = self
+            .open_existing_sst(path)
+            .map_err(|err| Self::reuse_error(path, err))?;
+        let range = range.ok_or_else(|| Error::BadFormat("empty local latest MVCC SST".into()))?;
+        Ok((range, file_system::get_file_size(path)?, reader))
     }
 
-    fn write_sst_needs_default_output(&self, path: &Path) -> Result<bool> {
-        let path_str = path
-            .to_str()
-            .ok_or_else(|| Error::InvalidSstPath(path.to_path_buf()))?;
-        let sst_reader = E::SstReader::open(path_str, self.key_manager.clone())?;
-        sst_reader.verify_checksum()?;
-
+    fn write_sst_needs_default_output(sst_reader: &E::SstReader) -> Result<bool> {
         let mut iter = sst_reader.iter(IterOptions::default())?;
         iter.seek_to_first()?;
         while iter.valid()? {
@@ -591,29 +621,15 @@ impl<E: KvEngine> SstImporter<E> {
         Ok(false)
     }
 
-    fn try_reuse_existing_sst(
-        &self,
-        path: &PathBuf,
-        meta: &SstMeta,
-    ) -> Result<Option<Option<Range>>> {
-        if !path.exists() {
+    fn try_reuse_existing_sst(&self, path: &Path, meta: &SstMeta) -> Result<Option<Option<Range>>> {
+        if !path.try_exists()? {
             return Ok(None);
         }
-
-        match self.read_existing_sst_range(path) {
-            Ok(range) => {
-                info!("reuse existing downloaded SST"; "meta" => ?meta, "path" => ?path, "range" => ?range);
-                Ok(Some(range))
-            }
-            Err(e) => {
-                warn!("existing downloaded SST is invalid, removing it";
-                    "meta" => ?meta,
-                    "path" => ?path,
-                    "err" => %e);
-                self.remove_file_no_throw(path);
-                Ok(None)
-            }
-        }
+        let (_, range) = self
+            .open_existing_sst(path)
+            .map_err(|err| Self::reuse_error(path, err))?;
+        info!("reuse existing downloaded SST"; "meta" => ?meta, "path" => ?path, "range" => ?range);
+        Ok(Some(range))
     }
 
     fn source_download_path_for_output(
@@ -636,104 +652,61 @@ impl<E: KvEngine> SstImporter<E> {
         Ok(path)
     }
 
-    fn remove_latest_mvcc_outputs(
-        &self,
-        write_path: &crate::import_file::ImportPath,
-        default_path: &crate::import_file::ImportPath,
-    ) {
-        self.remove_file_if_exists_no_throw(&write_path.save);
-        self.remove_file_if_exists_no_throw(&default_path.save);
-    }
-
     fn try_reuse_existing_latest_mvcc_ssts(
         &self,
         basic_meta: &SstMeta,
-    ) -> Result<Option<Option<DownloadFilesExtResult>>> {
+        has_default_input: bool,
+    ) -> Result<Option<DownloadFilesExtResult>> {
         let mut write_meta = basic_meta.clone();
         write_meta.set_cf_name(CF_WRITE.to_owned());
         let write_path = self.dir.join_for_write(&write_meta)?;
         let mut default_meta = basic_meta.clone();
         default_meta.set_cf_name(CF_DEFAULT.to_owned());
         let default_path = self.dir.join_for_write(&default_meta)?;
-        self.remove_file_if_exists_no_throw(&write_path.temp);
-        self.remove_file_if_exists_no_throw(&default_path.temp);
-
-        if !write_path.save.exists() {
-            self.remove_file_if_exists_no_throw(&default_path.save);
+        let write_exists = write_path.save.try_exists()?;
+        let default_exists = default_path.save.try_exists()?;
+        if !write_exists && !default_exists {
+            self.remove_file_if_exists_no_throw(&write_path.temp);
+            self.remove_file_if_exists_no_throw(&default_path.temp);
             return Ok(None);
         }
+        if !write_exists {
+            return Err(Error::BadFormat(
+                "missing local latest MVCC write SST".into(),
+            ));
+        }
+        if default_exists && !has_default_input {
+            warn!("unexpected latest MVCC default SST for a write-only request";
+                "meta" => ?basic_meta, "default_path" => ?default_path.save);
+            return Err(Error::MisMatchRequest);
+        }
 
-        let (mut range, write_length) =
-            match self.read_existing_sst_range_and_length(&write_path.save) {
-                Ok(Some(info)) => info,
-                Ok(None) => {
-                    warn!("existing latest MVCC write SST is empty, removing outputs";
-                    "meta" => ?basic_meta,
-                    "path" => ?write_path.save);
-                    self.remove_latest_mvcc_outputs(&write_path, &default_path);
-                    return Ok(None);
-                }
-                Err(e) => {
-                    warn!("existing latest MVCC write SST is invalid, removing outputs";
-                        "meta" => ?basic_meta,
-                        "path" => ?write_path.save,
-                        "err" => %e);
-                    self.remove_latest_mvcc_outputs(&write_path, &default_path);
-                    return Ok(None);
-                }
-            };
-
+        let (mut range, write_length, write_reader) =
+            self.open_latest_mvcc_output(&write_path.save)?;
         let mut ssts = Vec::with_capacity(2);
         write_meta.set_length(write_length);
         ssts.push(write_meta);
 
-        if default_path.save.exists() {
-            let (default_range, default_length) =
-                match self.read_existing_sst_range_and_length(&default_path.save) {
-                    Ok(Some(info)) => info,
-                    Ok(None) => {
-                        warn!("existing latest MVCC default SST is empty, removing outputs";
-                            "meta" => ?basic_meta,
-                            "default_path" => ?default_path.save);
-                        self.remove_latest_mvcc_outputs(&write_path, &default_path);
-                        return Ok(None);
-                    }
-                    Err(e) => {
-                        warn!("existing latest MVCC default SST is invalid, removing outputs";
-                            "meta" => ?basic_meta,
-                            "default_path" => ?default_path.save,
-                            "err" => %e);
-                        self.remove_latest_mvcc_outputs(&write_path, &default_path);
-                        return Ok(None);
-                    }
-                };
+        if default_exists {
+            let (default_range, default_length, _) =
+                self.open_latest_mvcc_output(&default_path.save)?;
             range.set_end(cmp::max(range.get_end(), default_range.get_end()).to_vec());
             default_meta.set_length(default_length);
             ssts.push(default_meta);
-        } else {
-            match self.write_sst_needs_default_output(&write_path.save) {
-                Ok(false) => {}
-                Ok(true) => {
-                    warn!("existing latest MVCC write SST needs default output, but default SST is missing";
-                        "meta" => ?basic_meta,
-                        "write_path" => ?write_path.save,
-                        "default_path" => ?default_path.save);
-                    self.remove_latest_mvcc_outputs(&write_path, &default_path);
-                    return Ok(None);
-                }
-                Err(e) => {
-                    warn!("failed to inspect existing latest MVCC write SST, removing outputs";
-                        "meta" => ?basic_meta,
-                        "path" => ?write_path.save,
-                        "err" => %e);
-                    self.remove_latest_mvcc_outputs(&write_path, &default_path);
-                    return Ok(None);
-                }
+        } else if has_default_input {
+            // A write-only merge cannot finish if a selected Put needs a
+            // default value. Mixed inputs can legitimately produce just writes.
+            if Self::write_sst_needs_default_output(&write_reader)
+                .map_err(|err| Self::reuse_error(&write_path.save, err))?
+            {
+                return Err(Error::BadFormat(
+                    "missing required local latest MVCC default SST".into(),
+                ));
             }
         }
 
         info!("reuse existing latest MVCC SSTs"; "meta" => ?basic_meta, "range" => ?range, "ssts" => ?ssts);
-        Ok(Some(Some(DownloadFilesExtResult { range, ssts })))
+        Ok(Some(DownloadFilesExtResult { range, ssts }))
     }
 
     // Downloads an SST file from an external storage.
@@ -770,6 +743,7 @@ impl<E: KvEngine> SstImporter<E> {
             "rewrite_rule" => ?rewrite_rule,
             "speed_limit" => speed_limiter.speed_limit(),
         );
+        let cf = download_cf(meta.get_cf_name(), &engine.cf_names())?;
         let path = self.dir.join_for_write(meta)?;
         let lock_key = path.save.to_string_lossy().to_string();
         let lock_state = self.acquire_range_download_lock(lock_key.clone(), meta, name)?;
@@ -777,22 +751,30 @@ impl<E: KvEngine> SstImporter<E> {
         let res = lock_state
             .1
             .get_or_try_init(|| async {
+                let reused = self.try_reuse_existing_sst(&path.save, meta)?;
                 self.remove_file_if_exists_no_throw(&path.temp);
-                if let Some(range) = self.try_reuse_existing_sst(&path.save, meta)? {
+                if let Some(range) = reused {
                     return Ok(range);
                 }
-                self.do_download_ext_after_lock_check(
-                    path,
-                    meta,
-                    backend,
-                    name,
-                    rewrite_rule,
-                    crypter,
-                    &speed_limiter,
-                    engine,
-                    ext,
-                )
-                .await
+                let result = self
+                    .do_download_ext_after_lock_check(
+                        &path,
+                        meta,
+                        cf,
+                        backend,
+                        name,
+                        rewrite_rule,
+                        crypter,
+                        &speed_limiter,
+                        engine,
+                        ext,
+                    )
+                    .await;
+                if result.is_err() {
+                    self.remove_file_if_exists_no_throw(&path.temp);
+                    self.remove_file_if_exists_no_throw(&path.save);
+                }
+                result
             })
             .await
             .map(|r| r.to_owned());
@@ -827,6 +809,13 @@ impl<E: KvEngine> SstImporter<E> {
             "rewrite_rule" => ?rewrite_rule,
             "speed_limit" => speed_limiter.speed_limit(),
         );
+        let cf = download_cf(basic_meta.get_cf_name(), &engine.cf_names())?;
+        if metas.values().any(|meta| meta.get_cf_name() != cf) {
+            return Err(Error::Io(io::Error::new(
+                ErrorKind::InvalidInput,
+                "batch_download requires all SSTs to have the same column family",
+            )));
+        }
         let output_path = self.dir.join_for_write(basic_meta)?;
         let lock_key = output_path.save.to_string_lossy().to_string();
         let lock_state = self.acquire_range_download_lock(
@@ -838,13 +827,15 @@ impl<E: KvEngine> SstImporter<E> {
         let res = lock_state
             .1
             .get_or_try_init(|| async {
+                let reused = self.try_reuse_existing_sst(&output_path.save, basic_meta)?;
                 self.remove_file_if_exists_no_throw(&output_path.temp);
-                if let Some(range) = self.try_reuse_existing_sst(&output_path.save, basic_meta)? {
+                if let Some(range) = reused {
                     return Ok(range);
                 }
                 self.download_files_ext_with_ssts_after_lock_check(
                     output_path,
                     basic_meta,
+                    cf,
                     metas,
                     backend,
                     rewrite_rule,
@@ -875,6 +866,7 @@ impl<E: KvEngine> SstImporter<E> {
         &self,
         output_path: crate::import_file::ImportPath,
         basic_meta: &SstMeta,
+        cf: CfName,
         metas: &HashMap<String, SstMeta>,
         backend: &StorageBackend,
         rewrite_rule: &RewriteRule,
@@ -884,7 +876,7 @@ impl<E: KvEngine> SstImporter<E> {
         ext: DownloadExt<'_>,
     ) -> Result<Option<Range>> {
         let mut sst_readers = Vec::new();
-        let clean_paths = Mutex::new(Vec::new());
+        let clean_paths = Mutex::new(Vec::<PathBuf>::new());
         defer! {
             for path in clean_paths.lock().unwrap().iter() {
                 self.remove_file_if_exists_no_throw(path)
@@ -919,8 +911,7 @@ impl<E: KvEngine> SstImporter<E> {
 
         let (range_start, range_end) =
             self.do_pre_rewrite(basic_meta, rewrite_rule, ext.req_type)?;
-        let cf = name_to_cf(basic_meta.get_cf_name()).unwrap();
-        let iter_option = batch_download_iter_options(cf, &range_end);
+        let iter_option = batch_download_iter_options(&range_end);
         let mut sst_iters = Vec::with_capacity(sst_readers.len());
         for sst_reader in &sst_readers {
             let sst_iter = sst_reader.reader().iter(iter_option.clone())?;
@@ -932,18 +923,23 @@ impl<E: KvEngine> SstImporter<E> {
             BinaryIterator::new(sst_iters)
         };
 
-        self.do_rewrite_keys(
-            output_path.save,
-            rewrite_rule,
-            range_start,
-            range_end,
-            &mut sst_iter,
-            cf,
-            engine,
-            ext.req_type,
-            Instant::now(),
-        )
-        .await
+        let result = self
+            .do_rewrite_keys(
+                &output_path.save,
+                rewrite_rule,
+                range_start,
+                range_end,
+                &mut sst_iter,
+                cf,
+                engine,
+                ext.req_type,
+                Instant::now(),
+            )
+            .await;
+        if result.is_err() {
+            self.remove_file_if_exists_no_throw(&output_path.save);
+        }
+        result
     }
 
     pub async fn download_files_ext_with_latest_mvcc(
@@ -962,6 +958,21 @@ impl<E: KvEngine> SstImporter<E> {
             "rewrite_rule" => ?rewrite_rule,
             "speed_limit" => speed_limiter.speed_limit(),
         );
+        let cfs = engine.cf_names();
+        download_cf(basic_meta.get_cf_name(), &cfs)?;
+        let mut has_write = false;
+        let mut has_default_input = false;
+        for meta in metas.values() {
+            let cf = download_cf(meta.get_cf_name(), &cfs)?;
+            has_write |= cf == CF_WRITE;
+            has_default_input |= cf == CF_DEFAULT;
+        }
+        if !has_write {
+            return Err(Error::Io(io::Error::new(
+                ErrorKind::InvalidInput,
+                "batch_download_latest_mvcc requires at least one write CF SST",
+            )));
+        }
         let mut write_meta = basic_meta.clone();
         write_meta.set_cf_name(CF_WRITE.to_owned());
         let write_path = self.dir.join_for_write(&write_meta)?;
@@ -971,8 +982,10 @@ impl<E: KvEngine> SstImporter<E> {
         let res = lock_state
             .1
             .get_or_try_init(|| async {
-                if let Some(result) = self.try_reuse_existing_latest_mvcc_ssts(basic_meta)? {
-                    return Ok(result);
+                if let Some(result) =
+                    self.try_reuse_existing_latest_mvcc_ssts(basic_meta, has_default_input)?
+                {
+                    return Ok(Some(result));
                 }
                 self.download_files_ext_with_latest_mvcc_after_lock_check(
                     write_path.clone(),
@@ -1015,7 +1028,7 @@ impl<E: KvEngine> SstImporter<E> {
         engine: E,
         ext: DownloadExt<'_>,
     ) -> Result<Option<DownloadFilesExtResult>> {
-        let clean_paths = Mutex::new(Vec::new());
+        let clean_paths = Mutex::new(Vec::<PathBuf>::new());
         defer! {
             for path in clean_paths.lock().unwrap().iter() {
                 self.remove_file_if_exists_no_throw(path)
@@ -1041,7 +1054,7 @@ impl<E: KvEngine> SstImporter<E> {
                 )
                 .await?;
             let reader = downloaded.open_reader(self.key_manager.clone())?;
-            readers_with_cf_name.push((reader, meta.get_cf_name().to_owned()));
+            readers_with_cf_name.push((reader, meta.get_cf_name()));
         }
 
         fail::fail_point!("download_files_ext_after_download", |msg| {
@@ -1054,69 +1067,54 @@ impl<E: KvEngine> SstImporter<E> {
         let mut write_sst_iters = Vec::new();
         let mut default_sst_iters = Vec::new();
         for (reader, cf_name) in &readers_with_cf_name {
-            let sst_iter = reader
-                .reader()
-                .iter(batch_download_iter_options(cf_name, &range_end))?;
-
-            match name_to_cf(cf_name) {
-                Some(CF_WRITE) => write_sst_iters.push(sst_iter),
-                Some(CF_DEFAULT) => default_sst_iters.push(sst_iter),
-                _ => {
-                    return Err(Error::Io(io::Error::new(
-                        ErrorKind::InvalidInput,
-                        format!(
-                            "unexpected column family {} in download_files_ext batch",
-                            cf_name
-                        ),
-                    )));
-                }
+            let reader = reader.reader();
+            if *cf_name == CF_WRITE {
+                write_sst_iters.push(reader.iter(batch_download_iter_options(&range_end))?);
+            } else {
+                // A selected write's start_ts can sort after its commit_ts.
+                // Only the write scan is bounded here. Default uses exact seeks.
+                default_sst_iters
+                    .push(reader.iter(batch_download_iter_options(&Bound::Unbounded))?);
             }
         }
 
-        if !write_sst_iters.is_empty() {
-            let mut write_iter = BinaryIterator::for_write_cf(write_sst_iters);
-            let mut default_iter = DefaultSeekIterator::new(default_sst_iters);
-            let mut wm = basic_meta.clone();
-            wm.set_cf_name(CF_WRITE.to_owned());
-            let write_path = self.dir.join_for_write(&wm)?;
-            let mut dm = basic_meta.clone();
-            dm.set_cf_name(CF_DEFAULT.to_owned());
-            let default_path = self.dir.join_for_write(&dm)?;
-            self.do_rewrite_keys_txn_write_default_merged(
-                write_path.save,
-                default_path.save,
-                rewrite_rule,
-                range_start,
-                range_end,
-                &mut write_iter,
-                &mut default_iter,
-                engine,
-                ext.req_type,
-                Instant::now(),
-            )
-            .await
-            .map(move |res| {
-                res.map(|(range, write_info, default_info)| {
-                    let mut ssts = Vec::with_capacity(2);
-                    let mut write_meta = wm;
-                    write_meta.set_length(write_info.file_size());
-                    ssts.push(write_meta);
+        let mut write_iter = BinaryIterator::for_write_cf(write_sst_iters);
+        let mut default_iter = DefaultSeekIterator::new(default_sst_iters);
+        let mut wm = basic_meta.clone();
+        wm.set_cf_name(CF_WRITE.to_owned());
+        let write_path = self.dir.join_for_write(&wm)?;
+        let mut dm = basic_meta.clone();
+        dm.set_cf_name(CF_DEFAULT.to_owned());
+        let default_path = self.dir.join_for_write(&dm)?;
+        self.do_rewrite_keys_txn_write_default_merged(
+            write_path.save,
+            default_path.save,
+            rewrite_rule,
+            range_start,
+            range_end,
+            &mut write_iter,
+            &mut default_iter,
+            engine,
+            ext.req_type,
+            Instant::now(),
+        )
+        .await
+        .map(move |res| {
+            res.map(|(range, write_info, default_info)| {
+                let mut ssts = Vec::with_capacity(2);
+                let mut write_meta = wm;
+                write_meta.set_length(write_info.file_size());
+                ssts.push(write_meta);
 
-                    if let Some(default_info) = default_info {
-                        let mut default_meta = dm;
-                        default_meta.set_length(default_info.file_size());
-                        ssts.push(default_meta);
-                    }
+                if let Some(default_info) = default_info {
+                    let mut default_meta = dm;
+                    default_meta.set_length(default_info.file_size());
+                    ssts.push(default_meta);
+                }
 
-                    DownloadFilesExtResult { range, ssts }
-                })
+                DownloadFilesExtResult { range, ssts }
             })
-        } else {
-            Err(Error::Io(io::Error::new(
-                ErrorKind::InvalidInput,
-                "batch_download_latest_mvcc requires write CF SSTs, optionally with default CF SSTs when Put records have no short value",
-            )))
-        }
+        })
     }
 
     pub fn enter_normal_mode(&self, db: E, mf: RocksDbMetricsFn) -> Result<bool> {
@@ -1232,40 +1230,20 @@ impl<E: KvEngine> SstImporter<E> {
             )
             .await;
 
-        // Clean up temporary file if download failed
-        if let Err(ref err) = result {
+        if let Err(err) = result {
             warn!("download failed, cleaning up temporary file";
                 "src_file" => src_file_name,
                 "dst_file" => %dst_file.display(),
                 "error" => %err
             );
-
-            // Attempt to remove the partially downloaded file
-            if dst_file.exists() {
-                if let Some(ref manager) = self.key_manager {
-                    if let Err(cleanup_err) = manager.delete_file(dst_file.to_str().unwrap(), None)
-                    {
-                        warn!("failed to remove encryption metadata for temporary file";
-                            "file" => %dst_file.display(),
-                            "error" => %cleanup_err
-                        );
-                    }
-                }
-                if let Err(cleanup_err) = file_system::remove_file(&dst_file) {
-                    warn!("failed to remove temporary file after download failure";
-                        "file" => %dst_file.display(),
-                        "error" => %cleanup_err
-                    );
-                }
-            }
+            self.remove_file_if_exists_no_throw(&dst_file);
+            return Err(Error::CannotReadExternalStorage {
+                url: util::url_for(&ext_storage),
+                name: src_file_name.to_owned(),
+                local_path: dst_file,
+                err,
+            });
         }
-
-        result.map_err(|e| Error::CannotReadExternalStorage {
-            url: util::url_for(&ext_storage),
-            name: src_file_name.to_owned(),
-            local_path: dst_file.clone(),
-            err: e,
-        })?;
 
         // Only record successful download bytes
         IMPORTER_DOWNLOAD_BYTES.observe(file_length as _);
@@ -1350,7 +1328,7 @@ impl<E: KvEngine> SstImporter<E> {
             }
 
             for f in shrink_files {
-                self.remove_file_no_throw(&f);
+                self.remove_file_if_exists_no_throw(&f);
             }
             shrink_file_count
         } else {
@@ -1379,7 +1357,8 @@ impl<E: KvEngine> SstImporter<E> {
     }
 
     fn request_download_sst_cache(&self, size: u64) -> Option<OwnedAllocated> {
-        if self.download_to_disk_only() {
+        // A zero length means the SST size is unknown. Keep it on disk.
+        if size == 0 || self.download_to_disk_only() {
             return None;
         }
         let size = usize::try_from(size).ok()?;
@@ -1932,8 +1911,9 @@ impl<E: KvEngine> SstImporter<E> {
 
     async fn do_download_ext_after_lock_check(
         &self,
-        path: crate::import_file::ImportPath,
+        path: &crate::import_file::ImportPath,
         meta: &SstMeta,
+        cf_name: CfName,
         backend: &StorageBackend,
         name: &str,
         rewrite_rule: &RewriteRule,
@@ -1954,7 +1934,7 @@ impl<E: KvEngine> SstImporter<E> {
         .await?;
 
         // now validate the SST file.
-        let dst_file_name = path.temp.to_str().unwrap();
+        let dst_file_name = sst_path_str(&path.temp)?;
         let sst_reader = E::SstReader::open(dst_file_name, self.key_manager.clone())?;
         sst_reader.verify_checksum()?;
 
@@ -2049,14 +2029,8 @@ impl<E: KvEngine> SstImporter<E> {
 
         if let Some(range) = direct_retval {
             if let Some(key_manager) = &self.key_manager {
-                let temp_str = path
-                    .temp
-                    .to_str()
-                    .ok_or_else(|| Error::InvalidSstPath(path.temp.clone()))?;
-                let save_str = path
-                    .save
-                    .to_str()
-                    .ok_or_else(|| Error::InvalidSstPath(path.save.clone()))?;
+                let temp_str = sst_path_str(&path.temp)?;
+                let save_str = sst_path_str(&path.save)?;
                 key_manager.link_file(temp_str, save_str)?;
                 let r = file_system::rename(&path.temp, &path.save);
                 let del_file = if r.is_ok() { temp_str } else { save_str };
@@ -2074,10 +2048,8 @@ impl<E: KvEngine> SstImporter<E> {
         }
 
         // perform iteration and key rewrite.
-        let mut data_key = keys::DATA_PREFIX_KEY.to_vec();
-        let data_key_prefix_len = keys::DATA_PREFIX_KEY.len();
-        let mut user_key = new_prefix.to_vec();
-        let user_key_prefix_len = new_prefix.len();
+        let mut rewriter = DownloadKeyRewriter::new(rewrite_rule, req_type);
+        let mut data_key = Vec::new();
         let mut first_key = None;
 
         match range_start {
@@ -2088,76 +2060,33 @@ impl<E: KvEngine> SstImporter<E> {
         // SST writer must not be opened in gRPC threads, because it may be
         // blocked for a long time due to IO, especially, when encryption at rest
         // is enabled, and it leads to gRPC keepalive timeout.
-        let cf_name = name_to_cf(meta.get_cf_name()).unwrap();
         let mut sst_writer = <E as SstExt>::SstWriterBuilder::new()
             .set_db(&engine)
             .set_cf(cf_name)
             .set_compression_type(self.compression_types.get(cf_name).copied())
-            .build(path.save.to_str().unwrap())
-            .unwrap();
+            .build(sst_path_str(&path.save)?)?;
 
         let mut yield_check =
             RescheduleChecker::new(tokio::task::yield_now, Duration::from_millis(10));
         let mut count = 0;
         while iter.valid()? {
-            let mut old_key = Cow::Borrowed(keys::origin_key(iter.key()));
-            let mut ts = None;
-
-            if is_after_end_bound(old_key.as_ref(), &range_end) {
+            // Count scanned entries, including those discarded by the timestamp filter.
+            count += 1;
+            if count >= 1024 {
+                count = 0;
+                yield_check.check().await;
+            }
+            let origin = keys::origin_key(iter.key());
+            if is_after_end_bound(origin, &range_end) {
                 break;
             }
 
-            if req_type == DownloadRequestType::Keyspace {
-                ts = Some(Key::decode_ts_bytes_from(old_key.as_ref())?.to_owned());
-                old_key = {
-                    let mut key = old_key.to_vec();
-                    decode_bytes_in_place(&mut key, false)?;
-                    Cow::Owned(key)
-                };
-            }
-
-            if !old_key.starts_with(old_prefix) {
-                return Err(Error::WrongKeyPrefix {
-                    what: "Key in SST",
-                    key: keys::origin_key(iter.key()).to_vec(),
-                    prefix: old_prefix.to_vec(),
-                });
-            }
-
-            data_key.truncate(data_key_prefix_len);
-            user_key.truncate(user_key_prefix_len);
-            user_key.extend_from_slice(&old_key[old_prefix.len()..]);
-            if req_type == DownloadRequestType::Keyspace {
-                data_key.extend(encode_bytes(&user_key));
-                data_key.extend(ts.unwrap());
-            } else {
-                data_key.extend_from_slice(&user_key);
+            if !rewriter.rewrite(origin, &mut data_key)? {
+                iter.next()?;
+                continue;
             }
 
             let mut value = Cow::Borrowed(iter.value());
-
-            if rewrite_rule.ignore_after_timestamp != 0 {
-                let ts = Key::decode_ts_from(iter.key())?;
-                if ts > TimeStamp::new(rewrite_rule.ignore_after_timestamp) {
-                    iter.next()?;
-                    INPORTER_DOWNLOAD_COMPACT_KEYS_COUNT
-                        .with_label_values(&["after"])
-                        .inc();
-                    continue;
-                }
-            }
-            if rewrite_rule.ignore_before_timestamp != 0 {
-                // Let the client decide the ts here for default/write CF.
-                // Normally the ts in default CF is less than the ts in write CF.
-                let ts = Key::decode_ts_from(iter.key())?;
-                if ts < TimeStamp::new(rewrite_rule.ignore_before_timestamp) {
-                    iter.next()?;
-                    INPORTER_DOWNLOAD_COMPACT_KEYS_COUNT
-                        .with_label_values(&["before"])
-                        .inc();
-                    continue;
-                }
-            }
 
             if rewrite_rule.new_timestamp != 0 {
                 data_key = Key::from_encoded(data_key)
@@ -2185,18 +2114,13 @@ impl<E: KvEngine> SstImporter<E> {
             }
 
             sst_writer.put(&data_key, &value)?;
-            count += 1;
-            if count >= 1024 {
-                count = 0;
-                yield_check.check().await;
-            }
             iter.next()?;
             if first_key.is_none() {
                 first_key = Some(keys::origin_key(&data_key).to_vec());
             }
         }
 
-        self.remove_file_no_throw(&path.temp);
+        self.remove_file_if_exists_no_throw(&path.temp);
 
         IMPORTER_DOWNLOAD_DURATION
             .with_label_values(&["rewrite"])
@@ -2204,20 +2128,20 @@ impl<E: KvEngine> SstImporter<E> {
 
         if let Some(start_key) = first_key {
             let start_finish = Instant::now();
-            sst_writer.finish()?;
+            let info = sst_writer.finish()?;
             IMPORTER_DOWNLOAD_DURATION
                 .with_label_values(&["finish"])
                 .observe(start_finish.saturating_elapsed().as_secs_f64());
 
             let mut final_range = Range::default();
             final_range.set_start(start_key);
-            final_range.set_end(keys::origin_key(&data_key).to_vec());
+            final_range.set_end(keys::origin_key(info.largest_key()).to_vec());
             Ok(Some(final_range))
         } else {
             // nothing is written: prevents finishing the SST at all.
             // also delete the empty sst file that is created when creating sst_writer
             drop(sst_writer);
-            self.remove_file_no_throw(&path.save);
+            self.remove_file_if_exists_no_throw(&path.save);
             Ok(None)
         }
     }
@@ -2355,26 +2279,15 @@ impl<E: KvEngine> SstImporter<E> {
         }
     }
 
-    fn remove_file_no_throw(&self, path_buf: &PathBuf) {
-        // remove from file system
-        if let Err(e) = file_system::remove_file(path_buf) {
-            warn!("failed to remove file"; "filename" => ?path_buf, "error" => ?e);
-        }
-        // remove tracking from key manager if needed
-        if let Some(key_manager) = self.key_manager.as_ref() {
-            if let Err(e) = key_manager.delete_file(&path_buf.to_string_lossy(), None) {
-                warn!("failed to remove file from key manager"; "filename" => ?path_buf, "error" => ?e);
-            }
-        }
-    }
-
-    fn remove_file_if_exists_no_throw(&self, path_buf: &PathBuf) {
-        if let Err(e) = file_system::delete_file_if_exist(path_buf) {
-            warn!("failed to remove file"; "filename" => ?path_buf, "error" => ?e);
+    fn remove_file_if_exists_no_throw(&self, path: &Path) {
+        // Keep the encryption metadata until the file is gone.
+        if let Err(e) = file_system::delete_file_if_exist(path) {
+            warn!("failed to remove file"; "filename" => ?path, "error" => ?e);
+            return;
         }
         if let Some(key_manager) = self.key_manager.as_ref() {
-            if let Err(e) = key_manager.delete_file(&path_buf.to_string_lossy(), None) {
-                warn!("failed to remove file from key manager"; "filename" => ?path_buf, "error" => ?e);
+            if let Err(e) = key_manager.delete_file(&path.to_string_lossy(), None) {
+                warn!("failed to remove file from key manager"; "filename" => ?path, "error" => ?e);
             }
         }
     }
@@ -2416,22 +2329,21 @@ fn is_before_start_bound<K: AsRef<[u8]>>(value: &[u8], bound: &Bound<K>) -> bool
     }
 }
 
-fn batch_download_iter_options(cf: &str, range_end: &Bound<Vec<u8>>) -> IterOptions {
+// Stop the merge from scanning out-of-range empty values and locks.
+fn batch_download_iter_options(range_end: &Bound<Vec<u8>>) -> IterOptions {
     let mut opts = IterOptions::default();
     opts.set_fill_cache(false);
-    if cf == CF_WRITE {
-        let upper = match range_end {
-            Bound::Unbounded => return opts,
-            Bound::Excluded(end) => keys::data_key(end),
-            Bound::Included(end) => {
-                // RocksDB's upper bound is exclusive. Appending zero includes the exact key.
-                let mut upper = keys::data_key(end);
-                upper.push(0);
-                upper
-            }
-        };
-        opts.set_vec_upper_bound(upper, 0);
-    }
+    let upper = match range_end {
+        Bound::Unbounded => return opts,
+        Bound::Excluded(end) => keys::data_key(end),
+        Bound::Included(end) => {
+            // RocksDB's upper bound is exclusive. Appending zero includes the exact key.
+            let mut upper = keys::data_key(end);
+            upper.push(0);
+            upper
+        }
+    };
+    opts.set_vec_upper_bound(upper, 0);
     opts
 }
 
@@ -2440,6 +2352,92 @@ fn is_after_end_bound<K: AsRef<[u8]>>(value: &[u8], bound: &Bound<K>) -> bool {
         Bound::Unbounded => false,
         Bound::Included(b) => *value > *b.as_ref(),
         Bound::Excluded(b) => *value >= *b.as_ref(),
+    }
+}
+
+/// Shared by single-file and batch downloads that rewrite one CF at a time.
+struct DownloadKeyRewriter<'a> {
+    old_prefix: &'a [u8],
+    new_prefix: &'a [u8],
+    req_type: DownloadRequestType,
+    decoded_key: Vec<u8>,
+    user_key: Vec<u8>,
+    before: Option<(u64, prometheus::IntCounter)>,
+    after: Option<(u64, prometheus::IntCounter)>,
+}
+
+impl<'a> DownloadKeyRewriter<'a> {
+    fn new(rule: &'a RewriteRule, req_type: DownloadRequestType) -> Self {
+        let bound = |ts, label| {
+            (ts != 0).then(|| {
+                (
+                    ts,
+                    INPORTER_DOWNLOAD_COMPACT_KEYS_COUNT.with_label_values(&[label]),
+                )
+            })
+        };
+        Self {
+            old_prefix: rule.get_old_key_prefix(),
+            new_prefix: rule.get_new_key_prefix(),
+            req_type,
+            decoded_key: Vec::new(),
+            user_key: rule.get_new_key_prefix().to_vec(),
+            before: bound(rule.ignore_before_timestamp, "before"),
+            after: bound(rule.ignore_after_timestamp, "after"),
+        }
+    }
+
+    /// Return false for filtered entries, leaving the output buffer untouched.
+    fn rewrite(&mut self, origin: &[u8], data_key: &mut Vec<u8>) -> Result<bool> {
+        let (old_key, ts) = if self.req_type == DownloadRequestType::Keyspace {
+            let ts = Key::decode_ts_bytes_from(origin)?;
+            self.decoded_key.clear();
+            self.decoded_key.extend_from_slice(origin);
+            decode_bytes_in_place(&mut self.decoded_key, false)?;
+            (self.decoded_key.as_slice(), Some(ts))
+        } else {
+            (origin, None)
+        };
+
+        let suffix =
+            old_key
+                .strip_prefix(self.old_prefix)
+                .ok_or_else(|| Error::WrongKeyPrefix {
+                    what: "Key in SST",
+                    key: origin.to_vec(),
+                    prefix: self.old_prefix.to_vec(),
+                })?;
+
+        // Validate the prefix even for discarded entries. BR supplies inclusive
+        // bounds per CF. With both bounds disabled, raw keys need no timestamp.
+        if self.after.is_some() || self.before.is_some() {
+            let timestamp = Key::decode_ts_from(origin)?.into_inner();
+            if let Some((after, count)) = &self.after {
+                if timestamp > *after {
+                    count.inc();
+                    return Ok(false);
+                }
+            }
+            if let Some((before, count)) = &self.before {
+                if timestamp < *before {
+                    count.inc();
+                    return Ok(false);
+                }
+            }
+        }
+
+        data_key.clear();
+        data_key.extend_from_slice(keys::DATA_PREFIX_KEY);
+        if let Some(ts) = ts {
+            self.user_key.truncate(self.new_prefix.len());
+            self.user_key.extend_from_slice(suffix);
+            data_key.encode_bytes(&self.user_key, false)?;
+            data_key.extend_from_slice(ts);
+        } else {
+            data_key.extend_from_slice(self.new_prefix);
+            data_key.extend_from_slice(suffix);
+        }
+        Ok(true)
     }
 }
 
@@ -2461,7 +2459,7 @@ impl<'a> KeyspaceKeyRewriteScratch<'a> {
     }
 
     fn build_download_data_key(&mut self, origin: &[u8], data_key: &mut Vec<u8>) -> Result<()> {
-        let ts = Key::decode_ts_bytes_from(origin)?.to_owned();
+        let ts = Key::decode_ts_bytes_from(origin)?;
         self.decoded_key_buf.clear();
         self.decoded_key_buf.extend_from_slice(origin);
         decode_bytes_in_place(&mut self.decoded_key_buf, false)?;
@@ -2479,8 +2477,8 @@ impl<'a> KeyspaceKeyRewriteScratch<'a> {
             .extend_from_slice(self.new_prefix);
         self.keyspace_user_key_buf
             .extend_from_slice(&self.decoded_key_buf[self.old_prefix.len()..]);
-        data_key.extend(encode_bytes(&self.keyspace_user_key_buf));
-        data_key.extend_from_slice(&ts);
+        data_key.encode_bytes(&self.keyspace_user_key_buf, false)?;
+        data_key.extend_from_slice(ts);
         Ok(())
     }
 }
@@ -2565,7 +2563,7 @@ impl<E: KvEngine> SstImporter<E> {
         )
         .await?;
 
-        let dst_file_name = path.temp.to_str().unwrap();
+        let dst_file_name = sst_path_str(&path.temp)?;
 
         debug!("downloaded file"; "meta" => ?meta, "name" => name, "path" => dst_file_name);
 
@@ -2621,30 +2619,30 @@ impl<E: KvEngine> SstImporter<E> {
         Ok((range_start, range_end))
     }
 
-    async fn do_rewrite_keys<'a, Iter: Iterator>(
-        &'a self,
-        dst_file_name: PathBuf,
-        rewrite_rule: &'a RewriteRule,
+    async fn do_rewrite_keys(
+        &self,
+        dst_file_name: &Path,
+        rewrite_rule: &RewriteRule,
         range_start: Bound<Vec<u8>>,
         range_end: Bound<Vec<u8>>,
-        iter: &'a mut Iter,
+        iter: &mut BinaryIterator<'_>,
         cf_name: CfName,
         engine: E,
         req_type: DownloadRequestType,
         start_rewrite: Instant,
     ) -> Result<Option<Range>> {
-        let old_prefix = rewrite_rule.get_old_key_prefix();
-        let new_prefix = rewrite_rule.get_new_key_prefix();
         // perform iteration and key rewrite.
-        let mut data_key = keys::DATA_PREFIX_KEY.to_vec();
-        let data_key_prefix_len = keys::DATA_PREFIX_KEY.len();
-        let mut user_key = new_prefix.to_vec();
-        let user_key_prefix_len = new_prefix.len();
+        let mut rewriter = DownloadKeyRewriter::new(rewrite_rule, req_type);
+        let mut data_key = Vec::new();
         let mut first_key = None;
 
+        let mut iter = iter.cooperative(RescheduleChecker::new(
+            tokio::task::yield_now,
+            Duration::from_millis(10),
+        ));
         match range_start {
-            Bound::Unbounded => iter.seek_to_first()?,
-            Bound::Included(s) => iter.seek(&keys::data_key(&s))?,
+            Bound::Unbounded => iter.seek(None).await?,
+            Bound::Included(s) => iter.seek(Some(&keys::data_key(&s))).await?,
             Bound::Excluded(_) => unreachable!(),
         };
         // SST writer must not be opened in gRPC threads, because it may be
@@ -2654,71 +2652,20 @@ impl<E: KvEngine> SstImporter<E> {
             .set_db(&engine)
             .set_cf(cf_name)
             .set_compression_type(self.compression_types.get(cf_name).copied())
-            .build(dst_file_name.to_str().unwrap())
-            .unwrap();
+            .build(sst_path_str(dst_file_name)?)?;
 
-        let mut yield_check =
-            RescheduleChecker::new(tokio::task::yield_now, Duration::from_millis(10));
-        let mut count = 0;
-        while iter.valid()? {
-            let mut old_key = Cow::Borrowed(keys::origin_key(iter.key()));
-            let mut ts = None;
-
-            if is_after_end_bound(old_key.as_ref(), &range_end) {
+        while iter.valid() {
+            let origin = keys::origin_key(iter.key());
+            if is_after_end_bound(origin, &range_end) {
                 break;
             }
 
-            if req_type == DownloadRequestType::Keyspace {
-                ts = Some(Key::decode_ts_bytes_from(old_key.as_ref())?.to_owned());
-                old_key = {
-                    let mut key = old_key.to_vec();
-                    decode_bytes_in_place(&mut key, false)?;
-                    Cow::Owned(key)
-                };
-            }
-
-            if !old_key.starts_with(old_prefix) {
-                return Err(Error::WrongKeyPrefix {
-                    what: "Key in SST",
-                    key: keys::origin_key(iter.key()).to_vec(),
-                    prefix: old_prefix.to_vec(),
-                });
-            }
-
-            data_key.truncate(data_key_prefix_len);
-            user_key.truncate(user_key_prefix_len);
-            user_key.extend_from_slice(&old_key[old_prefix.len()..]);
-            if req_type == DownloadRequestType::Keyspace {
-                data_key.extend(encode_bytes(&user_key));
-                data_key.extend(ts.unwrap());
-            } else {
-                data_key.extend_from_slice(&user_key);
+            if !rewriter.rewrite(origin, &mut data_key)? {
+                iter.next().await?;
+                continue;
             }
 
             let mut value = Cow::Borrowed(iter.value());
-
-            if rewrite_rule.ignore_after_timestamp != 0 {
-                let ts = Key::decode_ts_from(iter.key())?;
-                if ts > TimeStamp::new(rewrite_rule.ignore_after_timestamp) {
-                    iter.next()?;
-                    INPORTER_DOWNLOAD_COMPACT_KEYS_COUNT
-                        .with_label_values(&["after"])
-                        .inc();
-                    continue;
-                }
-            }
-            if rewrite_rule.ignore_before_timestamp != 0 {
-                // Let the client decide the ts here for default/write CF.
-                // Normally the ts in default CF is less than the ts in write CF.
-                let ts = Key::decode_ts_from(iter.key())?;
-                if ts < TimeStamp::new(rewrite_rule.ignore_before_timestamp) {
-                    iter.next()?;
-                    INPORTER_DOWNLOAD_COMPACT_KEYS_COUNT
-                        .with_label_values(&["before"])
-                        .inc();
-                    continue;
-                }
-            }
 
             if rewrite_rule.new_timestamp != 0 {
                 data_key = Key::from_encoded(data_key)
@@ -2746,12 +2693,7 @@ impl<E: KvEngine> SstImporter<E> {
             }
 
             sst_writer.put(&data_key, &value)?;
-            count += 1;
-            if count >= 1024 {
-                count = 0;
-                yield_check.check().await;
-            }
-            iter.next()?;
+            iter.next().await?;
             if first_key.is_none() {
                 first_key = Some(keys::origin_key(&data_key).to_vec());
             }
@@ -2763,20 +2705,20 @@ impl<E: KvEngine> SstImporter<E> {
 
         if let Some(start_key) = first_key {
             let start_finish = Instant::now();
-            sst_writer.finish()?;
+            let info = sst_writer.finish()?;
             IMPORTER_DOWNLOAD_DURATION
                 .with_label_values(&["finish"])
                 .observe(start_finish.saturating_elapsed().as_secs_f64());
 
             let mut final_range = Range::default();
             final_range.set_start(start_key);
-            final_range.set_end(keys::origin_key(&data_key).to_vec());
+            final_range.set_end(keys::origin_key(info.largest_key()).to_vec());
             Ok(Some(final_range))
         } else {
             // nothing is written: prevents finishing the SST at all.
             // also delete the empty sst file that is created when creating sst_writer
             drop(sst_writer);
-            self.remove_file_no_throw(&dst_file_name);
+            self.remove_file_if_exists_no_throw(dst_file_name);
             Ok(None)
         }
     }
@@ -2832,9 +2774,13 @@ impl<E: KvEngine> SstImporter<E> {
         let old_prefix = rewrite_rule.get_old_key_prefix();
         let new_prefix = rewrite_rule.get_new_key_prefix();
 
+        let mut write_iter = write_iter.cooperative(RescheduleChecker::new(
+            tokio::task::yield_now,
+            Duration::from_millis(10),
+        ));
         match range_start {
-            Bound::Unbounded => write_iter.seek_to_first()?,
-            Bound::Included(s) => write_iter.seek(&keys::data_key(&s))?,
+            Bound::Unbounded => write_iter.seek(None).await?,
+            Bound::Included(s) => write_iter.seek(Some(&keys::data_key(&s))).await?,
             Bound::Excluded(_) => unreachable!(),
         };
 
@@ -2843,19 +2789,14 @@ impl<E: KvEngine> SstImporter<E> {
                 .set_db(&engine)
                 .set_cf(CF_WRITE)
                 .set_compression_type(self.compression_types.get(CF_WRITE).copied())
-                .build(write_dst.to_str().unwrap())
-                .unwrap();
+                .build(sst_path_str(&write_dst)?)?;
 
             let mut default_writer = <E as SstExt>::SstWriterBuilder::new()
                 .set_db(&engine)
                 .set_cf(CF_DEFAULT)
                 .set_compression_type(self.compression_types.get(CF_DEFAULT).copied())
-                .build(default_dst.to_str().unwrap())
-                .unwrap();
+                .build(sst_path_str(&default_dst)?)?;
 
-            let mut yield_check =
-                RescheduleChecker::new(tokio::task::yield_now, Duration::from_millis(10));
-            let mut count = 0u64;
             let mut first_origin: Option<Vec<u8>> = None;
             let mut wrote_default = false;
             let mut user_key_buf = Vec::new();
@@ -2871,7 +2812,7 @@ impl<E: KvEngine> SstImporter<E> {
             let ignore_before_ts = (rewrite_rule.ignore_before_timestamp != 0)
                 .then(|| TimeStamp::new(rewrite_rule.ignore_before_timestamp));
 
-            'outer: while write_iter.valid()? {
+            'outer: while write_iter.valid() {
                 let origin = keys::origin_key(write_iter.key());
                 if is_after_end_bound(origin, &range_end) {
                     break;
@@ -2883,13 +2824,7 @@ impl<E: KvEngine> SstImporter<E> {
                 user_key_buf.extend_from_slice(user_key);
 
                 let mut is_first_version_for_key = true;
-                while write_iter.valid()? {
-                    count += 1;
-                    if count >= 1024 {
-                        count = 0;
-                        yield_check.check().await;
-                    }
-
+                while write_iter.valid() {
                     let write_origin = keys::origin_key(write_iter.key());
                     if is_first_version_for_key {
                         is_first_version_for_key = false;
@@ -2906,12 +2841,12 @@ impl<E: KvEngine> SstImporter<E> {
                     let commit_ts = Key::decode_ts_from(write_origin)?;
                     if ignore_after_ts.is_some_and(|ts| commit_ts > ts) {
                         compact_after_count.inc();
-                        write_iter.next()?;
+                        write_iter.next().await?;
                         continue;
                     }
                     if ignore_before_ts.is_some_and(|ts| commit_ts < ts) {
                         compact_before_count.inc();
-                        write_iter.next()?;
+                        write_iter.next().await?;
                         continue;
                     }
 
@@ -2968,8 +2903,8 @@ impl<E: KvEngine> SstImporter<E> {
                                 first_origin = Some(keys::origin_key(&write_data_key).to_vec());
                             }
 
-                            write_iter.next()?;
-                            while write_iter.valid()? {
+                            write_iter.next().await?;
+                            while write_iter.valid() {
                                 let write_origin = keys::origin_key(write_iter.key());
                                 let cur_user_key = Key::truncate_ts_for(write_origin)?;
                                 if cur_user_key != user_key_buf.as_slice() {
@@ -2978,13 +2913,13 @@ impl<E: KvEngine> SstImporter<E> {
                                 if is_after_end_bound(write_origin, &range_end) {
                                     break;
                                 }
-                                write_iter.next()?;
+                                write_iter.next().await?;
                             }
 
                             continue 'outer;
                         }
                         WriteType::Lock | WriteType::Rollback => {
-                            write_iter.next()?;
+                            write_iter.next().await?;
                         }
                     }
                 }
@@ -2997,8 +2932,8 @@ impl<E: KvEngine> SstImporter<E> {
             if first_origin.is_none() {
                 drop(write_writer);
                 drop(default_writer);
-                self.remove_file_no_throw(&write_dst);
-                self.remove_file_no_throw(&default_dst);
+                self.remove_file_if_exists_no_throw(&write_dst);
+                self.remove_file_if_exists_no_throw(&default_dst);
                 return Ok(None);
             }
 
@@ -3011,7 +2946,7 @@ impl<E: KvEngine> SstImporter<E> {
                 Some(info)
             } else {
                 drop(default_writer);
-                self.remove_file_no_throw(&default_dst);
+                self.remove_file_if_exists_no_throw(&default_dst);
                 None
             };
 
@@ -3037,8 +2972,8 @@ impl<E: KvEngine> SstImporter<E> {
         .await;
 
         if let Err(err) = rewrite_res {
-            self.remove_file_no_throw(&write_dst);
-            self.remove_file_no_throw(&default_dst);
+            self.remove_file_if_exists_no_throw(&write_dst);
+            self.remove_file_if_exists_no_throw(&default_dst);
             return Err(err);
         }
 
@@ -3745,6 +3680,41 @@ mod tests {
     }
 
     #[test]
+    fn test_read_external_storage_into_file_length_limit() {
+        use futures_util::stream::{TryStreamExt, iter};
+
+        let copy = |expected_length| {
+            let input = iter([Ok(&b"abc"[..]), Ok(&b"def"[..])]).into_async_read();
+            let mut output = Vec::new();
+            let result = block_on_external_io(external_storage::read_external_storage_into_file(
+                input,
+                &mut output,
+                &Limiter::new(f64::INFINITY),
+                expected_length,
+                None,
+                external_storage::MIN_READ_SPEED,
+                None,
+                None,
+            ));
+            (result, output)
+        };
+
+        // Reject the first chunk that would exceed the limit, even across reads.
+        for (limit, prefix) in [(2, &b""[..]), (3, &b"abc"[..]), (5, &b"abc"[..])] {
+            let (result, output) = copy(limit);
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+            assert_eq!(output, prefix);
+        }
+        for limit in [0, 6] {
+            let (result, output) = copy(limit);
+            result.unwrap();
+            assert_eq!(output, b"abcdef");
+        }
+        let (result, _) = copy(7);
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
     fn test_read_external_storage_into_file_timed_out() {
         use futures_util::stream::{TryStreamExt, pending};
 
@@ -3936,8 +3906,8 @@ mod tests {
     }
 
     #[test]
-    fn test_do_download_sst_file_try_memory_uses_mem() {
-        let (_ext_sst_dir, backend, meta) = create_sample_external_sst_file().unwrap();
+    fn test_do_download_sst_file_try_memory_requires_known_length() {
+        let (_ext_sst_dir, backend, mut meta) = create_sample_external_sst_file().unwrap();
         let importer_dir = tempfile::tempdir().unwrap();
         let importer = SstImporter::<TestEngine>::new(
             &Config::default(),
@@ -3951,26 +3921,45 @@ mod tests {
 
         let path = importer.dir.join_for_write(&meta).unwrap();
         file_system::write(&path.temp, b"stale temp file").unwrap();
-        let downloaded = importer
-            ._download_rt
-            .block_on(importer.do_download_sst_file(
-                &path,
-                &meta,
-                &backend,
-                "sample.sst",
-                None,
-                &Limiter::new(f64::INFINITY),
-                "",
-                true,
-            ))
-            .unwrap();
+        let download = |meta: &SstMeta| {
+            importer
+                ._download_rt
+                .block_on(importer.do_download_sst_file(
+                    &path,
+                    meta,
+                    &backend,
+                    "sample.sst",
+                    None,
+                    &Limiter::new(f64::INFINITY),
+                    "",
+                    true,
+                ))
+        };
 
+        let downloaded = download(&meta).unwrap();
         assert!(
             matches!(&downloaded, DownloadedSstFile::Mem(_)),
             "{:?}",
             downloaded
         );
+        assert_eq!(importer.memory_quota.in_use() as u64, meta.length);
         assert!(!path.temp.exists());
+        check_downloaded_sample_sst_file(&downloaded);
+        drop(downloaded);
+        assert_eq!(importer.memory_quota.in_use(), 0);
+
+        meta.set_length(meta.length - 1);
+        assert!(matches!(
+            download(&meta),
+            Err(Error::CannotReadExternalStorage { err, .. }) if err.kind() == ErrorKind::InvalidData
+        ));
+        assert_eq!(importer.memory_quota.in_use(), 0);
+        assert!(!path.temp.exists());
+
+        meta.set_length(0);
+        let downloaded = download(&meta).unwrap();
+        assert!(matches!(&downloaded, DownloadedSstFile::Disk(_)));
+        assert!(path.temp.exists());
         check_downloaded_sample_sst_file(&downloaded);
     }
 
@@ -4393,38 +4382,62 @@ mod tests {
     }
 
     #[test]
-    fn test_download_sst_removes_corrupt_save_file_and_redownloads() {
-        let (_ext_sst_dir, backend, meta) = create_sample_external_sst_file().unwrap();
-
-        let importer_dir = tempfile::tempdir().unwrap();
-        let cfg = Config::default();
+    fn test_download_reuse_error_preserves_local_sst() {
+        let (source, backend, meta) = create_sample_external_sst_file().unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let importer =
-            SstImporter::<TestEngine>::new(&cfg, &importer_dir, None, ApiVersion::V1, false)
+            SstImporter::<TestEngine>::new(&Config::default(), &dir, None, ApiVersion::V1, false)
                 .unwrap();
-        let path = importer.dir.join_for_write(&meta).unwrap();
-        if let Some(parent) = path.save.parent() {
-            file_system::create_dir_all(parent).unwrap();
-        }
-        file_system::write(&path.save, b"not an SST file").unwrap();
-
         let db = create_sst_test_engine().unwrap();
-        let range = importer
-            .download(
-                &meta,
-                &backend,
-                "sample.sst",
-                &RewriteRule::default(),
-                None,
-                Limiter::new(f64::INFINITY),
-                db,
-            )
-            .unwrap()
-            .unwrap();
+        let runtime = Runtime::new().unwrap();
+        let rule = RewriteRule::default();
+        let mut corrupt = std::fs::read(source.path().join("sample.sst")).unwrap();
+        // A broken footer could be mistaken for an encrypted backup by BR.
+        corrupt.pop();
 
-        assert_eq!(range.get_start(), b"t123_r01");
-        assert_eq!(range.get_end(), b"t123_r13");
-        let sst_reader = new_sst_reader(path.save.to_str().unwrap(), None);
-        sst_reader.verify_checksum().unwrap();
+        for batch in [false, true] {
+            let download = |output: &SstMeta| {
+                let limiter = Limiter::new(f64::INFINITY);
+                if batch {
+                    let metas = HashMap::from([("sample.sst".to_owned(), output.clone())]);
+                    runtime.block_on(importer.download_files_ext_with_ssts(
+                        output,
+                        &metas,
+                        &backend,
+                        &rule,
+                        None,
+                        limiter,
+                        db.clone(),
+                        DownloadExt::default(),
+                    ))
+                } else {
+                    importer.download(
+                        output,
+                        &backend,
+                        "sample.sst",
+                        &rule,
+                        None,
+                        limiter,
+                        db.clone(),
+                    )
+                }
+            };
+            let mut output = meta.clone();
+            output.set_uuid(Uuid::new_v4().as_bytes().to_vec());
+            let path = importer.dir.join_for_write(&output).unwrap();
+            std::fs::write(&path.save, &corrupt).unwrap();
+            let err: kvproto::import_sstpb::Error = download(&output).unwrap_err().into();
+            assert_eq!(err.get_message(), "failed to reuse local SST");
+            assert_eq!(std::fs::read(&path.save).unwrap(), corrupt);
+
+            // The outer BR retry uses a fresh UUID and the same source file.
+            output.set_uuid(Uuid::new_v4().as_bytes().to_vec());
+            let range = download(&output).unwrap().unwrap();
+            assert_eq!(range.get_start(), b"t123_r01");
+            assert_eq!(range.get_end(), b"t123_r13");
+            importer.verify_checksum(&[output]).unwrap();
+            assert_eq!(std::fs::read(&path.save).unwrap(), corrupt);
+        }
     }
 
     #[test]
@@ -4588,6 +4601,111 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn test_download_skips_key_encoding_outside_timestamp_range() {
+        let rule = new_compacted_file_rewrite_rule(b"t123", b"t567", 0, 3, 5);
+        let mut rewriter = DownloadKeyRewriter::new(&rule, DownloadRequestType::Keyspace);
+        let mut output = Vec::new();
+        for ts in [3, 2, 6, 5] {
+            let key = get_encoded_key(b"t123_r01", ts);
+            let kept = rewriter
+                .rewrite(keys::origin_key(&key), &mut output)
+                .unwrap();
+            assert_eq!(kept, matches!(ts, 3 | 5));
+            // Filtered keys must leave the last encoded key intact.
+            let expected_ts = if ts == 5 { 5 } else { 3 };
+            assert_eq!(output, get_encoded_key(b"t567_r01", expected_ts));
+        }
+    }
+
+    #[test]
+    fn test_download_filtered_range_matches_reused_sst() {
+        let (_source, backend, mut meta) = create_sample_external_sst_file_txn_default().unwrap();
+        let (_empty, empty_backend) = create_empty_local_backend();
+        let dir = tempfile::tempdir().unwrap();
+        let importer =
+            SstImporter::<TestEngine>::new(&Config::default(), &dir, None, ApiVersion::V1, false)
+                .unwrap();
+        let db = create_sst_test_engine().unwrap();
+        let runtime = Runtime::new().unwrap();
+        let name = "sample_default.sst";
+        let metas = HashMap::from([(name.to_owned(), meta.clone())]);
+
+        for (batch, req_type) in [
+            (false, DownloadRequestType::default()),
+            (true, DownloadRequestType::default()),
+            (false, DownloadRequestType::Keyspace),
+            (true, DownloadRequestType::Keyspace),
+        ] {
+            let download = |output: &SstMeta, storage: &StorageBackend, rule: &RewriteRule| {
+                let limiter = Limiter::new(f64::INFINITY);
+                let ext = DownloadExt::default().req_type(req_type);
+                if batch {
+                    runtime.block_on(importer.download_files_ext_with_ssts(
+                        output,
+                        &metas,
+                        storage,
+                        rule,
+                        None,
+                        limiter,
+                        db.clone(),
+                        ext,
+                    ))
+                } else {
+                    runtime.block_on(importer.download_ext(
+                        output,
+                        storage,
+                        name,
+                        rule,
+                        None,
+                        limiter,
+                        db.clone(),
+                        ext,
+                    ))
+                }
+            };
+
+            // Filter out the last input (r07@7) and rewrite both surviving keys.
+            meta.set_uuid(Uuid::new_v4().as_bytes().to_vec());
+            let rule = new_compacted_file_rewrite_rule(b"t123", b"t567", 42, 0, 6);
+            let range = download(&meta, &backend, &rule).unwrap().unwrap();
+            assert_eq!(
+                range.get_start(),
+                keys::origin_key(&get_encoded_key(b"t567_r01", 42))
+            );
+            assert_eq!(
+                range.get_end(),
+                keys::origin_key(&get_encoded_key(b"t567_r04", 42))
+            );
+            assert_eq!(download(&meta, &empty_backend, &rule).unwrap(), Some(range));
+
+            meta.set_uuid(Uuid::new_v4().as_bytes().to_vec());
+            let rule = new_compacted_file_rewrite_rule(b"t123", b"t567", 0, 8, 0);
+            assert_eq!(download(&meta, &backend, &rule).unwrap(), None);
+            assert!(!importer.dir.join_for_write(&meta).unwrap().save.exists());
+
+            // Both bounds are inclusive and apply to the original timestamp.
+            meta.set_uuid(Uuid::new_v4().as_bytes().to_vec());
+            let rule = new_compacted_file_rewrite_rule(b"t123", b"t567", 42, 3, 3);
+            let range = download(&meta, &backend, &rule).unwrap().unwrap();
+            let expected = get_encoded_key(b"t567_r04", 42);
+            assert_eq!(range.get_start(), keys::origin_key(&expected));
+            assert_eq!(range.get_end(), keys::origin_key(&expected));
+
+            // A filter that drops every entry must not hide a prefix mismatch.
+            meta.set_uuid(Uuid::new_v4().as_bytes().to_vec());
+            let rule = new_compacted_file_rewrite_rule(b"invalid", b"t567", 0, 8, 0);
+            assert!(matches!(
+                download(&meta, &backend, &rule),
+                Err(Error::WrongKeyPrefix {
+                    what: "Key in SST",
+                    ..
+                })
+            ));
+        }
+    }
+
     #[test]
     fn test_download_compacted_sst_with_key_rewrite_ts_default() {
         // performs the download.
@@ -5034,6 +5152,7 @@ mod tests {
         let ext_sst_dir = tempfile::tempdir().unwrap();
         file_system::write(ext_sst_dir.path().join("sample.sst"), b"not an SST file").unwrap();
         let mut meta = SstMeta::default();
+        meta.set_cf_name(CF_DEFAULT.to_owned());
         meta.set_uuid(vec![0u8; 16]);
         let importer_dir = tempfile::tempdir().unwrap();
         let cfg = Config::default();
@@ -5060,6 +5179,69 @@ mod tests {
     }
 
     #[test]
+    fn test_cleanup_encrypted_file_and_stale_metadata() {
+        let (_key_dir, key_manager) = new_key_manager_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let importer = SstImporter::<TestEngine>::new(
+            &Config::default(),
+            &dir,
+            Some(key_manager.clone()),
+            ApiVersion::V1,
+            false,
+        )
+        .unwrap();
+        let path = dir.path().join("download.sst");
+        for already_removed in [false, true] {
+            key_manager.create_file_for_write(&path).unwrap();
+            check_file_exists(&path, Some(&key_manager));
+            if already_removed {
+                file_system::remove_file(&path).unwrap();
+            }
+            importer.remove_file_if_exists_no_throw(&path);
+            check_file_not_exists(&path, Some(&key_manager));
+        }
+    }
+
+    #[test]
+    fn test_failed_restore_keeps_metadata_when_unlink_fails() {
+        let (_key_dir, key_manager) = new_key_manager_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let importer = SstImporter::<TestEngine>::new(
+            &Config::default(),
+            &dir,
+            Some(key_manager.clone()),
+            ApiVersion::V1,
+            false,
+        )
+        .unwrap();
+        // A directory cannot be unlinked as a file. Calling delete_file on it
+        // would recursively discard the encryption metadata of its children.
+        let dst = dir.path().join("download.sst");
+        file_system::create_dir(&dst).unwrap();
+        let child = dst.join("encrypted.sst");
+        key_manager.create_file_for_write(&child).unwrap();
+        let (_src_dir, backend, meta) = create_sample_external_sst_file().unwrap();
+        let result = importer.download_file_from_external_storage(
+            meta.length,
+            "sample.sst",
+            dst.clone(),
+            &backend,
+            &Limiter::new(f64::INFINITY),
+            RestoreConfig::default(),
+        );
+        match result.unwrap_err() {
+            Error::CannotReadExternalStorage {
+                local_path, err, ..
+            } => {
+                assert_eq!(local_path, dst);
+                assert_eq!(err.kind(), ErrorKind::IsADirectory);
+            }
+            err => panic!("unexpected restore error: {err:?}"),
+        }
+        check_file_exists(&child, Some(&key_manager));
+    }
+
+    #[test]
     fn test_download_cleanup_on_failure() {
         let ext_sst_dir = tempfile::tempdir().unwrap();
         // Create an invalid/corrupted SST file that will cause download to fail
@@ -5070,6 +5252,7 @@ mod tests {
         .unwrap();
 
         let mut meta = SstMeta::default();
+        meta.set_cf_name(CF_DEFAULT.to_owned());
         meta.set_uuid(vec![0u8; 16]);
         meta.set_length(100); // Set expected length different from actual file size
 
@@ -5154,7 +5337,7 @@ mod tests {
             &new_rewrite_rule(b"xxx", b"yyy", 0),
             None,
             Limiter::new(f64::INFINITY),
-            db,
+            db.clone(),
         );
 
         match &result {
@@ -5164,6 +5347,21 @@ mod tests {
             }
             _ => panic!("unexpected download result: {:?}", result),
         }
+        // A failed new download must still clean up and allow a retry.
+        let path = importer.dir.join_for_write(&meta).unwrap();
+        assert!(!path.temp.exists() && !path.save.exists());
+        importer
+            .download(
+                &meta,
+                &backend,
+                "sample.sst",
+                &RewriteRule::default(),
+                None,
+                Limiter::new(f64::INFINITY),
+                db,
+            )
+            .unwrap()
+            .unwrap();
     }
 
     #[test]
@@ -6012,6 +6210,155 @@ mod tests {
     }
 
     #[test]
+    fn test_download_rejects_unsupported_cf_before_download() {
+        let (_dir, backend) = create_empty_local_backend();
+        let dir = tempfile::tempdir().unwrap();
+        let importer =
+            SstImporter::<TestEngine>::new(&Config::default(), &dir, None, ApiVersion::V1, false)
+                .unwrap();
+        let db = create_sst_test_engine().unwrap();
+        let runtime = Runtime::new().unwrap();
+        let rule = RewriteRule::default();
+        let limiter = || Limiter::new(f64::INFINITY);
+        let meta = |cf: &str| {
+            let mut meta = SstMeta::default();
+            meta.set_uuid(Uuid::new_v4().as_bytes().to_vec());
+            meta.set_cf_name(cf.to_owned());
+            meta
+        };
+        let write = meta(CF_WRITE);
+        let invalid = |err| {
+            assert!(
+                matches!(&err, Error::Io(e) if e.kind() == ErrorKind::InvalidInput),
+                "{err:?}"
+            )
+        };
+        for cf in [
+            "",
+            engine_traits::CF_LOCK,
+            engine_traits::CF_RAFT,
+            "unknown",
+        ] {
+            let bad = meta(cf);
+            invalid(
+                importer
+                    .download(
+                        &bad,
+                        &backend,
+                        "missing",
+                        &rule,
+                        None,
+                        limiter(),
+                        db.clone(),
+                    )
+                    .unwrap_err(),
+            );
+            for (base, source) in [(&bad, &bad), (&write, &bad), (&bad, &write)] {
+                let metas = HashMap::from([("missing".to_owned(), source.clone())]);
+                invalid(
+                    runtime
+                        .block_on(importer.download_files_ext_with_ssts(
+                            base,
+                            &metas,
+                            &backend,
+                            &rule,
+                            None,
+                            limiter(),
+                            db.clone(),
+                            DownloadExt::default(),
+                        ))
+                        .unwrap_err(),
+                );
+                invalid(
+                    runtime
+                        .block_on(importer.download_files_ext_with_latest_mvcc(
+                            base,
+                            &metas,
+                            &backend,
+                            &rule,
+                            None,
+                            limiter(),
+                            db.clone(),
+                            DownloadExt::default().req_type(DownloadRequestType::Keyspace),
+                        ))
+                        .unwrap_err(),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_download_output_writer_open_error() {
+        let (_source, backend, meta) = create_sample_external_sst_file().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let importer =
+            SstImporter::<TestEngine>::new(&Config::default(), &dir, None, ApiVersion::V1, false)
+                .unwrap();
+        let mut path = importer.dir.join_for_write(&meta).unwrap();
+        // Exercise the writer directly. An existing destination would fail
+        // during reuse, before the writer is opened.
+        path.save = dir.path().join("missing").join("output.sst");
+        let db = create_sst_test_engine().unwrap();
+        let runtime = Runtime::new().unwrap();
+        let result = runtime.block_on(importer.do_download_ext_after_lock_check(
+            &path,
+            &meta,
+            CF_DEFAULT,
+            &backend,
+            "sample.sst",
+            &new_rewrite_rule(b"t123", b"t456", 0),
+            None,
+            &Limiter::new(f64::INFINITY),
+            db,
+            DownloadExt::default(),
+        ));
+        assert!(matches!(result, Err(Error::EngineTraits(_))));
+    }
+
+    #[test]
+    fn test_batch_download_output_writer_open_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let importer =
+            SstImporter::<TestEngine>::new(&Config::default(), &dir, None, ApiVersion::V1, false)
+                .unwrap();
+        let db = create_sst_test_engine().unwrap();
+        let runtime = Runtime::new().unwrap();
+        let rule = RewriteRule::default();
+        // A missing parent makes RocksDB fail to open the default SST.
+        let default_dst = dir.path().join("missing").join("default.sst");
+        let result = runtime.block_on(importer.do_rewrite_keys(
+            &default_dst,
+            &rule,
+            Bound::Unbounded,
+            Bound::Unbounded,
+            &mut BinaryIterator::new(vec![]),
+            CF_DEFAULT,
+            db.clone(),
+            DownloadRequestType::Keyspace,
+            Instant::now(),
+        ));
+        assert!(matches!(result, Err(Error::EngineTraits(_))));
+
+        let write_dst = dir.path().join("write.sst");
+        let result = runtime.block_on(importer.do_rewrite_keys_txn_write_default_merged(
+            write_dst.clone(),
+            default_dst,
+            &rule,
+            Bound::Unbounded,
+            Bound::Unbounded,
+            &mut BinaryIterator::for_write_cf(vec![]),
+            &mut DefaultSeekIterator::new(vec![]),
+            db,
+            DownloadRequestType::Keyspace,
+            Instant::now(),
+        ));
+        assert!(
+            matches!(result, Err(Error::EngineTraits(e)) if e.to_string().contains("default.sst"))
+        );
+        assert!(!write_dst.exists());
+    }
+
+    #[test]
     fn test_download_files_ext_with_invalid_file() {
         // Create one valid and one invalid SST file
         let ext_sst_dir = tempfile::tempdir().unwrap();
@@ -6042,7 +6389,10 @@ mod tests {
         let backend = external_storage::make_local_backend(ext_sst_dir.path());
 
         let importer_dir = tempfile::tempdir().unwrap();
-        let cfg = Config::default();
+        let cfg = Config {
+            memory_use_ratio: 0.0,
+            ..Default::default()
+        };
         let importer =
             SstImporter::<TestEngine>::new(&cfg, &importer_dir, None, ApiVersion::V1, false)
                 .unwrap();
@@ -6075,8 +6425,11 @@ mod tests {
             DownloadExt::default(),
         ));
 
-        // Should fail due to invalid SST file
-        result.unwrap_err();
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err, Error::EngineTraits(TraitError::Engine(_))),
+            "expected an invalid SST error, got {err:?}"
+        );
         for path in temp_paths {
             assert!(
                 !path.exists(),
@@ -6087,12 +6440,14 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "failpoints")]
     fn test_download_files_ext_cleanup_temp_files_on_error() {
         let (_ext_sst_dir, backend, file_metas) = create_multiple_external_sst_files(2).unwrap();
 
         let importer_dir = tempfile::tempdir().unwrap();
-        let cfg = Config::default();
+        let cfg = Config {
+            memory_use_ratio: 0.0,
+            ..Default::default()
+        };
         let importer =
             SstImporter::<TestEngine>::new(&cfg, &importer_dir, None, ApiVersion::V1, false)
                 .unwrap();
@@ -6113,23 +6468,27 @@ mod tests {
             })
             .collect();
 
-        let _fp = fail::FailScenario::setup();
-        fail::cfg("download_files_ext_after_download", "return(injected)").unwrap();
-
+        // Only the first SST matches. Fail on the first key of the second SST
+        // after both downloads, without injecting errors into concurrent tests.
+        let rule = new_rewrite_rule(b"t123_r0", b"t567_r0", 0);
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let result = runtime.block_on(importer.download_files_ext_with_ssts(
             &file_metas[0].1,
             &metas,
             &backend,
-            &RewriteRule::default(),
+            &rule,
             None,
             Limiter::new(f64::INFINITY),
             db,
             DownloadExt::default(),
         ));
 
-        fail::remove("download_files_ext_after_download");
-        result.unwrap_err();
+        let err = result.unwrap_err();
+        assert!(
+            matches!(&err, Error::WrongKeyPrefix { key, .. }
+                if key.as_slice() == keys::origin_key(&get_encoded_key(b"t123_r11", 1))),
+            "expected a prefix mismatch in the second SST, got {err:?}"
+        );
 
         for path in temp_paths {
             assert!(
@@ -6540,7 +6899,7 @@ mod tests {
     }
 
     #[test]
-    fn test_batch_download_write_iterator_stops_before_out_of_region_locks() {
+    fn test_batch_download_iterator_bounds_before_skipping_locks_and_empty_values() {
         let first = get_encoded_key(b"a", 10);
         let lock = get_encoded_key(b"b", 10);
         let last = get_encoded_key(b"c", 10);
@@ -6548,24 +6907,23 @@ mod tests {
         let (dir, ..) = create_external_sst_file_with_write_fn(|writer| {
             writer.put(&first, &get_write_value(WriteType::Put, 5, Some(vec![1])))?;
             writer.put(&lock, &lock_value)?;
-            writer.put(&last, &lock_value)?;
+            writer.put(&last, b"")?;
             Ok(())
         })
         .unwrap();
         let reader = new_sst_reader(dir.path().join("sample.sst").to_str().unwrap(), None);
         let region_end = Key::from_raw(b"b").into_encoded();
         let exact_end = keys::origin_key(&lock).to_vec();
-        for (cf, end, expected) in [
-            (CF_WRITE, Bound::Excluded(region_end.clone()), 1),
-            (CF_WRITE, Bound::Excluded(exact_end.clone()), 1),
-            (CF_WRITE, Bound::Included(exact_end), 2),
-            (CF_WRITE, Bound::Unbounded, 3),
-            (CF_DEFAULT, Bound::Excluded(region_end), 3),
+        for (end, expected) in [
+            (Bound::Excluded(region_end), 1),
+            (Bound::Excluded(exact_end.clone()), 1),
+            (Bound::Included(exact_end), 2),
+            (Bound::Unbounded, 3),
         ] {
-            // Count raw entries before BinaryIterator filters out Locks.
-            let mut iter = reader.iter(batch_download_iter_options(cf, &end)).unwrap();
+            // Count raw entries before BinaryIterator skips locks and empty values.
+            let mut iter = reader.iter(batch_download_iter_options(&end)).unwrap();
             assert!(iter.seek_to_first().unwrap());
-            assert_eq!(collect(iter).len(), expected, "{cf} {end:?}");
+            assert_eq!(collect(iter).len(), expected, "{end:?}");
         }
     }
 
@@ -7018,21 +7376,55 @@ mod tests {
 
         let (_empty_dir, empty_backend) = create_empty_local_backend();
         let db = create_sst_test_engine().unwrap();
-        let reused = runtime
-            .block_on(importer.download_files_ext_with_latest_mvcc(
+        let retry = |inputs: &HashMap<String, SstMeta>, storage: &StorageBackend| {
+            runtime.block_on(importer.download_files_ext_with_latest_mvcc(
                 &basic_meta,
-                &metas,
-                &empty_backend,
+                inputs,
+                storage,
                 &rule,
                 None,
                 Limiter::new(f64::INFINITY),
-                db,
+                db.clone(),
                 DownloadExt::default().req_type(DownloadRequestType::Keyspace),
             ))
-            .unwrap()
-            .unwrap();
+        };
+
+        // A write-only request cannot have produced this pair. Keep the files
+        // intact so the original request can still reuse them.
+        let write_only = HashMap::from([("w.sst".to_owned(), write_meta)]);
+        assert!(matches!(
+            retry(&write_only, &empty_backend),
+            Err(Error::MisMatchRequest)
+        ));
+        let reused = retry(&metas, &empty_backend).unwrap().unwrap();
         assert_eq!(reused.range, result.range);
         assert_eq!(reused.ssts, result.ssts);
+
+        drop(def_reader);
+        drop(write_reader);
+        let write_bytes = std::fs::read(&write_out).unwrap();
+        let default_bytes = std::fs::read(&def_out).unwrap();
+
+        // A late retry can observe raftstore cleaning up one CF at a time.
+        // Neither missing file should cause the surviving file to be removed.
+        for (missing, bytes, remaining, expected) in [
+            (&write_out, &write_bytes, &def_out, &default_bytes),
+            (&def_out, &default_bytes, &write_out, &write_bytes),
+        ] {
+            std::fs::remove_file(missing).unwrap();
+            assert!(matches!(retry(&metas, &backend), Err(Error::BadFormat(_))));
+            assert!(!missing.exists());
+            assert_eq!(&std::fs::read(remaining).unwrap(), expected);
+
+            // A corrupt file must not cause either output to be replaced.
+            let corrupt = &bytes[..bytes.len() - 1];
+            std::fs::write(missing, corrupt).unwrap();
+            let err = retry(&metas, &backend).unwrap_err();
+            assert_eq!(err.to_string(), "failed to reuse local SST");
+            assert_eq!(std::fs::read(missing).unwrap(), corrupt);
+            assert_eq!(&std::fs::read(remaining).unwrap(), expected);
+            std::fs::write(missing, bytes).unwrap();
+        }
     }
 
     #[test]
@@ -7243,18 +7635,13 @@ mod tests {
         assert_eq!(reused.range, result.range);
         assert_eq!(reused.ssts, result.ssts);
 
-        let mut cnt = 0;
-        match name_to_cf("write") {
-            Some(CF_WRITE) => cnt += 1,
-            Some(CF_DEFAULT) => assert_eq!(cnt, 1),
-            _ => assert_eq!(cnt, 1),
-        }
-        match name_to_cf("default") {
-            Some(CF_WRITE) => assert_eq!(cnt, 2),
-            Some(CF_DEFAULT) => cnt += 2,
-            _ => assert_eq!(cnt, 1),
-        }
-        assert_eq!(cnt, 3);
+        // Mixed inputs can also produce just these short values.
+        let mixed = importer
+            .try_reuse_existing_latest_mvcc_ssts(&basic_meta, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(mixed.range, result.range);
+        assert_eq!(mixed.ssts, result.ssts);
     }
 
     #[test]

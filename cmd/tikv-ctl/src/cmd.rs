@@ -646,13 +646,15 @@ pub enum Cmd {
             long,
             value_name = "INDEX/TOTAL",
             help(
-                "shard the compaction work by backup-stream store id. Prefer \
-                `Metadata.store_id`; if it is absent, fall back to the backup-stream metadata \
-                filename format \
-                (`v1/backupmeta/{flush_ts}{store_id}-d{min_begin_ts}l{min_ts}u{max_ts}p{flags}.meta`), \
-                then backup-stream physical log paths, then a stable metadata-path hash. Only \
-                data from stores assigned to this shard is compacted. Format: INDEX/TOTAL, \
-                where INDEX is 1-based (e.g. 1/3)."
+                "shard the compaction work by backup-stream store id. The store id is parsed \
+                from the metadata filename, for example \
+                `v1/backupmeta/{flush_ts}{store_id}-d{min_begin_ts}l{min_ts}u{max_ts}p{flags}.meta`. \
+                The p tag is optional. Tags may appear in any order and extra tags are allowed. \
+                Sharding fails if a filename needed for shard selection cannot be parsed. \
+                Files marked empty or assigned to other shards are skipped before reading. \
+                For each metadata file read, a positive `Metadata.store_id` must match the \
+                store id in the filename. \
+                Format: INDEX/TOTAL, where INDEX is 1-based (e.g. 1/3)."
             )
         )]
         shard: Option<ShardConfig>,

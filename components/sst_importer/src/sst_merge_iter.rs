@@ -1,7 +1,10 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::future::Future;
+
 use engine_rocks::RocksSstIterator;
 use engine_traits::Iterator;
+use tikv_util::future::RescheduleChecker;
 use txn_types::{Write, WriteType};
 
 const DEFAULT_SEEK_NEXT_LIMIT: usize = 32;
@@ -227,51 +230,118 @@ impl<'a> BinaryIterator<'a> {
         Ok(())
     }
 
-    fn try_deduplicate_current_key(&mut self) -> engine_traits::Result<bool> {
-        loop {
-            if self.entry_cache.is_empty() {
-                return Ok(false);
-            }
-
-            let current = self.value();
-            if self.should_skip_value(current) {
-                // Another SST may still hold a live value for this MVCC key.
-                self.advance_current_key()?;
-                continue;
-            }
-
-            let Some(duplicate) = self.duplicate_child() else {
-                return Ok(true);
-            };
-
-            let other = self.sst_iters[self.entry_cache[duplicate]].value();
-            if self.should_skip_value(other)
-                || (self.resolve_write_conflicts
-                    && Self::prefer_current_write(current, other).map_err(std::io::Error::other)?)
-            {
-                // Advance the lower-priority copy. Swapping equal keys preserves the heap.
-                self.entry_cache.swap(0, duplicate);
-            }
-            self.advance_current_key()?;
+    // Return true if a record must be discarded, moving that record to
+    // the root so the caller can advance exactly one source iterator.
+    fn should_advance(&mut self) -> engine_traits::Result<bool> {
+        if self.entry_cache.is_empty() {
+            return Ok(false);
         }
+
+        let current = self.value();
+        if self.should_skip_value(current) {
+            // Another SST may still hold a live value for this MVCC key.
+            return Ok(true);
+        }
+
+        let Some(duplicate) = self.duplicate_child() else {
+            return Ok(false);
+        };
+
+        let other = self.sst_iters[self.entry_cache[duplicate]].value();
+        if self.should_skip_value(other)
+            || (self.resolve_write_conflicts
+                && Self::prefer_current_write(current, other).map_err(std::io::Error::other)?)
+        {
+            // Swapping equal keys preserves the heap.
+            self.entry_cache.swap(0, duplicate);
+        }
+        Ok(true)
     }
 
     fn normalize_current_key(&mut self) -> engine_traits::Result<bool> {
-        self.try_deduplicate_current_key()
+        while self.should_advance()? {
+            self.advance_current_key()?;
+        }
+        self.valid()
+    }
+
+    fn seek_all(&mut self, key: Option<&[u8]>) -> engine_traits::Result<()> {
+        self.entry_cache.clear();
+        for (i, iter) in self.sst_iters.iter_mut().enumerate() {
+            let valid = match key {
+                Some(key) => iter.seek(key)?,
+                None => iter.seek_to_first()?,
+            };
+            if valid {
+                self.entry_cache.push(i);
+            }
+        }
+        self.heap();
+        Ok(())
+    }
+
+    pub(crate) fn cooperative<B>(
+        &mut self,
+        checker: RescheduleChecker<B>,
+    ) -> CooperativeIterator<'_, 'a, B> {
+        CooperativeIterator {
+            inner: self,
+            checker,
+            remaining: YIELD_CHECK_INTERVAL,
+        }
+    }
+}
+
+const YIELD_CHECK_INTERVAL: usize = 1024;
+
+/// Share one budget across initial positioning, visible records and records
+/// discarded inside the merge, including duplicate copies, empty values and
+/// locks.
+pub(crate) struct CooperativeIterator<'i, 'a, B> {
+    inner: &'i mut BinaryIterator<'a>,
+    checker: RescheduleChecker<B>,
+    remaining: usize,
+}
+
+impl<F: Future, B: Fn() -> F> CooperativeIterator<'_, '_, B> {
+    pub(crate) async fn seek(&mut self, key: Option<&[u8]>) -> engine_traits::Result<()> {
+        self.inner.seek_all(key)?;
+        if self.inner.should_advance()? {
+            self.next().await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn next(&mut self) -> engine_traits::Result<()> {
+        loop {
+            self.inner.advance_current_key()?;
+            self.remaining -= 1;
+            if self.remaining == 0 {
+                self.remaining = YIELD_CHECK_INTERVAL;
+                self.checker.check().await;
+            }
+            if !self.inner.should_advance()? {
+                return Ok(());
+            }
+        }
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        !self.inner.entry_cache.is_empty()
+    }
+
+    pub(crate) fn key(&self) -> &[u8] {
+        self.inner.key()
+    }
+
+    pub(crate) fn value(&self) -> &[u8] {
+        self.inner.value()
     }
 }
 
 impl Iterator for BinaryIterator<'_> {
     fn seek(&mut self, key: &[u8]) -> engine_traits::Result<bool> {
-        self.entry_cache.clear();
-        for (i, iter) in self.sst_iters.iter_mut().enumerate() {
-            if !iter.seek(key)? {
-                // If seek fails or reaches end, skip this iterator
-                continue;
-            }
-            self.entry_cache.push(i);
-        }
-        self.heap();
+        self.seek_all(Some(key))?;
         self.normalize_current_key()
     }
 
@@ -280,15 +350,7 @@ impl Iterator for BinaryIterator<'_> {
     }
 
     fn seek_to_first(&mut self) -> engine_traits::Result<bool> {
-        self.entry_cache.clear();
-        for (i, iter) in self.sst_iters.iter_mut().enumerate() {
-            if !iter.seek_to_first()? {
-                // Empty SST file, skip it
-                continue;
-            }
-            self.entry_cache.push(i);
-        }
-        self.heap();
+        self.seek_all(None)?;
         self.normalize_current_key()
     }
 
@@ -510,6 +572,82 @@ mod tests {
         assert!(BinaryIterator::prefer_current_write(b"?a", b"R\x01").unwrap());
         assert!(!BinaryIterator::prefer_current_write(b"?a", b"P\x01").unwrap());
         BinaryIterator::prefer_current_write(b"P\x01", b"?b").unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn test_cooperative_merge_counts_skipped_versions() {
+        use std::{cell::Cell, time::Duration};
+
+        use test_sst_importer::{new_sst_reader, new_sst_writer};
+        use tikv_util::future::RescheduleChecker;
+        use txn_types::{Write, WriteType};
+
+        let temp = TempDir::new().unwrap();
+        let n = super::YIELD_CHECK_INTERVAL;
+        let key = |ts: usize| {
+            keys::data_key(
+                Key::from_raw(b"hot")
+                    .append_ts((ts as u64).into())
+                    .as_encoded(),
+            )
+        };
+        let put = Write::new(WriteType::Put, 1.into(), Some(b"v".to_vec()))
+            .as_ref()
+            .to_bytes();
+        let lock = Write::new(WriteType::Lock, 1.into(), None)
+            .as_ref()
+            .to_bytes();
+        let path = temp.path().join("versions.sst");
+        let mut writer = new_sst_writer(path.to_str().unwrap());
+        for ts in (1..4 * n).rev() {
+            let value: &[u8] = if ts > 3 * n {
+                &[]
+            } else if ts == 3 * n || ts <= n {
+                &put
+            } else {
+                &lock
+            };
+            writer.put(&key(ts), value).unwrap();
+        }
+        writer.finish().unwrap();
+        let duplicate = temp.path().join("duplicate.sst");
+        let mut writer = new_sst_writer(duplicate.to_str().unwrap());
+        writer.put(&key(3 * n), &put).unwrap();
+        writer.finish().unwrap();
+
+        let readers = [path, duplicate].map(|p| new_sst_reader(p.to_str().unwrap(), None));
+        let start = key(4 * n);
+        for bound in [None, Some(start.as_slice())] {
+            let mut merged = BinaryIterator::for_write_cf(
+                readers
+                    .iter()
+                    .map(|r| r.iter(IterOptions::default()).unwrap())
+                    .collect(),
+            );
+            // Force every budget check to yield, independent of machine speed.
+            let yields = Cell::new(0);
+            let mut iter = merged.cooperative(RescheduleChecker::new(
+                || {
+                    yields.set(yields.get() + 1);
+                    tokio::task::yield_now()
+                },
+                Duration::ZERO,
+            ));
+            // Initial positioning consumes n - 1 empty values and one duplicate.
+            iter.seek(bound).await.unwrap();
+            assert_eq!(iter.key(), key(3 * n));
+            assert_eq!(yields.get(), 1);
+
+            // A single next consumes one Put and 2n - 1 Locks.
+            iter.next().await.unwrap();
+            assert_eq!(yields.get(), 3);
+            for ts in (1..=n).rev() {
+                assert_eq!(iter.key(), key(ts));
+                iter.next().await.unwrap();
+            }
+            assert!(!iter.valid());
+            assert_eq!(yields.get(), 4);
+        }
     }
 
     #[test]

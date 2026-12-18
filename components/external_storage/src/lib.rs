@@ -374,6 +374,13 @@ where
             break;
         }
         speed_limiter.consume(bytes_read).await;
+        // In-memory writers may have reserved only the declared length.
+        if expected_length != 0 && bytes_read as u64 > expected_length - file_length {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("downloaded size exceeds expected length {expected_length}"),
+            ));
+        }
         output.write_all(&buffer[..bytes_read])?;
         if expected_plaintext_file_checksum.is_some() {
             update_hasher(&mut hasher, &buffer[..bytes_read])?;

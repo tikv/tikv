@@ -1,7 +1,7 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     convert::identity,
     sync::{Arc, Mutex},
     time::Duration,
@@ -500,6 +500,38 @@ impl<E: Engine> ImportSstService<E> {
     }
 }
 
+async fn check_sst_region(accessor: &RegionInfoAccessor, meta: &SstMeta) -> Result<()> {
+    let region_id = meta.get_region_id();
+    let (cb, f) = paired_future_callback();
+    accessor.find_region_by_id(region_id, cb).map_err(|e| {
+        Error::RequestTooOld(format!("failed to find region {} err {:?}", region_id, e))
+    })?;
+    check_local_region_stale(region_id, meta.get_region_epoch(), f.await?)
+}
+
+async fn get_download_tablet<EK: Clone>(
+    tablets: LocalTablets<EK>,
+    accessor: &RegionInfoAccessor,
+    meta: &SstMeta,
+) -> Result<EK> {
+    // The shared engine is available even before this peer applies a split.
+    // Check before reusing or creating an SST that cleanup could delete.
+    if let LocalTablets::Singleton(tablet) = tablets {
+        check_sst_region(accessor, meta).await?;
+        return Ok(tablet);
+    }
+    let region_id = meta.get_region_id();
+    tablets
+        .get(region_id)
+        .map(|t| t.into_owned())
+        .ok_or_else(|| {
+            Error::Engine(box_err!(
+                "region {} not found, maybe it's not a replica of this store",
+                region_id
+            ))
+        })
+}
+
 fn check_local_region_stale(
     region_id: u64,
     epoch: &RegionEpoch,
@@ -512,7 +544,7 @@ fn check_local_region_stale(
             // when local region epoch is stale, client can retry write later
             if is_epoch_stale(&local_region_epoch, epoch) {
                 return Err(Error::RequestTooNew(format!(
-                    "request region {} is ahead of local region, local epoch {:?}, request epoch {:?}, please retry write later",
+                    "request region {} is ahead of local region, local epoch {:?}, request epoch {:?}",
                     region_id, local_region_epoch, epoch
                 )));
             }
@@ -525,7 +557,6 @@ fn check_local_region_stale(
                 )));
             }
 
-            // not match means to rescan
             Ok(())
         }
         None => {
@@ -581,34 +612,11 @@ macro_rules! impl_write {
                         }
                         _ => return (Err(Error::InvalidChunk), Some(rx)),
                     };
-                    // wait the region epoch on this TiKV to catch up with the epoch
-                    // in request, which comes from PD and represents the majority
-                    // peers' status.
-                    let region_id = meta.get_region_id();
-                    let (cb, f) = paired_future_callback();
-                    if let Err(e) = region_info_accessor
-                        .find_region_by_id(region_id, cb)
-                        .map_err(|e| {
-                            // when region not found, we can't tell whether it's stale or ahead, so
-                            // we just return the safest case
-                            Error::RequestTooOld(format!(
-                                "failed to find region {} err {:?}",
-                                region_id, e
-                            ))
-                        })
-                    {
+                    if let Err(e) = check_sst_region(&region_info_accessor, &meta).await {
                         return (Err(e), Some(rx));
-                    };
-                    let res = match f.await {
-                        Ok(r) => r,
-                        Err(e) => return (Err(From::from(e)), Some(rx)),
-                    };
-                    if let Err(e) =
-                        check_local_region_stale(region_id, meta.get_region_epoch(), res)
-                    {
-                        return (Err(e), Some(rx));
-                    };
+                    }
 
+                    let region_id = meta.get_region_id();
                     let tablet = match tablets.get(region_id) {
                         Some(t) => t,
                         None => {
@@ -900,6 +908,7 @@ impl<E: Engine> ImportSst for ImportSstService<E> {
         let importer = Arc::clone(&self.importer);
         let limiter = self.limiter.clone();
         let tablets = self.tablets.clone();
+        let region_info_accessor = self.region_info_accessor.clone();
         let start = Instant::now();
         let resource_limiter = self.resource_manager.as_ref().and_then(|r| {
             r.get_background_resource_limiter(
@@ -941,19 +950,15 @@ impl<E: Engine> ImportSst for ImportSstService<E> {
                 .into_option()
                 .filter(|c| c.cipher_type != EncryptionMethod::Plaintext);
 
-            let region_id = req.get_sst().get_region_id();
-            let tablet = match tablets.get(region_id) {
-                Some(tablet) => tablet,
-                None => {
-                    let error = sst_importer::Error::Engine(box_err!(
-                        "region {} not found, maybe it's not a replica of this store",
-                        region_id
-                    ));
-                    let mut resp = DownloadResponse::default();
-                    resp.set_error(error.into());
-                    return crate::send_rpc_response!(Ok(resp), sink, label, timer);
-                }
-            };
+            let tablet =
+                match get_download_tablet(tablets, &region_info_accessor, req.get_sst()).await {
+                    Ok(tablet) => tablet,
+                    Err(error) => {
+                        let mut resp = DownloadResponse::default();
+                        resp.set_error(error.into());
+                        return crate::send_rpc_response!(Ok(resp), sink, label, timer);
+                    }
+                };
 
             let res = with_resource_limiter(
                 importer.download_ext(
@@ -963,7 +968,7 @@ impl<E: Engine> ImportSst for ImportSstService<E> {
                     req.get_rewrite_rule(),
                     cipher,
                     limiter,
-                    tablet.into_owned(),
+                    tablet,
                     DownloadExt::default()
                         .cache_key(req.get_storage_cache_id())
                         .req_type(req.get_request_type()),
@@ -985,11 +990,8 @@ impl<E: Engine> ImportSst for ImportSstService<E> {
         self.threads.spawn(handle_task);
     }
 
-    /// Batch downloads multiple files and performs key-rewrite for later
-    /// ingesting. This method is specifically designed for multi-file
-    /// downloads with merging. NOTE: This method will be activated once
-    /// kvproto defines the batch_download RPC.
-    #[allow(dead_code)]
+    /// Merges compacted MVCC SSTs. RawKV must use Download because the merge
+    /// iterator skips empty values, which are valid RawKV puts.
     fn batch_download(
         &mut self,
         _ctx: RpcContext<'_>,
@@ -1003,6 +1005,7 @@ impl<E: Engine> ImportSst for ImportSstService<E> {
         let importer = Arc::clone(&self.importer);
         let limiter = self.limiter.clone();
         let tablets = self.tablets.clone();
+        let region_info_accessor = self.region_info_accessor.clone();
         let start = Instant::now();
         let resource_limiter = self.resource_manager.as_ref().and_then(|r| {
             r.get_background_resource_limiter(
@@ -1019,10 +1022,10 @@ impl<E: Engine> ImportSst for ImportSstService<E> {
             sst_importer::metrics::IMPORTER_DOWNLOAD_DURATION
                 .with_label_values(&["queue"])
                 .observe(start.saturating_elapsed().as_secs_f64());
-            if req.get_ssts().is_empty() {
+            if req.get_ssts().is_empty() || req.get_is_raw_kv() {
                 let error = sst_importer::Error::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    "batch_download method only accepts multi-file requests, use download for single-file requests",
+                    "batch_download requires a multi-file request with is_raw_kv=false, use download for RawKV or single-file requests",
                 ));
                 let mut resp = DownloadResponse::default();
                 resp.set_error(error.into());
@@ -1044,19 +1047,8 @@ impl<E: Engine> ImportSst for ImportSstService<E> {
                 .into_option()
                 .filter(|c| c.cipher_type != EncryptionMethod::Plaintext);
 
-            let basic_meta = match download_request_dispatcher(&req, false) {
-                Ok(Some(meta)) => meta,
-                Ok(None) => {
-                    // This should never happen since we've already checked ssts is not empty
-                    let error = sst_importer::Error::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "internal error: download_request_dispatcher returned None despite non-empty ssts",
-                    ));
-                    let mut resp = DownloadResponse::default();
-                    resp.set_error(error.into());
-                    crate::send_rpc_response!(Ok(resp), sink, label, timer);
-                    return;
-                }
+            let basic_meta = match batch_download_meta(&req) {
+                Ok(meta) => meta,
                 Err(error) => {
                     let mut resp = DownloadResponse::default();
                     resp.set_error(error.into());
@@ -1065,20 +1057,15 @@ impl<E: Engine> ImportSst for ImportSstService<E> {
                 }
             };
 
-            let region_id = basic_meta.get_region_id();
-            let tablet = match tablets.get(region_id) {
-                Some(tablet) => tablet,
-                None => {
-                    let error = sst_importer::Error::Engine(box_err!(
-                        "region {} not found, maybe it's not a replica of this store",
-                        region_id
-                    ));
-                    let mut resp = DownloadResponse::default();
-                    resp.set_error(error.into());
-                    crate::send_rpc_response!(Ok(resp), sink, label, timer);
-                    return;
-                }
-            };
+            let tablet =
+                match get_download_tablet(tablets, &region_info_accessor, &basic_meta).await {
+                    Ok(tablet) => tablet,
+                    Err(error) => {
+                        let mut resp = DownloadResponse::default();
+                        resp.set_error(error.into());
+                        return crate::send_rpc_response!(Ok(resp), sink, label, timer);
+                    }
+                };
 
             let res = with_resource_limiter(
                 importer.download_files_ext_with_ssts(
@@ -1088,7 +1075,7 @@ impl<E: Engine> ImportSst for ImportSstService<E> {
                     req.get_rewrite_rule(),
                     cipher,
                     limiter,
-                    tablet.into_owned(),
+                    tablet,
                     DownloadExt::default()
                         .cache_key(req.get_storage_cache_id())
                         .req_type(req.get_request_type()),
@@ -1124,6 +1111,7 @@ impl<E: Engine> ImportSst for ImportSstService<E> {
         let importer = Arc::clone(&self.importer);
         let limiter = self.limiter.clone();
         let tablets = self.tablets.clone();
+        let region_info_accessor = self.region_info_accessor.clone();
         let start = Instant::now();
         let resource_limiter = self.resource_manager.as_ref().and_then(|r| {
             r.get_background_resource_limiter(
@@ -1160,18 +1148,8 @@ impl<E: Engine> ImportSst for ImportSstService<E> {
                 .into_option()
                 .filter(|c| c.cipher_type != EncryptionMethod::Plaintext);
 
-            let basic_meta = match download_request_dispatcher(&req, true) {
-                Ok(Some(meta)) => meta,
-                Ok(None) => {
-                    let error = sst_importer::Error::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "internal error: download_request_dispatcher returned None despite non-empty ssts",
-                    ));
-                    let mut resp = DownloadResponse::default();
-                    resp.set_error(error.into());
-                    crate::send_rpc_response!(Ok(resp), sink, label, timer);
-                    return;
-                }
+            let basic_meta = match batch_download_meta(&req) {
+                Ok(meta) => meta,
                 Err(error) => {
                     let mut resp = DownloadResponse::default();
                     resp.set_error(error.into());
@@ -1180,20 +1158,15 @@ impl<E: Engine> ImportSst for ImportSstService<E> {
                 }
             };
 
-            let region_id = basic_meta.get_region_id();
-            let tablet = match tablets.get(region_id) {
-                Some(tablet) => tablet,
-                None => {
-                    let error = sst_importer::Error::Engine(box_err!(
-                        "region {} not found, maybe it's not a replica of this store",
-                        region_id
-                    ));
-                    let mut resp = DownloadResponse::default();
-                    resp.set_error(error.into());
-                    crate::send_rpc_response!(Ok(resp), sink, label, timer);
-                    return;
-                }
-            };
+            let tablet =
+                match get_download_tablet(tablets, &region_info_accessor, &basic_meta).await {
+                    Ok(tablet) => tablet,
+                    Err(error) => {
+                        let mut resp = DownloadResponse::default();
+                        resp.set_error(error.into());
+                        return crate::send_rpc_response!(Ok(resp), sink, label, timer);
+                    }
+                };
 
             let res = with_resource_limiter(
                 importer.download_files_ext_with_latest_mvcc(
@@ -1203,7 +1176,7 @@ impl<E: Engine> ImportSst for ImportSstService<E> {
                     req.get_rewrite_rule(),
                     cipher,
                     limiter,
-                    tablet.into_owned(),
+                    tablet,
                     DownloadExt::default()
                         .cache_key(req.get_storage_cache_id())
                         .req_type(req.get_request_type()),
@@ -1643,34 +1616,9 @@ fn write_needs_restore(write: &[u8]) -> bool {
     }
 }
 
-fn download_request_dispatcher(
-    req: &DownloadRequest,
-    allow_write_default_mix: bool,
-) -> Result<Option<SstMeta>> {
-    if req.get_ssts().is_empty() {
-        return Ok(None);
-    }
-    let mut cf_names = HashSet::new();
-    let base_cf = req.get_sst().get_cf_name();
-    if !base_cf.is_empty() {
-        cf_names.insert(base_cf.to_string());
-    }
-    for meta in req.get_ssts().values() {
-        cf_names.insert(meta.get_cf_name().to_string());
-    }
-    let is_write_default_mix =
-        cf_names.len() == 2 && cf_names.contains(CF_WRITE) && cf_names.contains(CF_DEFAULT);
-    if cf_names.len() > 1 && (!allow_write_default_mix || !is_write_default_mix) {
-        let error = sst_importer::Error::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "batch download supports a single column family or a write+default mix, got {:?}",
-                cf_names
-            ),
-        ));
-        return Err(error);
-    }
-
+// The importer validates the base and input CFs before reusing or downloading
+// files.
+fn batch_download_meta(req: &DownloadRequest) -> Result<SstMeta> {
     let mut basic_meta = req.get_sst().clone();
     for meta in req.get_ssts().values() {
         if basic_meta.get_region_id() != meta.get_region_id() {
@@ -1695,19 +1643,6 @@ fn download_request_dispatcher(
             ));
             return Err(error);
         }
-        if basic_meta.get_cf_name() != meta.get_cf_name()
-            && (!allow_write_default_mix || !is_write_default_mix)
-        {
-            let error = sst_importer::Error::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "cf mismatch in different sst meta, one is {} and another is {}",
-                    basic_meta.get_cf_name(),
-                    meta.get_cf_name()
-                ),
-            ));
-            return Err(error);
-        }
         if basic_meta.get_end_key_exclusive() != meta.get_end_key_exclusive() {
             let error = sst_importer::Error::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -1724,18 +1659,14 @@ fn download_request_dispatcher(
                 .mut_range()
                 .set_start(meta.get_range().get_start().to_owned());
         }
-        if !basic_meta.get_range().get_end().is_empty()
-            && basic_meta.get_range().get_end() < meta.get_range().get_end()
-        {
-            basic_meta
-                .mut_range()
-                .set_end(meta.get_range().get_end().to_owned());
+        // An empty end key is unbounded and sorts after every finite end.
+        let end = basic_meta.get_range().get_end();
+        let file_end = meta.get_range().get_end();
+        if !end.is_empty() && (file_end.is_empty() || end < file_end) {
+            basic_meta.mut_range().set_end(file_end.to_owned());
         }
     }
-    if allow_write_default_mix && is_write_default_mix {
-        basic_meta.set_cf_name(CF_WRITE.to_owned());
-    }
-    Ok(Some(basic_meta))
+    Ok(basic_meta)
 }
 
 #[cfg(test)]
@@ -1744,6 +1675,7 @@ mod test {
 
     use engine_traits::{CF_DEFAULT, CF_WRITE};
     use kvproto::{
+        import_sstpb::DownloadRequest,
         kvrpcpb::Context,
         metapb::{Region, RegionEpoch},
         raft_cmdpb::{RaftCmdRequest, Request},
@@ -1755,9 +1687,29 @@ mod test {
     use txn_types::{Key, TimeStamp, Write, WriteBatchFlags, WriteType};
 
     use crate::{
-        import::sst_service::{RequestCollector, check_local_region_stale},
+        import::sst_service::{RequestCollector, batch_download_meta, check_local_region_stale},
         server::raftkv,
     };
+
+    #[test]
+    fn test_batch_download_range_end() {
+        for (base_end, file_end, expected) in [
+            ("x", "", ""),
+            ("", "x", ""),
+            ("x", "z", "z"),
+            ("x", "a", "x"),
+        ] {
+            let mut req = DownloadRequest::default();
+            req.mut_sst().set_cf_name(CF_WRITE.to_owned());
+            req.mut_sst().mut_range().set_end(base_end.into());
+            let mut file = req.get_sst().clone();
+            file.mut_range().set_end(file_end.into());
+            req.mut_ssts().insert("file.sst".to_owned(), file);
+
+            let meta = batch_download_meta(&req).unwrap();
+            assert_eq!(meta.get_range().get_end(), expected.as_bytes());
+        }
+    }
 
     fn write(key: &[u8], ty: WriteType, commit_ts: u64, start_ts: u64) -> (Vec<u8>, Vec<u8>) {
         let k = Key::from_raw(key).append_ts(TimeStamp::new(commit_ts));
