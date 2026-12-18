@@ -186,7 +186,8 @@ High-risk contracts:
 - Snapshot lifecycle must not leak:
   generation, transport, application, and cleanup are all coupled.
 - Local reads must only bypass raft when lease and read-progress guarantees are
-  valid.
+  valid. With [PTP fencing](ptp-lease-fencing.md) enabled, the lease cap
+  reserves twice the fence threshold for clock drift and measurement error.
 - Resolved-ts `RegionReadProgress` has split ownership: region metadata paths
   may refresh epoch/peers, but leader ID and term must be published by Raft
   Ready leader/term transitions.
@@ -252,6 +253,9 @@ High-risk contracts:
 - Startup and online updates share the
   `consistency_check_interval_seconds` label; online updates must not create a
   separate `consistency_check_interval` series.
+- [PTP metrics](ptp-lease-fencing.md#metrics) track device errors, fences,
+  the lease window and rejected local reads. A fence logs the measured gain
+  in `offset_gain_ms`. A long sampling interval alone leaves leases in effect.
 - Resolved-ts CheckLeader anomalies should expose both sides of the decision:
   leader-side local skip/request/response state and follower-side registry miss
   or cached leader tuple mismatch details.
@@ -349,6 +353,7 @@ Companion docs:
 - `src/storage.md`
 - `PERFORMANCE_CRITICAL_PATH.md`
 - `components/batch-system.md`
+- [`components/ptp-lease-fencing.md`](ptp-lease-fencing.md)
 
 ## Glossary
 

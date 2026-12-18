@@ -79,3 +79,116 @@ fn test_consistency_after_lease_pass() {
 
     assert_eq!(b"value1", receiver.receive_sync().unwrap().1.get_value());
 }
+
+#[test]
+fn test_ptp_lease_quorum_fallback_and_recovery() {
+    use std::{collections::HashSet, time::Instant};
+
+    use test_raftstore::{
+        CloneFilterFactory, Cluster, LeaseReadFilter, configure_for_lease_read, must_get_value,
+        new_get_cmd, new_node_cluster, new_request,
+    };
+    use tikv_util::{config::ReadableDuration, future::block_on_timeout};
+
+    let timeout = Duration::from_secs(5);
+    let point = "mock_ptp_offset_ns";
+    fail::cfg(point, "return(0)").unwrap();
+    let mut cluster = new_node_cluster(0, 3);
+    cluster.cfg.raft_store.enable_ptp_lease_fence = true;
+    cluster.cfg.raft_store.ptp_device_path = "/dev/ptp_test".into();
+    configure_for_lease_read(&mut cluster.cfg, Some(100), Some(50));
+    cluster.cfg.raft_store.raft_store_max_leader_lease = ReadableDuration::secs(1);
+    cluster.cfg.raft_store.check_leader_lease_interval = ReadableDuration::secs(30);
+    cluster.run();
+    cluster.must_put(b"k", b"v");
+    let region = cluster.get_region(b"k");
+    let peer = cluster.leader_of_region(region.id).unwrap();
+    let detector = LeaseReadFilter::default();
+    cluster.add_send_filter(CloneFilterFactory(detector.clone()));
+
+    let batch = tikv_util::time::ThreadReadId::new();
+    let mut request = new_request(
+        region.id,
+        region.get_region_epoch().clone(),
+        vec![new_get_cmd(b"k")],
+        false,
+    );
+    request.mut_header().set_peer(peer);
+    let check_read = |cluster: &Cluster<_>, id, expected: &[u8]| {
+        detector.ctx.wl().clear();
+        let response = cluster.read(id, request.clone(), timeout).unwrap();
+        assert_eq!(must_get_value(&response), expected);
+        !detector.ctx.rl().is_empty()
+    };
+    let wait_route = |cluster: &Cluster<_>, expected: &[u8], quorum| {
+        test_util::eventually(Duration::from_millis(10), timeout, || {
+            check_read(cluster, None, expected) == quorum
+        });
+    };
+    wait_route(&cluster, b"v", false);
+    let check_batch = |cluster: &Cluster<_>, expected: &[u8]| {
+        fail::cfg("reading_from_leader", "panic").unwrap();
+        check_read(cluster, Some(batch.clone()), expected);
+        fail::remove("reading_from_leader");
+    };
+    check_batch(&cluster, b"v");
+
+    let store_count = cluster.get_node_ids().len();
+    let wait_for_samplers = |rx: &crossbeam::channel::Receiver<thread::ThreadId>| {
+        let deadline = Instant::now() + timeout;
+        let mut samplers = HashSet::new();
+        while samplers.len() < store_count {
+            let id = rx.recv_deadline(deadline).expect("PTP sampler timed out");
+            samplers.insert(id);
+        }
+    };
+    let (tx, rx) = crossbeam::channel::unbounded();
+    fail::cfg_callback("delay_mock_ptp_read", move || {
+        let _ = tx.send(thread::current().id());
+        thread::sleep(Duration::from_millis(100));
+    })
+    .unwrap();
+    wait_for_samplers(&rx);
+    // On its next read each sampler has already processed its first slow sample.
+    wait_for_samplers(&rx);
+    assert!(!check_read(&cluster, None, b"v"));
+    fail::remove("delay_mock_ptp_read");
+
+    let inject_read_error = || {
+        let handled = "after_ptp_read_error";
+        let (tx, rx) = crossbeam::channel::unbounded();
+        fail::cfg_callback(handled, move || {
+            let _ = tx.send(thread::current().id());
+        })
+        .unwrap();
+        fail::cfg(point, "return(error)").unwrap();
+        wait_for_samplers(&rx);
+        fail::remove(handled);
+    };
+    inject_read_error();
+    assert!(!check_read(&cluster, None, b"v"));
+
+    // Let the lease expire, then queue both reads before the first quorum
+    // round starts. The Store window is still open, so one round suffices.
+    thread::sleep(Duration::from_secs(1));
+    fail::cfg("before_propose_readindex", "pause").unwrap();
+    let reads = [(); 2].map(|_| cluster.async_request(request.clone()).unwrap());
+    fail::remove("before_propose_readindex");
+    for read in reads {
+        let response = block_on_timeout(read, timeout).unwrap();
+        assert_eq!(must_get_value(&response), b"v");
+    }
+    assert_eq!(detector.ctx.rl().len(), 1);
+    assert!(!check_read(&cluster, None, b"v"));
+
+    fail::cfg(point, "return(stalled)").unwrap();
+    wait_route(&cluster, b"v", true);
+    inject_read_error();
+    cluster.must_put(b"k", b"new");
+    assert!(check_read(&cluster, None, b"new"));
+    fail::cfg(point, "return(0)").unwrap();
+    wait_route(&cluster, b"new", false);
+    // Reuse the batch that cached the old value before the fence.
+    check_batch(&cluster, b"new");
+    fail::remove(point);
+}

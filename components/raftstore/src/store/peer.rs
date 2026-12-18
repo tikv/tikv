@@ -71,6 +71,7 @@ use super::{
     local_metrics::{IoType, RaftMetrics},
     metrics::*,
     peer_storage::{CheckApplyingSnapStatus, HandleReadyResult, PeerStorage, RAFT_INIT_LOG_TERM},
+    ptp::PtpClock,
     read_queue::{ReadIndexQueue, ReadIndexRequest},
     transport::Transport,
     util::{
@@ -662,6 +663,7 @@ pub fn can_amend_read<C>(
     lease_state: LeaseState,
     max_lease: TimeDuration,
     now: Timespec,
+    ptp_clock: Option<&PtpClock>,
 ) -> bool {
     match lease_state {
         // Here, combining the new read request with the previous one even if the lease expired
@@ -683,7 +685,11 @@ pub fn can_amend_read<C>(
                     && read.addition_request.is_none()
                     && read.propose_time + max_lease > now
                 {
-                    return true;
+                    // Lease expiry clears the Region's grant. Reads can still share a
+                    // round that started in the Store's current PTP window.
+                    return ptp_clock.is_none_or(|clock| {
+                        clock.check_proposal_time(read.propose_time).is_some()
+                    });
                 }
             }
         }
@@ -2573,13 +2579,18 @@ where
                     // should be updated to
                     //   send_to_quorum_ts + max_lease
                     // as the comments in `Lease` explain.
-                    // It is recommended to update the lease expiring time right after
-                    // this peer becomes leader because it's more convenient to do it here and
-                    // it has no impact on the correctness.
                     let progress_term = ReadProgress::term(self.term());
-                    self.maybe_renew_leader_lease(monotonic_raw_now(), ctx, Some(progress_term));
+                    self.update_read_progress(ctx, progress_term);
+                    // The VM may freeze after we win the election but before we
+                    // handle this role change. Using the current time could grant
+                    // a fresh lease based on pre-freeze votes. With PTP, wait
+                    // for quorum confirmation of a write or ReadIndex started
+                    // in the current PTP window.
+                    if ctx.ptp_clock.is_none() {
+                        self.maybe_renew_leader_lease(monotonic_raw_now(), ctx);
+                    }
                     debug!(
-                        "becomes leader with lease";
+                        "becomes leader";
                         "region_id" => self.region_id,
                         "peer_id" => self.peer.get_id(),
                         "lease" => ?self.leader_lease,
@@ -3383,7 +3394,7 @@ where
                     ctx.raft_metrics.commit_log.observe(duration_to_sec(
                         Duration::try_from(ctx.current_time.unwrap() - propose_time).unwrap(),
                     ));
-                    self.maybe_renew_leader_lease(propose_time, ctx, None);
+                    self.maybe_renew_leader_lease(propose_time, ctx);
                     lease_to_be_updated = false;
                 }
             }
@@ -3771,12 +3782,12 @@ where
                     }
                     _ => {}
                 }
-                cb.invoke_read(self.handle_read(ctx, req, true, read_index));
+                cb.invoke_read(self.handle_read(ctx, &req, true, read_index));
                 continue;
             }
             if req.get_header().get_replica_read() {
                 // We should check epoch since the range could be changed.
-                cb.invoke_read(self.handle_read(ctx, req, true, read.read_index));
+                cb.invoke_read(self.handle_read(ctx, &req, true, read.read_index));
             } else {
                 // The request could be proposed when the peer was leader.
                 // TODO: figure out that it's necessary to notify stale or not.
@@ -3961,7 +3972,7 @@ where
             if self.leader_lease.is_suspect() {
                 return;
             }
-            self.maybe_renew_leader_lease(propose_time, ctx, None);
+            self.maybe_renew_leader_lease(propose_time, ctx);
         }
     }
 
@@ -4045,43 +4056,31 @@ where
     }
 
     /// Try to renew leader lease.
-    fn maybe_renew_leader_lease<T>(
-        &mut self,
-        ts: Timespec,
-        ctx: &mut PollContext<EK, ER, T>,
-        progress: Option<ReadProgress>,
-    ) {
+    fn maybe_renew_leader_lease<T>(&mut self, ts: Timespec, ctx: &mut PollContext<EK, ER, T>) {
         // A nonleader peer should never has leader lease.
-        let read_progress = if !should_renew_lease(
+        if !should_renew_lease(
             self.is_leader(),
             self.is_splitting(),
             self.is_merging(),
             self.force_leader.is_some(),
         ) {
-            None
-        } else if self.region().is_in_flashback {
+            return;
+        }
+        if self.region().is_in_flashback {
             debug!(
                 "prevents renew lease while in flashback state";
                 "region_id" => self.region_id,
                 "peer_id" => self.peer.get_id(),
             );
-            None
-        } else {
-            self.leader_lease.renew(ts);
-            let term = self.term();
-            self.leader_lease
-                .maybe_new_remote_lease(term)
-                .map(ReadProgress::set_leader_lease)
-        };
-        if let Some(progress) = progress {
-            let mut meta = ctx.store_meta.lock().unwrap();
-            let reader = meta.readers.get_mut(&self.region_id).unwrap();
-            self.maybe_update_read_progress(reader, progress);
+            return;
         }
-        if let Some(progress) = read_progress {
-            let mut meta = ctx.store_meta.lock().unwrap();
-            let reader = meta.readers.get_mut(&self.region_id).unwrap();
-            self.maybe_update_read_progress(reader, progress);
+        if self
+            .leader_lease
+            .renew_in_window(ts, ctx.ptp_clock.as_ref())
+        {
+            if let Some(remote) = self.leader_lease.maybe_new_remote_lease(self.term()) {
+                self.update_read_progress(ctx, ReadProgress::set_leader_lease(remote));
+            }
         }
     }
 
@@ -4160,8 +4159,17 @@ where
 
         let policy = self.inspect(&req);
         let res = match policy {
-            Ok(RequestPolicy::ReadLocal) | Ok(RequestPolicy::StaleRead) => {
-                self.read_local(ctx, req, cb);
+            Ok(policy @ (RequestPolicy::ReadLocal | RequestPolicy::StaleRead)) => {
+                let response =
+                    self.handle_read(ctx, &req, false, Some(self.get_store().commit_index()));
+                // The PTP sampler may revoke the lease while the peer is
+                // acquiring the snapshot. Recheck it before returning the result.
+                if policy == RequestPolicy::ReadLocal && self.leader_lease.ptp_fenced() {
+                    drop(response);
+                    return self.read_index(ctx, req, err_resp, cb);
+                }
+                ctx.raft_metrics.propose.local_read.inc();
+                cb.invoke_read(response);
                 return false;
             }
             Ok(RequestPolicy::ReadIndex) | Ok(RequestPolicy::ReadIndexReplicaRead) => {
@@ -4376,16 +4384,6 @@ where
         None
     }
 
-    fn read_local<T>(
-        &mut self,
-        ctx: &mut PollContext<EK, ER, T>,
-        req: RaftCmdRequest,
-        cb: Callback<EK::Snapshot>,
-    ) {
-        ctx.raft_metrics.propose.local_read.inc();
-        cb.invoke_read(self.handle_read(ctx, req, false, Some(self.get_store().commit_index())))
-    }
-
     pub fn pre_read_index(&self) -> Result<()> {
         fail_point!(
             "before_propose_readindex",
@@ -4484,12 +4482,13 @@ where
         let now = monotonic_raw_now();
         if self.is_leader() {
             let lease_state = self.inspect_lease();
-            if can_amend_read::<Callback<EK::Snapshot>>(
+            if can_amend_read(
                 self.pending_reads.back(),
                 &req,
                 lease_state,
                 poll_ctx.cfg.raft_store_max_leader_lease(),
                 now,
+                poll_ctx.ptp_clock.as_deref(),
             ) {
                 // Must use the commit index of `PeerStorage` instead of the commit index
                 // in raft-rs which may be greater than the former one.
@@ -5453,13 +5452,13 @@ where
     fn handle_read<T>(
         &self,
         ctx: &mut PollContext<EK, ER, T>,
-        req: RaftCmdRequest,
+        req: &RaftCmdRequest,
         check_epoch: bool,
         read_index: Option<u64>,
     ) -> ReadResponse<EK::Snapshot> {
         let region = self.region().clone();
         if check_epoch {
-            if let Err(e) = check_req_region_epoch(&req, &region, true) {
+            if let Err(e) = check_req_region_epoch(req, &region, true) {
                 debug!("epoch not match"; "region_id" => region.get_id(), "err" => ?e);
                 let mut response = cmd_resp::new_error(e);
                 cmd_resp::bind_term(&mut response, self.term());
@@ -5512,7 +5511,7 @@ where
         let _timer = ctx.raft_metrics.io_read_peer_snapshot_read.start_timer();
         let mut resp = reader.execute(
             &read_ctx,
-            &req,
+            req,
             &Arc::new(region),
             read_index,
             None,
@@ -6347,6 +6346,15 @@ where
         ctx: &PollContext<EK, ER, T>,
         current_time: Timespec,
     ) -> bool {
+        // A background quorum round cannot grant a lease while PTP is closed.
+        // Foreground ReadIndex requests still run normally.
+        if ctx
+            .ptp_clock
+            .as_ref()
+            .is_some_and(|clock| clock.check_proposal_time(current_time).is_none())
+        {
+            return false;
+        }
         let renew_bound = match self.leader_lease.need_renew(current_time) {
             Some(ts) => ts,
             None => return false,

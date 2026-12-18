@@ -6101,6 +6101,7 @@ dependencies = [
  "rand 0.8.5",
  "resource_control",
  "resource_metering",
+ "rustix",
  "serde",
  "serde_derive",
  "serde_with",
