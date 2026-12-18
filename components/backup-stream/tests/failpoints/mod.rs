@@ -11,8 +11,9 @@ mod all {
 
     use std::{
         sync::{
-            Arc,
+            Arc, Mutex,
             atomic::{AtomicBool, Ordering},
+            mpsc::sync_channel,
         },
         time::Duration,
     };
@@ -553,6 +554,60 @@ mod all {
             suite.flushed_files.path(),
             items.union(&items2).map(Vec::as_slice),
         );
+    }
+
+    #[test]
+    fn pause_during_checkpoint_lookup() {
+        let task = "pause_during_checkpoint_lookup";
+        // The endpoint gets half the threads. The checkpoint failpoint blocks
+        // one worker, so the pause watcher needs a second worker.
+        let mut suite = SuiteBuilder::new_named(task)
+            .nodes(1)
+            .cfg(|cfg| cfg.num_threads = 4)
+            .build();
+        let keys = run_async_test(suite.write_records(0, 8, 1));
+        let cli = suite.get_meta_cli();
+        let timeout = Duration::from_secs(10);
+        {
+            let (started_tx, started_rx) = sync_channel(1);
+            let (release_tx, release_rx) = sync_channel(1);
+            let release_rx = Mutex::new(release_rx);
+            fail::cfg_callback("get_last_checkpoint_of", move || {
+                started_tx.send(()).unwrap();
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30))
+                    .unwrap();
+            })
+            .unwrap();
+            defer! { fail::remove("get_last_checkpoint_of") }
+
+            suite.must_register_task(1, task);
+            started_rx.recv_timeout(timeout).unwrap();
+            run_async_test(cli.pause(task)).unwrap();
+            assert!(suite.wait_with_router_timeout(
+                move |r| matches!(r.get_task_handler(task), Err(Error::NoSuchTask { .. })),
+                timeout,
+            ));
+            release_tx.send(()).unwrap();
+        }
+
+        // Let the old Start and any scan it launched finish while the router
+        // has no ranges. Only a fresh scan on resume can back up the records.
+        let (tx, rx) = sync_channel(1);
+        suite.run(|| {
+            let tx = tx.clone();
+            Task::ModifyObserve(backup_stream::ObserveOp::ResolveRegions {
+                min_ts: suite.tso(),
+                callback: Box::new(move |_| tx.send(()).unwrap()),
+            })
+        });
+        rx.recv_timeout(timeout).unwrap();
+        run_async_test(cli.resume(task)).unwrap();
+        assert!(suite.wait_with_router_timeout(move |r| r.get_task_handler(task).is_ok(), timeout));
+        run_async_test(suite.force_flush_files_and_wait(task));
+        suite.check_for_write_records(suite.flushed_files.path(), keys.iter().map(Vec::as_slice));
     }
 
     #[test]
