@@ -224,7 +224,15 @@ impl FromStr for ReadableSize {
         };
 
         match size.parse::<f64>() {
-            Ok(n) => Ok(ReadableSize((n * unit as f64) as u64)),
+            Ok(n) if n.is_sign_negative() => Err(format!("size should be positive: {s:?}")),
+            Ok(n) => {
+                let size = n * unit as f64;
+                if !size.is_finite() || size >= u64::MAX as f64 {
+                    Err(format!("size is too large: {s:?}"))
+                } else {
+                    Ok(ReadableSize(size as u64))
+                }
+            }
             Err(_) => Err(format!("invalid size string: {s:?}")),
         }
     }
@@ -2108,8 +2116,24 @@ mod tests {
         }
 
         let illegal_cases = vec![
-            "0.5kb", "0.5kB", "0.5Kb", "0.5k", "0.5g", "b", "gb", "1b", "B", "1K24B", " 5_KB",
-            "4B7", "5M_",
+            "0.5kb",
+            "0.5kB",
+            "0.5Kb",
+            "0.5k",
+            "0.5g",
+            "b",
+            "gb",
+            "1b",
+            "B",
+            "1K24B",
+            " 5_KB",
+            "4B7",
+            "5M_",
+            "-5KB",
+            "-0.5MB",
+            "-1",
+            "1e999KB",
+            "18446744073709551616KiB",
         ];
         for src in illegal_cases {
             let src_str = format!("s = {:?}", src);
