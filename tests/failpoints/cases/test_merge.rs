@@ -2423,3 +2423,123 @@ fn test_node_merge_with_apply_ahead_of_persist() {
 
     cluster.must_put(b"k1", b"v3");
 }
+
+// A `Merging` peer can catch up with a snapshot after the majority has rolled
+// the merge back and compacted its raft log. `PeerStorage::apply_snapshot`
+// advances the in-memory `truncated_index` to the snapshot index as soon as the
+// ready is handled, while `pending_merge_state` is only cleared after the
+// snapshot is persisted. If a `CheckMerge` tick fires in between,
+// `schedule_merge` reads merge entries from the compacted range and panics with
+// `Store(Compacted)`.
+#[test]
+fn test_node_merge_check_merge_during_snapshot_persist() {
+    let mut cluster = new_node_cluster(0, 3);
+    configure_for_merge(&mut cluster.cfg);
+    // Async write separates `apply_snapshot` (in memory) from snapshot persistence.
+    cluster.cfg.raft_store.store_io_pool_size = 1;
+    // Truncate the raft log quickly once the merge is rolled back, so that
+    // store 3 has to catch up via a snapshot.
+    cluster.cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(20);
+    cluster.cfg.raft_store.raft_log_gc_threshold = 12;
+    cluster.cfg.raft_store.raft_log_gc_count_limit = Some(12);
+    let pd_client = Arc::clone(&cluster.pd_client);
+    pd_client.disable_default_operator();
+
+    cluster.run();
+    cluster.must_transfer_leader(1, new_peer(1, 1));
+
+    let region = pd_client.get_region(b"k1").unwrap();
+    cluster.must_split(&region, b"k2");
+    let left = pd_client.get_region(b"k1").unwrap();
+    let right = pd_client.get_region(b"k2").unwrap();
+    // The new region gets new peer ids from the split, so look up the peer.
+    let right_peer_on_1 = find_peer(&right, 1).cloned().unwrap();
+    cluster.must_transfer_leader(right.get_id(), right_peer_on_1);
+
+    cluster.must_put(b"k1", b"v1");
+    cluster.must_put(b"k3", b"v3");
+
+    // Merge `right` (source) into `left` (target). Keep `schedule_merge`
+    // returning early so that PrepareMerge is applied on all source peers but
+    // CommitMerge is not sent yet.
+    let schedule_merge_fp = "on_schedule_merge";
+    fail::cfg(schedule_merge_fp, "return()").unwrap();
+    cluster.must_try_merge(right.get_id(), left.get_id());
+    cluster.must_peer_state(right.get_id(), 3, PeerState::Merging);
+
+    // Isolate store 3 so that its source peer stays in `Merging` while the
+    // majority rolls the merge back.
+    cluster.add_send_filter(IsolationFilterFactory::new(3));
+
+    // Bump the target region epoch on store 1 and 2 by removing the target
+    // peer on store 3. Store 3 is isolated, so its copy of the target region
+    // keeps the old epoch.
+    let target_peer_on_3 = find_peer(&left, 3).cloned().unwrap();
+    pd_client.must_remove_peer(left.get_id(), target_peer_on_3);
+    fail::remove(schedule_merge_fp);
+
+    // Wait for the source region on store 1 and 2 to roll the merge back.
+    let timer = Instant::now();
+    while cluster.region_local_state(right.get_id(), 1).get_state() != PeerState::Normal
+        || cluster.region_local_state(right.get_id(), 2).get_state() != PeerState::Normal
+    {
+        assert!(
+            timer.saturating_elapsed() < Duration::from_secs(5),
+            "the merge is not rolled back on store 1 and 2"
+        );
+        sleep_ms(20);
+    }
+
+    // Advance and compact the source region log on store 1 and 2.
+    for i in 40..100 {
+        cluster.must_put(format!("k{}", i).as_bytes(), b"v4");
+    }
+    cluster.wait_log_truncated(right.get_id(), 1, 20);
+    cluster.must_peer_state(right.get_id(), 3, PeerState::Merging);
+
+    // Hold the snapshot persistence on store 3.
+    let raft_before_save_kv_on_store_3_fp = "raft_before_save_kv_on_store_3";
+    fail::cfg(raft_before_save_kv_on_store_3_fp, "pause").unwrap();
+
+    // Watch for the snapshot message of the source region arriving at store 3.
+    let (snap_tx, snap_rx) = channel();
+    cluster.sim.wl().add_recv_filter(
+        3,
+        Box::new(
+            RegionPacketFilter::new(right.get_id(), 3)
+                .direction(Direction::Recv)
+                .msg_type(MessageType::MsgSnapshot)
+                .when(Arc::new(AtomicBool::new(false)))
+                .set_msg_callback(Arc::new(move |_: &RaftMessage| {
+                    let _ = snap_tx.send(());
+                })),
+        ),
+    );
+    // Keep the target region on store 3 stale, otherwise `validate_merge_peer`
+    // fails with "target region changed" and `schedule_merge` returns early.
+    // Recv filters survive `clear_send_filters`, the send filter is added after
+    // it.
+    cluster
+        .sim
+        .wl()
+        .add_recv_filter(3, Box::new(RegionPacketFilter::new(left.get_id(), 3)));
+
+    // Heal the network of store 3.
+    cluster.clear_send_filters();
+    cluster
+        .sim
+        .wl()
+        .add_send_filter(3, Box::new(RegionPacketFilter::new(left.get_id(), 3)));
+
+    // Wait for the snapshot and let several merge check ticks fire while the
+    // snapshot is not persisted yet.
+    snap_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    sleep_ms(500);
+
+    fail::remove(raft_before_save_kv_on_store_3_fp);
+
+    // The merge check must be skipped until the snapshot is persisted and the
+    // merge is rolled back, then the peer applies the snapshot and recovers.
+    must_get_equal(&cluster.get_engine(3), b"k40", b"v4");
+    cluster.must_peer_state(right.get_id(), 3, PeerState::Normal);
+}

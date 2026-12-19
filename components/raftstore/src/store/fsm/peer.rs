@@ -5401,6 +5401,15 @@ where
             return;
         }
         self.register_merge_check_tick();
+        // A snapshot implicitly rolls back the merge, but `pending_merge_state` is
+        // only cleared after the snapshot is persisted. `apply_snapshot` has already
+        // advanced the in-memory truncated index to the snapshot index at this point,
+        // so `schedule_merge` would read merge entries from the compacted log range
+        // and panic. Keep the merge check tick registered and skip the check until
+        // the snapshot is persisted and applied.
+        if self.fsm.peer.is_handling_snapshot() {
+            return;
+        }
         fail_point!(
             "on_check_merge_not_1001",
             self.fsm.peer_id() != 1001,
