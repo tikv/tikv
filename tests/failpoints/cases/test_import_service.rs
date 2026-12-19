@@ -5,6 +5,7 @@ use std::{
     time::Duration,
 };
 
+use external_storage::LocalStorage;
 use file_system::calc_crc32;
 use futures::{executor::block_on, stream::StreamExt};
 use grpcio::{ChannelBuilder, Environment};
@@ -243,6 +244,62 @@ fn test_download_sst_blocking_sst_writer() {
     check_ingested_kvs(&tikv, &ctx, sst_range);
 }
 
+// Disk status is process-wide. Keep tests that change it in the serialized
+// failpoint suite so they cannot affect concurrent import RPCs.
+fn simulate_almost_full_disk() -> impl Drop {
+    let previous = disk::get_disk_status(0);
+    disk::set_disk_status(DiskUsage::AlmostFull);
+    tikv_util::DeferContext::new(move || disk::set_disk_status(previous))
+}
+
+#[test]
+fn test_upload_sst_when_disk_full() {
+    let (_cluster, _ctx, _, import) = new_cluster_and_tikv_import_client();
+    let data = vec![1; 1024];
+    let meta = new_sst_meta(calc_data_crc32(&data), data.len() as u64);
+    let _disk = simulate_almost_full_disk();
+    let err = send_upload_sst(&import, &meta, &data).unwrap_err();
+    assert!(err.to_string().contains("DiskSpaceNotEnough"), "{err}");
+}
+
+#[test]
+fn test_write_sst_when_disk_full() {
+    let (_cluster, ctx, _, import) = new_cluster_and_tikv_import_client();
+    let mut meta = new_sst_meta(0, 0);
+    meta.set_region_id(ctx.get_region_id());
+    meta.set_region_epoch(ctx.get_region_epoch().clone());
+    let _disk = simulate_almost_full_disk();
+    let err = send_write_sst(&import, &meta, vec![vec![1]], vec![vec![1]], 1).unwrap_err();
+    assert!(err.to_string().contains("DiskSpaceNotEnough"), "{err}");
+}
+
+#[test]
+fn test_apply_full_disk() {
+    let (_cluster, ctx, _tikv, import) = new_cluster_and_tikv_import_client();
+    let tmp = TempDir::new().unwrap();
+    let storage = LocalStorage::new(tmp.path()).unwrap();
+    let default = [
+        (b"k1", b"v1", 1),
+        (b"k2", b"v2", 2),
+        (b"k3", b"v3", 3),
+        (b"k4", b"v4", 4),
+    ];
+    let mut sst_meta = make_plain_file(&storage, "file1.log", default.into_iter());
+    register_range_for(&mut sst_meta, b"k1", b"k3a");
+    let mut req = ApplyRequest::new();
+    req.set_context(ctx.clone());
+    req.set_rewrite_rules(vec![rewrite_for(&mut sst_meta, b"k", b"r")].into());
+    req.set_metas(vec![sst_meta].into());
+    req.set_storage_backend(local_storage(&tmp));
+    let _disk = simulate_almost_full_disk();
+    let result = import.apply(&req).unwrap();
+    assert!(result.has_error());
+    assert_eq!(
+        result.get_error().get_message(),
+        "TiKV disk space is not enough."
+    );
+}
+
 #[test]
 fn test_download_to_full_disk() {
     let (_cluster, ctx, _tikv, import) = new_cluster_and_tikv_import_client();
@@ -269,7 +326,7 @@ fn test_download_to_full_disk() {
         .set_end(vec![sst_range.1 + 1]);
     download.mut_sst().mut_range().set_start(Vec::new());
     download.mut_sst().mut_range().set_end(Vec::new());
-    disk::set_disk_status(DiskUsage::AlmostFull);
+    let _disk = simulate_almost_full_disk();
     let result = import.download(&download).unwrap();
     assert!(!result.get_is_empty());
     assert!(result.has_error());
@@ -277,7 +334,6 @@ fn test_download_to_full_disk() {
         result.get_error().get_message(),
         "TiKV disk space is not enough."
     );
-    disk::set_disk_status(DiskUsage::Normal);
 }
 
 #[test]
@@ -617,12 +673,19 @@ fn sst_file_count(paths: &Vec<TempDir>) -> u64 {
 
 #[test]
 fn test_flushed_applied_index_after_ingset() {
-    // disable data flushed
+    // Only Raft ready persistence should advance SST cleanup in this test.
     fail::cfg("on_flush_completed", "return()").unwrap();
-    // disable data flushed
     let (mut cluster, ctx, _tikv, import) = open_cluster_and_tikv_import_client_v2(None);
     let temp_dir = Builder::new().prefix("test_ingest_sst").tempdir().unwrap();
     let sst_path = temp_dir.path().join("test.sst");
+
+    // The tablet worker deletes SSTs asynchronously after the ready is persisted.
+    // The write or ingest RPC can return before that worker finishes.
+    let wait_for_sst_count = |expected| {
+        test_util::eventually(Duration::from_millis(10), Duration::from_secs(3), || {
+            sst_file_count(&cluster.paths) == expected
+        });
+    };
 
     // Create clients.
     let env = Arc::new(Environment::new(1));
@@ -640,9 +703,8 @@ fn test_flushed_applied_index_after_ingset() {
         must_ingest_sst(&import, ctx.clone(), meta);
     }
 
-    // only 1 sst left because there is no more event to trigger a raft ready flush.
-    let count = sst_file_count(&cluster.paths);
-    assert_eq!(1, count);
+    // The last SST must remain until the next Raft ready is persisted.
+    wait_for_sst_count(1);
 
     for i in 5..8 {
         let sst_range = (i * 20, (i + 1) * 20);
@@ -655,16 +717,13 @@ fn test_flushed_applied_index_after_ingset() {
         must_ingest_sst(&import, ctx.clone(), meta);
     }
 
-    // ingest more sst files, unflushed index still be 1.
-    let count = sst_file_count(&cluster.paths);
-    assert_eq!(1, count);
+    wait_for_sst_count(1);
 
-    // file a write to trigger ready flush, even if the write is not flushed.
+    // Trigger another Raft ready without flushing the data CF.
     must_raw_put(&client, ctx, b"key1".to_vec(), b"value1".to_vec());
-    let count = sst_file_count(&cluster.paths);
-    assert_eq!(0, count);
+    wait_for_sst_count(0);
 
-    // restart node, should not tirgger any ingest
+    // Restart must not replay any ingest.
     fail::cfg("on_apply_ingest", "panic").unwrap();
     cluster.stop_node(1);
     cluster.start().unwrap();
