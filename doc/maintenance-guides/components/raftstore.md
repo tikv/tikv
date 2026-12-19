@@ -171,6 +171,9 @@ High-risk contracts:
   a ready source must finish through the atomic snapshot protocol.
 - Region epoch checks must remain strict. Most stale command and split/merge
   safety depends on this.
+- Uninitialized peers have no meaningful local region epoch. Validation against
+  PD may treat their absence as removal evidence only when PD's conf version is
+  newer than the conf version carried by the raft message that created the peer.
 - Normal load-based split keys must be validated against the current Region's
   exclusive range before requesting split IDs from PD.
 - A no-valid-split-key notification is only a scheduling hint. It must not

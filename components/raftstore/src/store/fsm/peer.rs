@@ -391,6 +391,7 @@ where
                     meta_peer,
                     wait_data,
                     None,
+                    None,
                     raft_metrics,
                 )?,
                 noisy_priority: Priority::Normal,
@@ -429,6 +430,7 @@ where
         region_id: u64,
         peer: metapb::Peer,
         create_by_peer: metapb::Peer,
+        create_by_peer_epoch: metapb::RegionEpoch,
         raft_metrics: &RaftMetrics,
     ) -> Result<SenderFsmPair<EK, ER>> {
         // We will remove tombstone key when apply snapshot
@@ -460,6 +462,7 @@ where
                     peer,
                     false,
                     Some(create_by_peer),
+                    Some(create_by_peer_epoch),
                     raft_metrics,
                 )?,
                 noisy_priority: Priority::Normal,
@@ -7365,6 +7368,7 @@ where
                 let task = PdTask::ValidatePeer {
                     peer: self.fsm.peer.peer.clone(),
                     region: self.fsm.peer.region().clone(),
+                    create_by_peer_epoch: self.fsm.peer.create_by_peer_epoch().cloned(),
                 };
                 if let Err(e) = self.ctx.pd_scheduler.schedule(task) {
                     warn!(
