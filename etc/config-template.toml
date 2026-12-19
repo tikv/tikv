@@ -151,8 +151,8 @@
 # max-idle-service-lag = "1s"
 
 ## Wall-time interval for halving the gap to the highest settled VT in
-## group-fair mode. Applies to groups with no queued work at sample time,
-## even if polls are running. Use whole seconds. Set to "0s" to disable
+## group-fair mode. Applies equally to queued, running and idle groups.
+## Use whole seconds. Set to "0s" to disable
 ## decay while keeping max-idle-service-lag. Requires a restart.
 # idle-service-lag-half-life = "2s"
 

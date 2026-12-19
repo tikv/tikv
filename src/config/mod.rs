@@ -2533,8 +2533,8 @@ pub struct UnifiedReadPoolConfig {
     /// may retain their turn across a large VT step by a lighter peer.
     #[online_config(skip)]
     pub max_idle_service_lag: ReadableDuration,
-    /// Halve the VT gap for groups without queued work at this wall-time
-    /// interval. Zero disables decay without changing the service lag limit.
+    /// Halve all groups' settled VT gaps at this wall-time interval.
+    /// Zero disables decay without changing the service lag limit.
     #[online_config(skip)]
     pub idle_service_lag_half_life: ReadableDuration,
     /// Automatically adjust the worker count with the legacy scheduler or

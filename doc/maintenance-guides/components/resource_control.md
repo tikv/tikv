@@ -271,21 +271,33 @@ Group-fair read admission and accounting:
 - `readpool.unified.idle-service-lag-half-life` sets the wall-time interval
   for halving the gap to the sampled maximum. It defaults to 2 s and takes
   whole seconds. Zero disables decay, leaving the weighted lag limit intact.
-  Only groups with no queued work at any priority lose credit, including
-  groups with running polls or IO waiters only. The test is instantaneous.
-  A periodic workload queued at every sample can retain credit even if it
-  drains between samples. Reservations and remote penalty remain separate.
+  Despite the historical setting name, all groups decay equally. A group
+  cannot retain more credit simply by keeping one task queued at tick time.
+  Reservations and remote penalty stay separate. Charge service from a poll
+  that spans a tick in full at settlement.
 - The existing 1 s timer calls `ResourceGroupManager::advance_min_virtual_time`.
-  Each half-life the scheduler advances a single reference `M` from zero by
-  `M = (M + max_vt) / 2` under its lock. A delayed timer uses the latest
-  maximum for all missed periods. Both an idle group's VT and `M`
-  move toward the same sample, so their signed difference halves. On
-  the next publish, reservation or settlement, recover the group's VT as
-  `M_now + (VT - M_then) / 2^elapsed_periods` up to integer rounding.
-  A dispatch refreshes the snapshot before removing the group's last
-  ready priority. Cancellation, eviction and migration use `unpublish`
-  to do the same without charging service. New groups start like never-used
-  groups. The timer callback never walks the fair queue or edits ready keys.
+  Each half-life the scheduler samples the maximum and one-slice cap under
+  the state lock, without walking any groups. A delayed timer uses the latest
+  sample for all missed periods. The reference `M` is the VT of a never-used
+  group. It starts at zero and moves to `min(cap, ceil((M + max_vt) / 2))`.
+  For a group below the cap, the new VT is
+  `min(cap, M_new + floor((VT - M_old) / 2))`. Groups already above the
+  cap keep their VT. This halves the gap up to rounding while preserving
+  the order of settled VTs. Replay the sampled caps on demand. Using only
+  the latest cap would make intermediate queue edits change the result.
+- The cap never decreases. Once a VT is below it, the unsigned distance to
+  `M` loses at least one bit per period and vanishes within 128 periods.
+  Keep 129 shared snapshots, including the starting point. An older group
+  above the oldest retained cap could not have moved before that sample.
+  Other older groups have already converged to the latest reference.
+- A stale ready key is a lower bound. Refresh the head before claiming it.
+  If decay raises its rank, reindex all its ready priorities and retry.
+  A refreshed minimum wins even against stale keys. Reservations and remote
+  offsets can change the winner because they do not decay. Global eviction
+  needs the largest rank at the lowest eligible priority, so refresh ready
+  groups once on the first global eviction after a tick. Local eviction and
+  cancellation only update the affected group. Draining the pool leaves
+  missed ticks pending for any poll that settles after shutdown.
 - On publication, selection (including inline repolls) and settlement,
   clamp committed VT from below. The usual floor is
   `max(0, max_vt - lag / weight)`. The lag is configured by
@@ -300,7 +312,7 @@ Group-fair read admission and accounting:
   poll that set it, take the larger of its starting committed VT and
   `max_vt - MAX_TIME_SLICE / charging_weight`. Keep the limit monotonic.
   A poll still catching up must never raise the limit for a peer.
-  Apply the same limit to increases from idle decay.
+  Apply the sampled limit to increases from decay.
   With equal weights and lag of at least a slice the usual floor always
   applies. With zero lag the one-slice safeguard still applies during
   contention. Reset the limit to the maximum on the first publication

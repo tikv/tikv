@@ -5,7 +5,7 @@
 //! A dispatch first chooses the highest business priority with queued work,
 //! then ranks groups by weighted service, reservations and optional remote
 //! penalty. A common window bounds catch-up relative to the highest settled
-//! VT. Groups without queued work gradually lose historical catch-up credit.
+//! VT. All groups gradually lose historical catch-up credit at the same rate.
 //! During contention the window protects against a single large weighted poll.
 //! Service and reservations span all business priorities.
 //! The group's MLFQ at the chosen priority supplies the task.
@@ -131,8 +131,9 @@ pub struct FairQueueConfig {
     /// Service window below the pool's maximum settled VT, converted
     /// using the group's weight on enqueue, dispatch and settlement.
     pub max_idle_service_lag: Duration,
-    /// Wall time between halvings of idle service lag, in whole seconds.
-    /// Zero disables decay and leaves the weighted lag limit in effect.
+    /// Wall time between halvings of service lag for all groups, in whole
+    /// seconds. Zero disables decay and leaves the weighted lag limit in
+    /// effect.
     pub idle_service_lag_half_life: Duration,
 }
 
@@ -204,9 +205,9 @@ impl FairQueue {
     }
 
     /// Sample the settled VT maximum from the resource manager's periodic
-    /// timer. No queue walk or clock read is needed on the request path.
-    pub fn decay_idle_service_lag(&self) {
-        self.shared.scheduler.decay_idle_service_lag(Instant::now);
+    /// timer. Sampling is O(1) and requests need no clock read for decay.
+    pub fn decay_service_lag(&self) {
+        self.shared.scheduler.decay_service_lag(Instant::now);
     }
 
     /// Disabling also removes any outstanding remote scheduling bias.

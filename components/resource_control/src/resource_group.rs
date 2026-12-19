@@ -969,7 +969,7 @@ impl ResourceGroupManager {
             controller.update_min_virtual_time();
         }
         if let Some(queue) = self.fair_read_queue() {
-            queue.decay_idle_service_lag();
+            queue.decay_service_lag();
         }
     }
 

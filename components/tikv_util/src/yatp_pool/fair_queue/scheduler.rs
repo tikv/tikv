@@ -53,44 +53,84 @@ fn weighted_vt(cost: Duration, weight: u64) -> u128 {
     cost.as_nanos() * VT_SCALE / weight.max(1) as u128
 }
 
-// A hypothetical group starting at zero and never queuing work. Each tick
-// moves it halfway towards the current maximum H. An idle group's VT moves
-// by the same rule, so its signed distance from this reference halves even
-// when H changes. Two snapshots suffice to apply all missed ticks in O(1).
+// The reference is the settled VT of a group that has never run. Every
+// group stays at or above it. Once a group is below the (monotone) cap,
+// its distance to the reference halves at least once per tick. After 128
+// ticks no bit of the original u128 difference remains.
+const DECAY_HISTORY: u64 = u128::BITS as u64;
+
 #[derive(Clone, Copy, Default)]
-struct IdleDecay {
-    epoch: u64,
+struct DecaySample {
     reference_vt: u128,
+    cap_vt: u128,
 }
 
-impl IdleDecay {
-    fn remaining(gap: u128, periods: u64) -> u128 {
-        if periods >= u128::BITS as u64 {
-            0
-        } else {
-            gap >> periods
+struct VtDecay {
+    epoch: u64,
+    samples: Box<[DecaySample]>,
+}
+
+impl Default for VtDecay {
+    fn default() -> Self {
+        Self {
+            epoch: 0,
+            samples: vec![DecaySample::default(); DECAY_HISTORY as usize + 1].into_boxed_slice(),
         }
     }
+}
 
-    fn advance(&mut self, epoch: u64, max_vt: u128) {
-        if epoch > self.epoch {
-            // A delayed timer only has the latest sample of the maximum.
-            self.reference_vt =
-                max_vt - Self::remaining(max_vt - self.reference_vt, epoch - self.epoch);
+impl VtDecay {
+    fn sample(&self, epoch: u64) -> DecaySample {
+        self.samples[(epoch % (DECAY_HISTORY + 1)) as usize]
+    }
+
+    fn advance(&mut self, epoch: u64, max_vt: u128, cap_vt: u128) {
+        // A delayed timer only has the latest maximum and cap. After a
+        // full history of identical samples all groups below the cap meet it.
+        if epoch.saturating_sub(self.epoch) > DECAY_HISTORY {
+            self.samples.fill(DecaySample {
+                reference_vt: cap_vt,
+                cap_vt,
+            });
             self.epoch = epoch;
+            return;
+        }
+        while self.epoch < epoch {
+            let prev = self.sample(self.epoch).reference_vt;
+            let reference_vt = (max_vt - ((max_vt - prev) >> 1)).min(cap_vt);
+            self.epoch += 1;
+            self.samples[(self.epoch % (DECAY_HISTORY + 1)) as usize] = DecaySample {
+                reference_vt,
+                cap_vt,
+            };
         }
     }
 
-    fn apply(&self, previous: Self, vt: u128) -> u128 {
-        let offset = Self::remaining(
-            vt.abs_diff(previous.reference_vt),
-            self.epoch - previous.epoch,
-        );
-        if vt >= previous.reference_vt {
-            self.reference_vt + offset
-        } else {
-            self.reference_vt - offset
+    // Use each tick's cap, not the current cap. Touching one of two equal
+    // groups between ticks must not change which one is ahead later.
+    #[cold]
+    fn apply(&self, since: u64, mut vt: u128) -> u128 {
+        debug_assert!(since < self.epoch);
+        let start = since.max(self.epoch.saturating_sub(DECAY_HISTORY));
+        let first = self.sample(start);
+        let latest = self.sample(self.epoch);
+        if vt >= latest.cap_vt {
+            return vt;
         }
+        // Before the oldest retained sample a VT above its cap could
+        // never have moved. All smaller VTs converge to the reference.
+        if vt == first.reference_vt || (since < start && vt <= first.cap_vt) {
+            return latest.reference_vt;
+        }
+        let mut reference = first.reference_vt;
+        for epoch in start + 1..=self.epoch {
+            let sample = self.sample(epoch);
+            if vt <= sample.cap_vt {
+                vt = (sample.reference_vt + ((vt - reference) >> 1)).min(sample.cap_vt);
+            }
+            reference = sample.reference_vt;
+        }
+        vt
     }
 }
 
@@ -100,7 +140,7 @@ impl IdleDecay {
 struct VtWindow {
     max_vt: u128,
     floor_cap_vt: u128,
-    decay: IdleDecay,
+    decay: VtDecay,
 }
 
 impl VtWindow {
@@ -136,7 +176,7 @@ struct GroupQueue {
 struct GroupState {
     handle: Arc<GroupHandle>,
     committed_vt: u128,
-    decay: IdleDecay,
+    decay_epoch: u64,
     reserved_vt: u128,
     remote: Duration,
     // Cache the weight used by the published key. Metadata can change
@@ -173,24 +213,24 @@ impl GroupState {
         }
     }
 
-    // The ready mask still describes the group before this queue edit.
-    // Protect time spent waiting at any priority. A running poll alone
-    // is not a backlog and its measured service is added after decay.
-    #[cold]
-    fn apply_idle_decay(&mut self, window: &VtWindow) {
-        if self.ready_priorities == 0 {
-            let aged = window.decay.apply(self.decay, self.committed_vt);
-            self.committed_vt = self.committed_vt.max(aged.min(window.floor_cap_vt));
+    // The published rank is a lower bound until this group's next touch.
+    // Only settled service ages. A reservation is refunded in full and a
+    // running poll's measured service is added at settlement.
+    fn apply_decay(&mut self, window: &VtWindow) -> bool {
+        if self.decay_epoch == window.decay.epoch {
+            return false;
         }
-        self.decay = window.decay;
+        let old = self.committed_vt;
+        self.committed_vt = window.decay.apply(self.decay_epoch, old);
+        self.decay_epoch = window.decay.epoch;
+        debug_assert!(self.committed_vt >= old);
+        self.committed_vt != old
     }
 
     // Clamp only committed service. Outstanding reservations can be
     // refunded in any order without consuming another poll's catch-up.
     fn clamp_vt(&mut self, window: &VtWindow) {
-        if self.decay.epoch != window.decay.epoch {
-            self.apply_idle_decay(window);
-        }
+        debug_assert_eq!(self.decay_epoch, window.decay.epoch);
         self.committed_vt = self.committed_vt.max(window.floor(self.lag_vt));
     }
 
@@ -292,7 +332,7 @@ impl Registry {
                 handle,
                 committed_vt: 0,
                 // A new identity gets the same start as a never-used group.
-                decay: IdleDecay::default(),
+                decay_epoch: 0,
                 reserved_vt: 0,
                 remote: Duration::ZERO,
                 weight,
@@ -319,6 +359,7 @@ struct State {
     // One entry per nonempty business priority, including priorities hidden
     // behind higher-priority work from the same RG (needed for eviction).
     ready: BTreeSet<ReadyKey>,
+    eviction_needs_refresh: bool,
     window: VtWindow,
     lag: Duration,
     remote_enabled: bool,
@@ -330,20 +371,46 @@ struct State {
 }
 
 impl State {
-    // Edit one priority, then refresh the shared rank at every ready
-    // priority. A membership change only affects this priority's entry.
+    // Global eviction needs the largest rank at the lowest priority. A
+    // stale lower bound cannot identify that tail. Refresh ready groups
+    // only on the first such eviction after a tick, once per group even
+    // when it has work at several priorities.
+    fn refresh_for_eviction(&mut self) {
+        if !self.eviction_needs_refresh {
+            return;
+        }
+        let mut changed = Vec::new();
+        for &(Reverse(p), old, id) in &self.ready {
+            let g = self.groups.get_mut(&id).unwrap();
+            if p == g.ready_priorities.trailing_zeros() && g.apply_decay(&self.window) {
+                changed.push((id, old));
+            }
+        }
+        for (id, old) in changed {
+            let g = &self.groups[&id];
+            g.reindex(&mut self.ready, old, g.rank());
+        }
+        self.eviction_needs_refresh = false;
+    }
+
+    // Bring the group up to date before editing one priority. A pop must
+    // reconsider its choice if the published rank changed. After the edit,
+    // refresh the shared rank at every ready priority.
     fn update_queue<T>(
         &mut self,
         (p, id): QueueKey,
-        edit: impl FnOnce(&mut GroupState, &mut VtWindow) -> T,
+        edit: impl FnOnce(&mut GroupState, &mut VtWindow, bool) -> T,
     ) -> T {
         let g = self.groups.get_mut(&id).unwrap();
         let bit = 1 << p;
         let old_rank = g.rank();
         let old_reserved = g.reserved_vt;
         let was_ready = g.ready_priorities & bit != 0;
+        let old_weight = g.weight;
         g.refresh_weight(self.lag);
-        let result = edit(g, &mut self.window);
+        let rank_changed =
+            g.apply_decay(&self.window) || (g.weight != old_weight && !g.remote.is_zero());
+        let result = edit(g, &mut self.window, rank_changed);
         self.reserved_vt = self.reserved_vt - old_reserved + g.reserved_vt;
 
         let is_ready = g.queue(p).queued != [0; LEVEL_NUM];
@@ -361,9 +428,9 @@ impl State {
     }
 
     // A producer publishes the whole FIFO prefix assigned under the group
-    // lock. A late ticket must not even change the group's placement.
+    // lock. A late ticket must not apply the weighted lag floor again.
     fn publish(&mut self, key: QueueKey, level: usize, ticket: u64) -> usize {
-        self.update_queue(key, |g, window| {
+        self.update_queue(key, |g, window, _| {
             let q = g.queues[key.0 as usize].get_or_insert_with(Default::default);
             let added = ticket.saturating_sub(q.published[level]) as usize;
             if added != 0 {
@@ -376,10 +443,7 @@ impl State {
     }
 
     fn unpublish(&mut self, key: QueueKey, level: usize) {
-        self.update_queue(key, |g, window| {
-            // Cancellation, eviction and migration skip dispatch. Discard
-            // the ticks this group spent waiting without charging service.
-            g.decay = window.decay;
+        self.update_queue(key, |g, _, _| {
             g.queue_mut(key.0).queued[level] -= 1;
         });
     }
@@ -405,8 +469,8 @@ pub(super) enum Selection {
         retry_at: Instant,
         cpu_limited: bool,
     },
-    // Migration or a weight change invalidated the candidate. Recheck
-    // CPU and choose again without holding a claim.
+    // Migration or a rank change invalidated the candidate. Recheck CPU
+    // and choose again without holding a claim.
     Retry,
     Ready(ScheduledTask),
 }
@@ -421,7 +485,7 @@ type RecordShard = CachePadded<Mutex<std::collections::HashMap<u64, Arc<TaskReco
 pub(super) struct Scheduler {
     default_policy: Arc<GroupPolicy>,
     started_at: Instant,
-    idle_half_life_secs: u64,
+    half_life_secs: u64,
     // Shared access spans physical insertion -> publication or claim ->
     // physical removal. Exclusive access sees no half-finished operations.
     registry: CachePadded<RwLock<Registry>>,
@@ -447,6 +511,7 @@ impl Scheduler {
         let mut state = State {
             groups: HashMap::default(),
             ready: BTreeSet::new(),
+            eviction_needs_refresh: false,
             window: VtWindow::default(),
             lag: config.max_idle_service_lag,
             remote_enabled: true,
@@ -468,7 +533,7 @@ impl Scheduler {
         Self {
             default_policy,
             started_at: Instant::now(),
-            idle_half_life_secs: config.idle_service_lag_half_life.as_secs(),
+            half_life_secs: config.idle_service_lag_half_life.as_secs(),
             registry: CachePadded::new(RwLock::new(registry)),
             state: CachePadded::new(Mutex::new(state)),
             records: Default::default(),
@@ -510,6 +575,7 @@ impl Scheduler {
     fn removed(&self, state: &mut State) {
         state.queued -= 1;
         if state.queued == 0 {
+            state.eviction_needs_refresh = false;
             self.queued_nonempty.store(false, Ordering::Release);
         }
     }
@@ -573,15 +639,20 @@ impl Scheduler {
         record
     }
 
-    pub(super) fn decay_idle_service_lag(&self, now: impl FnOnce() -> Instant) {
-        if self.idle_half_life_secs == 0 {
+    pub(super) fn decay_service_lag(&self, now: impl FnOnce() -> Instant) {
+        if self.half_life_secs == 0 {
             return;
         }
         let mut s = self.state.lock().unwrap();
         // Sample time and service under the same lock as queue transitions.
-        let epoch = now().duration_since(self.started_at).as_secs() / self.idle_half_life_secs;
-        let max_vt = s.window.max_vt;
-        s.window.decay.advance(epoch, max_vt);
+        let epoch = now().duration_since(self.started_at).as_secs() / self.half_life_secs;
+        let window = &mut s.window;
+        if epoch > window.decay.epoch {
+            window
+                .decay
+                .advance(epoch, window.max_vt, window.floor_cap_vt);
+            s.eviction_needs_refresh = !s.ready.is_empty();
+        }
     }
 
     pub(super) fn set_remote_penalty_enabled(&self, enabled: bool) {
@@ -710,6 +781,7 @@ impl Scheduler {
                 .find_map(|p| tasks.eviction_candidate(p, Some(id)))?;
             (id, victim)
         } else {
+            s.refresh_for_eviction();
             s.ready
                 .iter()
                 .rev()
@@ -803,21 +875,19 @@ impl Scheduler {
             };
         }
         let queue_key = (priority, id);
-        let g = &s.groups[&id];
-        if id != self.default_policy.id() && g.handle.policy.is_retired() {
+        let group = &r.groups[&id];
+        if id != self.default_policy.id() && group.handle.policy.is_retired() {
             drop(s);
             drop(r);
             self.migrate(queue_key);
             return Selection::Retry;
         }
-        // As in CSE, pick the smallest published rank, then clamp the
-        // winner before charging it. No walk over inactive or queued RGs.
-        let handle = g.handle.clone();
-        let published_weight = g.weight;
-        let Some((level, reservation)) = s.update_queue(queue_key, |g, window| {
-            // Compare with the same policy snapshot used for precharge.
-            // Reprice a changed remote offset before claiming the task.
-            if g.weight != published_weight && !g.remote.is_zero() {
+        let Some((level, reservation)) = s.update_queue(queue_key, |g, window, rank_changed| {
+            // Decay can only raise stale keys, but unscaled reservations
+            // and remote offsets can change their order. Reindex a raised
+            // head before claiming it. A current minimum beats every other
+            // lower bound. Apply the weighted lag floor only to the winner.
+            if rank_changed {
                 return None;
             }
             let q = g.queue_mut(priority);
@@ -834,7 +904,7 @@ impl Scheduler {
         // One claim per published entry. Other consumers can take their
         // own claims in parallel. Cancellation, eviction and drain require
         // exclusive registry access and cannot steal a claimed entry.
-        let group = &r.groups[&id];
+        let handle = group.handle.clone();
         handle.dispatches.fetch_add(1, Ordering::Relaxed);
         let entry = group.tasks.lock().unwrap().take(priority, level);
         Selection::Ready(ScheduledTask {
@@ -884,13 +954,13 @@ impl Scheduler {
         self.state
             .lock()
             .unwrap()
-            .update_queue(key, |g, window| g.reserve(window, precharge))
+            .update_queue(key, |g, window, _| g.reserve(window, precharge))
     }
 
     pub(super) fn settle(&self, key: QueueKey, reservation: PollReservation, wall: Duration) {
         let actual = weighted_vt(wall, reservation.weight);
         let mut s = self.state.lock().unwrap();
-        s.update_queue(key, |g, window| {
+        s.update_queue(key, |g, window, _| {
             g.reserved_vt -= reservation.reserved_vt;
             g.clamp_vt(window);
             let start = g.committed_vt;
@@ -945,15 +1015,10 @@ impl Scheduler {
         let mut s = self.state.lock().unwrap();
         s.closed = true;
         let mut entries = Vec::with_capacity(s.queued);
-        let decay = s.window.decay;
         for (id, group) in &mut r.groups {
             group.tasks.get_mut().unwrap().drain_into(&mut entries);
             let g = s.groups.get_mut(id).unwrap();
-            // A final in-flight poll may settle after the queue is drained.
-            if g.ready_priorities != 0 {
-                g.decay = decay;
-                g.ready_priorities = 0;
-            }
+            g.ready_priorities = 0;
             for queue in g.queues.iter_mut().flatten() {
                 queue.queued.fill(0);
             }
@@ -1145,26 +1210,111 @@ mod tests {
 
     fn tick(q: &FairQueue, seconds: u64) {
         let scheduler = &q.shared.scheduler;
-        scheduler.decay_idle_service_lag(|| scheduler.started_at + Duration::from_secs(seconds));
+        scheduler.decay_service_lag(|| scheduler.started_at + Duration::from_secs(seconds));
     }
 
     #[test]
     fn lazy_decay_tracks_changes_in_the_maximum() {
-        let start = super::IdleDecay::default();
-        let mut clock = start;
-        clock.advance(1, 100);
-        let first = clock;
-        clock.advance(1, 180);
-        clock.advance(2, 200);
-        // Two actual samples: 20 -> 60 -> 130. A group that was queued
-        // at the first tick can start below the reference of 50.
-        assert_eq!(clock.apply(start, 20), 130);
-        assert_eq!(clock.apply(first, 20), 110);
-        assert_eq!(clock.apply(first, 100), 150);
-        clock.advance(4, 300);
-        assert_eq!(clock.apply(start, 20), 258);
-        clock.advance(u64::MAX, u128::MAX);
-        assert_eq!(clock.apply(first, 20), u128::MAX);
+        let mut clock = super::VtDecay::default();
+        clock.advance(1, 100, 100);
+        clock.advance(1, 180, 180);
+        clock.advance(2, 200, 200);
+        // Two actual samples: 20 -> 60 -> 130.
+        assert_eq!(clock.apply(0, 20), 130);
+        assert_eq!(clock.apply(1, 100), 150);
+        clock.advance(4, 300, 300);
+        assert_eq!(clock.apply(0, 20), 258);
+        clock.advance(u64::MAX, u128::MAX, u128::MAX);
+        assert_eq!(clock.apply(1, 20), u128::MAX);
+    }
+
+    #[test]
+    fn lazy_decay_matches_every_tick_across_protected_turns() {
+        let mut clock = super::VtDecay::default();
+        // The first sample protects 40. When the cap lifts, the group
+        // should start from 40, even if it wasn't touched at epoch 1.
+        clock.advance(1, 100, 20);
+        clock.advance(2, 300, 250);
+        assert_eq!(clock.apply(0, 40), 170);
+        assert_eq!(clock.apply(1, 40), 170);
+
+        let mut clock = super::VtDecay::default();
+        let initial = [0, 37, 121, 520, 900, 1000];
+        let mut eager = initial;
+        for epoch in 1..=400 {
+            // The cap advances slowly, then follows the maximum closely.
+            let high = 1000 + epoch as u128;
+            let cap = if epoch <= 300 {
+                3 * epoch as u128
+            } else {
+                high
+            };
+            clock.advance(epoch, high, cap);
+            for (vt, start) in eager.iter_mut().zip(initial) {
+                *vt = clock.apply(epoch - 1, *vt);
+                assert_eq!(clock.apply(0, start), *vt, "epoch {epoch}, start {start}");
+            }
+        }
+    }
+
+    #[test]
+    fn decay_preserves_order_between_waiting_and_returning_groups() {
+        let ms = Duration::from_millis(1);
+        for evict in [false, true] {
+            let q = queue(&[1, 1, 1]);
+            for (id, cost) in [(0, 40), (1, 60), (2, 100)] {
+                q.push(task(&q, id, 8, None).0);
+                dispatch(&q, cost * ms, false);
+            }
+            q.set_max_tasks(2);
+            q.push(task(&q, 1, 8, None).0);
+            tick(&q, 2);
+            q.push(task(&q, 0, 8, None).0);
+            // The stored 60 is stale. The correct order is 70 before 80,
+            // so the returning group both runs first and survives eviction.
+            assert_eq!(committed(&q, 1), weighted_vt(60 * ms, 1));
+            assert_eq!(committed(&q, 0), weighted_vt(70 * ms, 1));
+            if evict {
+                q.push(task(&q, 2, 16, None).0);
+                assert_eq!(q.snapshot().evicted_tasks, 1);
+                assert_eq!(dispatch(&q, Duration::ZERO, false).0, 2);
+            }
+            assert_eq!(dispatch(&q, Duration::ZERO, false).0, 0);
+            assert_eq!(committed(&q, 1), weighted_vt(80 * ms, 1));
+            q.drain();
+        }
+    }
+
+    #[test]
+    fn decay_can_change_the_winner_with_an_outstanding_offset() {
+        let us = Duration::from_micros(1);
+        for remote in [false, true] {
+            let q = queue(&[1, 1, 1]);
+            q.push(task(&q, 1, 8, None).0);
+            dispatch(&q, 750 * us, false);
+            let held = if remote {
+                q.charge_remote_penalty(&q.shared.provider.group("g0"), 500 * us);
+                None
+            } else {
+                q.push(task(&q, 0, 8, None).0);
+                let PopResult::Ready(pop) = q.pop() else {
+                    panic!()
+                };
+                Some((pop.task_cell, DispatchGuard::install()))
+            };
+            for id in 0..2 {
+                q.push(task(&q, id, 8, None).0);
+            }
+            q.push(task(&q, 2, 16, None).0);
+            assert_eq!(dispatch(&q, 4000 * us, false).0, 2);
+            tick(&q, 2);
+            // Before: 0 + 500 < 750. After: 2000 + 500 > 2375.
+            assert_eq!(dispatch(&q, Duration::ZERO, false).0, 1);
+            assert_eq!(dispatch(&q, Duration::ZERO, false).0, 0);
+            drop(held);
+            assert_eq!(q.snapshot().reserved_vt, 0);
+            q.drain();
+        }
     }
 
     #[test]
@@ -1188,7 +1338,7 @@ mod tests {
     }
 
     #[test]
-    fn draining_a_queue_preserves_waiting_time_for_the_last_settlement() {
+    fn drain_preserves_pending_decay_for_the_last_settlement() {
         let q = queue(&[1, 1]);
         let ms = Duration::from_millis(1);
         q.push(task(&q, 0, 8, None).0);
@@ -1204,7 +1354,7 @@ mod tests {
         settle_current_dispatch(ms);
         drop(pop.task_cell);
         drop(guard);
-        assert_eq!(committed(&q, 0), weighted_vt(ms, 1));
+        assert_eq!(committed(&q, 0), weighted_vt(41 * ms, 1));
         assert_eq!(q.snapshot().reserved_vt, 0);
     }
 
@@ -1233,7 +1383,7 @@ mod tests {
     }
 
     #[test]
-    fn waiting_at_any_priority_preserves_lag_until_the_queue_drains() {
+    fn decay_spans_queued_priorities_and_cancellation() {
         let q = queue(&[1, 1]);
         let ms = Duration::from_millis(1);
         let (low, cancel) = task(&q, 0, 1, None);
@@ -1243,19 +1393,22 @@ mod tests {
         tick(&q, 2);
         q.push(task(&q, 0, 8, None).0);
         assert_eq!(dispatch(&q, 2 * ms, false).0, 0);
-        assert_eq!(committed(&q, 0), weighted_vt(2 * ms, 1));
+        assert_eq!(committed(&q, 0), weighted_vt(42 * ms, 1));
         tick(&q, 4);
         cancel.cancel();
         assert_eq!(q.snapshot().queued, 0);
-        // Only the last interval was spent without queued work.
+        // Queued and idle intervals count equally: 42 -> 61 -> 70.5 ms.
         tick(&q, 6);
         q.push(task(&q, 0, 8, None).0);
-        assert_eq!(committed(&q, 0), weighted_vt(41 * ms, 1));
+        assert_eq!(
+            committed(&q, 0),
+            weighted_vt(Duration::from_micros(70_500), 1)
+        );
         q.drain();
     }
 
     #[test]
-    fn idle_decay_excludes_pending_reservations_and_remote_penalty() {
+    fn decay_excludes_pending_reservations_and_remote_penalty() {
         let q = queue(&[1, 1]);
         let us = Duration::from_micros(1);
         for _ in 0..2 {
