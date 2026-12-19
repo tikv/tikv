@@ -40,7 +40,7 @@ use yatp::{
     metrics::MULTILEVEL_LEVEL_ELAPSED,
     pool::Remote,
     queue::{Extras, TaskCell as TaskCellTrait},
-    task::future::TaskCell,
+    task::future::{TaskCell, TaskWaitTrace},
 };
 
 use self::metrics::*;
@@ -222,6 +222,31 @@ impl ReadPoolHandle {
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        self.spawn_with_wait_trace(f, priority, task_id, metadata, resource_limiter, None)
+    }
+
+    pub(crate) fn supports_task_wait_trace(&self) -> bool {
+        matches!(
+            self,
+            Self::Yatp {
+                resource_ctl: Some(_),
+                ..
+            }
+        )
+    }
+
+    pub(crate) fn spawn_with_wait_trace<F>(
+        &self,
+        f: F,
+        priority: CommandPri,
+        task_id: u64,
+        metadata: TaskMetadata<'_>,
+        resource_limiter: Option<Arc<ResourceLimiter>>,
+        wait_trace: Option<Arc<TaskWaitTrace>>,
+    ) -> BoxFuture<'static, Result<(), ReadPoolError>>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
         match self {
             ReadPoolHandle::FuturePools {
                 read_pool_high,
@@ -298,7 +323,7 @@ impl ReadPoolHandle {
                         resource_ctl.clone(),
                         group_name.clone(),
                     );
-                    TaskCell::new(
+                    TaskCell::new_with_wait_trace(
                         TlsTrackedFuture::new(with_resource_limiter(
                             inner,
                             resource_limiter.clone(),
@@ -308,6 +333,7 @@ impl ReadPoolHandle {
                             0, // read path: no write bytes
                         )),
                         extras,
+                        wait_trace,
                     )
                 } else {
                     TaskCell::new(
@@ -688,7 +714,9 @@ pub fn build_yatp_read_pool_with_name<E: Engine, R: FlowStatsReporter>(
         .enable_task_wait_metrics(enable_task_wait_metrics);
 
     let pool = if let Some(ref r) = resource_ctl {
-        builder.build_priority_pool(r.clone())
+        builder
+            .before_pause(crate::coprocessor::metrics::tls_flush_suspend)
+            .build_priority_pool(r.clone())
     } else {
         builder.build_multi_level_pool()
     };

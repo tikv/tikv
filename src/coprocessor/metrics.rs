@@ -1,6 +1,6 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cell::RefCell, mem, sync::Arc};
+use std::{cell::RefCell, mem, sync::Arc, time::Duration};
 
 use ::tracker::{GLOBAL_TRACKERS, TrackerToken};
 use collections::HashMap;
@@ -12,6 +12,7 @@ use prometheus_static_metric::*;
 use raftstore::store::{ReadStats, util::build_key_range};
 use resource_metering::record_network_out_bytes;
 use tikv_util::memory::MemoryQuota;
+use yatp::task::future::TaskWaitSnapshot;
 
 use crate::{
     server::metrics::{GcKeysCF, GcKeysDetail},
@@ -150,6 +151,18 @@ lazy_static! {
         crate::server::metrics::by_group_wait_buckets()
     )
     .unwrap();
+    pub static ref COPR_SAMPLED_SUSPEND_SECONDS: CounterVec = register_counter_vec!(
+        "tikv_coprocessor_sampled_suspend_seconds_total",
+        "Cumulative handler suspend time for sampled completed unary Cop requests",
+        &["resource_group", "stage"]
+    )
+    .unwrap();
+    pub static ref COPR_SAMPLED_SUSPEND_EVENTS: IntCounterVec = register_int_counter_vec!(
+        "tikv_coprocessor_sampled_suspend_events_total",
+        "Handler suspensions and scheduler events for sampled completed unary Cop requests",
+        &["resource_group", "event"]
+    )
+    .unwrap();
     pub static ref COPR_REQ_HANDLER_BUILD_TIME: HistogramVec = register_histogram_vec!(
         "tikv_coprocessor_request_handler_build_seconds",
         "Bucketed histogram of coprocessor request handler build duration",
@@ -268,12 +281,62 @@ make_static_metric! {
     }
 }
 
+// Only groups with completed samples since the last flush occupy a worker
+// entry.
+#[derive(Default)]
+struct SuspendCounters {
+    idle: Duration,
+    queued: Duration,
+    other: Duration,
+    total: Duration,
+    requests: u64,
+    gaps: u64,
+    requeues: u64,
+    inline_repolls: u64,
+    over_accounted: u64,
+}
+
+impl SuspendCounters {
+    fn flush(self, group: &str) {
+        for (stage, duration) in [
+            ("idle", self.idle),
+            ("queued", self.queued),
+            ("other", self.other),
+            ("total", self.total),
+        ] {
+            COPR_SAMPLED_SUSPEND_SECONDS
+                .with_label_values(&[group, stage])
+                .inc_by(duration.as_secs_f64());
+        }
+        for (event, count) in [
+            ("request", self.requests),
+            ("gap", self.gaps),
+            ("requeue", self.requeues),
+            ("inline_repoll", self.inline_repolls),
+            ("over_accounted", self.over_accounted),
+        ] {
+            COPR_SAMPLED_SUSPEND_EVENTS
+                .with_label_values(&[group, event])
+                .inc_by(count);
+        }
+    }
+}
+
 pub struct CopLocalMetrics {
+    suspend: HashMap<String, SuspendCounters>,
     local_scan_details: HashMap<ReqTag, Statistics>,
     local_read_stats: ReadStats,
 }
 
 impl CopLocalMetrics {
+    fn flush_suspend(&mut self) {
+        if !self.suspend.is_empty() {
+            for (group, counters) in self.suspend.drain() {
+                counters.flush(&group);
+            }
+        }
+    }
+
     #[cfg(test)]
     pub fn local_read_stats(&self) -> &ReadStats {
         &self.local_read_stats
@@ -289,6 +352,7 @@ impl CopLocalMetrics {
 thread_local! {
     pub static TLS_COP_METRICS: RefCell<CopLocalMetrics> = RefCell::new(
         CopLocalMetrics {
+            suspend: HashMap::default(),
             local_scan_details: HashMap::default(),
             local_read_stats: ReadStats::default(),
         }
@@ -343,6 +407,7 @@ pub fn tls_flush<R: FlowStatsReporter>(reporter: &R) {
     TLS_COP_METRICS.with(|m| {
         // Flush Prometheus metrics
         let mut m = m.borrow_mut();
+        m.flush_suspend();
 
         for (req_tag, stat) in m.local_scan_details.drain() {
             for (cf, cf_details) in stat.details_enum().iter() {
@@ -361,6 +426,39 @@ pub fn tls_flush<R: FlowStatsReporter>(reporter: &R) {
             let mut read_stats = ReadStats::default();
             mem::swap(&mut read_stats, &mut m.local_read_stats);
             reporter.report_read_stats(read_stats);
+        }
+    });
+}
+
+pub(crate) fn tls_flush_suspend() {
+    TLS_COP_METRICS.with(|m| m.borrow_mut().flush_suspend());
+}
+
+pub(super) fn tls_collect_suspend(
+    group: &str,
+    total: Duration,
+    waits: TaskWaitSnapshot,
+    gaps: u64,
+) {
+    TLS_COP_METRICS.with(|m| {
+        let mut m = m.borrow_mut();
+        let counter = match m.suspend.get_mut(group) {
+            Some(counter) => counter,
+            None => m.suspend.entry(group.to_owned()).or_default(),
+        };
+        counter.requests += 1;
+        counter.gaps += gaps;
+        counter.requeues += waits.enqueues;
+        counter.inline_repolls += waits.inline_repolls;
+        counter.idle += waits.idle;
+        counter.queued += waits.queued;
+        counter.total += total;
+        // Preserve a discrepancy per request even when other requests have
+        // enough residual time to mask it in the worker's aggregate.
+        if let Some(other) = total.checked_sub(waits.idle + waits.queued) {
+            counter.other += other;
+        } else {
+            counter.over_accounted += 1;
         }
     });
 }

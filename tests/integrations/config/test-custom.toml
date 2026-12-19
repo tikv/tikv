@@ -707,6 +707,7 @@ bg-write-io-ceiling = "100GB"
 bg-write-io-floor = "10MB"
 bg-egress-limit = "50MB"
 enable-fair-scheduling = false
+enable-read-pool-remote-penalty = false
 enable-read-admission-control = false
 enable-write-admission-control = false
 historical-usage-window-mins = 15
