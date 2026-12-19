@@ -9,7 +9,7 @@ pub use engine_traits::SstCompressionType;
 use external_storage::{ExternalStorage, UnpinReader};
 use futures::{
     future::TryFutureExt,
-    io::{AsyncReadExt, Cursor},
+    io::Cursor,
     stream::{self, StreamExt, TryStreamExt},
 };
 use kvproto::brpb;
@@ -17,8 +17,8 @@ use protobuf::Message;
 use tikv_util::{
     info,
     stream::{JustRetry, retry},
-    warn,
 };
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use super::CollectStatistic;
@@ -29,11 +29,12 @@ use crate::{
     execute::{
         ExecutionConfig,
         hooking::{
-            AfterFinishCtx, BeforeStartCtx, CId, ExecHooks, SkipReason, SubcompactionFinishCtx,
-            SubcompactionSkippedCtx, SubcompactionStartCtx,
+            AbortedCtx, AfterFinishCtx, BeforeStartCtx, CId, ExecHooks, SkipReason,
+            SubcompactionFinishCtx, SubcompactionSkippedCtx, SubcompactionStartCtx,
         },
     },
     statistic::{CompactLogBackupConfig, CompactLogBackupShard, CompactLogBackupStatistic},
+    storage::{MigrationStorageWrapper, directory_prefix, read_metadata_with_retry},
 };
 
 const CHECKPOINT_META_LOAD_CONCURRENCY: usize = 16;
@@ -98,6 +99,9 @@ impl Default for BatchConfig {
 }
 
 struct MetaBatchWriter {
+    storage: Arc<dyn ExternalStorage>,
+    // At most one upload runs while the next batch accumulates.
+    pending: JoinSet<Result<u64>>,
     artifacts_dir: String,
     run_id: String,
     next_batch_seq: u64,
@@ -150,7 +154,7 @@ impl CheckpointedFileSizes {
 impl CheckpointInput {
     fn from_input(input: &Input) -> Self {
         Self {
-            path: input.id.name.to_string(),
+            path: input.id.physical.name.to_string(),
             offset: input.id.offset,
             length: input.id.length,
         }
@@ -191,15 +195,15 @@ impl CheckpointedSubcompaction {
     }
 }
 
-fn final_artifacts_prefix(out_prefix: &str) -> String {
-    format!("{}/{}", out_prefix, META_OUT_REL)
+pub(super) fn final_artifacts_prefix(out_prefix: &str) -> String {
+    format!("{}{META_OUT_REL}", directory_prefix(out_prefix))
 }
 
 async fn list_subcompaction_meta_keys(
     storage: &dyn ExternalStorage,
     artifacts_prefix: &str,
 ) -> Result<Vec<String>> {
-    let mut stream = storage.iter_prefix(artifacts_prefix);
+    let mut stream = storage.iter_prefix(&directory_prefix(artifacts_prefix));
     let mut keys = Vec::new();
     while let Some(item) = stream.try_next().await? {
         if item.key.ends_with(".cmeta") {
@@ -213,43 +217,40 @@ async fn list_subcompaction_meta_keys(
 async fn load_checkpointed_subcompaction_meta(
     storage: &dyn ExternalStorage,
     key: String,
-) -> Option<LoadedCheckpointedSubcompactions> {
-    let mut content = vec![];
-    match storage.read(&key).read_to_end(&mut content).await {
-        Ok(_) => match protobuf::parse_from_bytes::<brpb::LogFileSubcompactions>(&content) {
-            Ok(metas) => {
-                let mut loaded = LoadedCheckpointedSubcompactions {
-                    cmeta_files_total_size: content.len() as u64,
-                    ..Default::default()
-                };
-                loaded.sst_files_total_size = metas
-                    .subcompactions
-                    .iter()
-                    .flat_map(|subcompaction| subcompaction.get_sst_outputs())
-                    .map(|file| file.get_size())
-                    .sum::<u64>();
-                loaded.subcompactions.extend(
-                    metas
-                        .subcompactions
-                        .iter()
-                        .map(CheckpointedSubcompaction::from_meta),
-                );
-                Some(loaded)
-            }
-            Err(err) => {
-                warn!("SaveMeta: failed to load subcompaction meta batch, ignoring it.";
-                    "key" => %key,
-                    "err" => %err);
-                None
-            }
-        },
-        Err(err) => {
-            warn!("SaveMeta: failed to read subcompaction meta batch, ignoring it.";
-                "key" => %key,
-                "err" => %err);
-            None
-        }
+) -> Result<LoadedCheckpointedSubcompactions> {
+    // BR reads the entire artifacts directory. Ignoring a bad batch here
+    // would publish a migration that still points at the unreadable file.
+    let content = read_metadata_with_retry(|| storage.read(&key))
+        .await
+        .map_err(|err| crate::Error::from(err).message(format_args!("reading checkpoint {key}")))?;
+    let metas = protobuf::parse_from_bytes::<brpb::LogFileSubcompactions>(&content)
+        .map_err(|err| crate::Error::from(err).message(format_args!("parsing checkpoint {key}")))?;
+    // Empty bytes decode successfully as a default protobuf message.
+    if metas.subcompactions.is_empty() {
+        return Err(ErrorKind::Other(format!("empty checkpoint batch {key}")).into());
     }
+
+    let mut loaded = LoadedCheckpointedSubcompactions {
+        cmeta_files_total_size: content.len() as u64,
+        ..Default::default()
+    };
+    for subcompaction in &metas.subcompactions {
+        if !subcompaction.has_meta() || subcompaction.get_sst_outputs().is_empty() {
+            return Err(ErrorKind::Other(format!(
+                "missing subcompaction metadata or SST outputs in checkpoint {key}"
+            ))
+            .into());
+        }
+        loaded.sst_files_total_size += subcompaction
+            .get_sst_outputs()
+            .iter()
+            .map(|file| file.get_size())
+            .sum::<u64>();
+        loaded
+            .subcompactions
+            .push(CheckpointedSubcompaction::from_meta(subcompaction));
+    }
+    Ok(loaded)
 }
 
 pub(crate) async fn load_checkpointed_subcompactions(
@@ -260,19 +261,19 @@ pub(crate) async fn load_checkpointed_subcompactions(
     let mut metas = stream::iter(list_subcompaction_meta_keys(storage, artifacts_prefix).await?)
         .map(|key| load_checkpointed_subcompaction_meta(storage, key))
         .buffer_unordered(CHECKPOINT_META_LOAD_CONCURRENCY);
-    while let Some(meta) = metas.next().await {
-        if let Some(meta) = meta {
-            loaded.cmeta_files_total_size += meta.cmeta_files_total_size;
-            loaded.sst_files_total_size += meta.sst_files_total_size;
-            loaded.subcompactions.extend(meta.subcompactions);
-        }
+    while let Some(meta) = metas.try_next().await? {
+        loaded.cmeta_files_total_size += meta.cmeta_files_total_size;
+        loaded.sst_files_total_size += meta.sst_files_total_size;
+        loaded.subcompactions.extend(meta.subcompactions);
     }
     Ok(loaded)
 }
 
 impl MetaBatchWriter {
-    fn new(out_prefix: &str, cfg: BatchConfig) -> Self {
+    fn new(storage: Arc<dyn ExternalStorage>, out_prefix: &str, cfg: BatchConfig) -> Self {
         Self {
+            storage,
+            pending: JoinSet::new(),
             artifacts_dir: final_artifacts_prefix(out_prefix),
             run_id: Uuid::new_v4().to_string(),
             next_batch_seq: 0,
@@ -302,35 +303,52 @@ impl MetaBatchWriter {
 
     async fn append_and_flush_if_needed(
         &mut self,
-        storage: &dyn ExternalStorage,
         subcompaction_meta: brpb::LogFileSubcompaction,
     ) -> Result<()> {
         self.buffer.mut_subcompactions().push(subcompaction_meta);
         let current_bytes = self.buffer.compute_size();
         if self.should_flush(current_bytes as usize) {
-            self.flush(storage).await?;
+            self.flush().await?;
         }
         Ok(())
     }
 
-    async fn flush(&mut self, storage: &dyn ExternalStorage) -> Result<()> {
+    async fn wait_pending(&mut self) -> Result<()> {
+        if let Some(result) = self.pending.join_next().await {
+            self.generated_cmeta_files_total_size += result.map_err(|err| {
+                ErrorKind::Other(format!("cmeta upload task join error: {err}"))
+            })??;
+        }
+        Ok(())
+    }
+
+    async fn flush(&mut self) -> Result<()> {
         if self.buffer.subcompactions.is_empty() {
             return Ok(());
         }
+        self.wait_pending().await?;
         let bytes = self.buffer.write_to_bytes()?;
-        self.flush_bytes(storage, &bytes).await
-    }
-
-    async fn flush_bytes(&mut self, storage: &dyn ExternalStorage, bytes: &[u8]) -> Result<()> {
         let batch_id = format!("{}_{}", self.run_id, self.next_batch_seq);
         let batch_file_name = format!("batch_{}.cmeta", batch_id);
         let batch_key = format!("{}/{}", self.artifacts_dir, batch_file_name);
-        Self::write_bytes(storage, &batch_key, bytes).await?;
+        let storage = Arc::clone(&self.storage);
+        self.pending.spawn(async move {
+            Self::write_bytes(storage.as_ref(), &batch_key, &bytes)
+                .await
+                .map_err(|err| err.message(format_args!("writing checkpoint {batch_key}")))?;
+            Ok(bytes.len() as u64)
+        });
 
-        self.generated_cmeta_files_total_size += bytes.len() as u64;
         self.next_batch_seq += 1;
         self.buffer = brpb::LogFileSubcompactions::new();
         Ok(())
+    }
+
+    async fn finish(&mut self) -> Result<u64> {
+        self.flush().await?;
+        // An exact batch boundary leaves an empty buffer but a pending upload.
+        self.wait_pending().await?;
+        Ok(self.generated_cmeta_files_total_size)
     }
 }
 
@@ -360,6 +378,7 @@ impl SaveMeta {
             until_ts: cfg.until_ts,
             shift_ts: cfg.shift_ts,
             cal_shift_ts: cfg.calculate_shift_ts,
+            collect_epoch_hints: cfg.collect_epoch_hints,
             minimal_compaction_size: cfg.minimal_compaction_size,
             shard: cfg.shard.map(|shard| CompactLogBackupShard {
                 index: shard.index,
@@ -403,14 +422,21 @@ impl SaveMeta {
 impl ExecHooks for SaveMeta {
     async fn before_execution_started(&mut self, cx: BeforeStartCtx<'_>) -> Result<()> {
         self.begin = Local::now();
-        self.meta_writer = Some(MetaBatchWriter::new(&cx.this.out_prefix, self.batch_cfg));
+        self.meta_writer = Some(MetaBatchWriter::new(
+            Arc::clone(cx.storage),
+            &cx.this.out_prefix,
+            self.batch_cfg,
+        ));
 
         let meta = self.collector.mut_meta();
         meta.set_name(cx.this.gen_name());
         meta.set_compaction_from_ts(cx.this.cfg.from_ts);
         meta.set_compaction_until_ts(cx.this.cfg.until_ts);
         meta.set_artifacts(final_artifacts_prefix(&cx.this.out_prefix));
-        meta.set_generated_files(format!("{}/{}", cx.this.out_prefix, SST_OUT_REL));
+        meta.set_generated_files(format!(
+            "{}{SST_OUT_REL}",
+            directory_prefix(&cx.this.out_prefix)
+        ));
         Ok(())
     }
 
@@ -440,23 +466,38 @@ impl ExecHooks for SaveMeta {
             ))
         })?;
         writer
-            .append_and_flush_if_needed(cx.external_storage, cx.result.meta.clone())
-            .await?;
-        Result::Ok(())
+            .append_and_flush_if_needed(cx.result.meta.clone())
+            .await
+    }
+
+    async fn on_aborted(&mut self, _cx: AbortedCtx<'_>) {
+        if let Some(writer) = self.meta_writer.as_mut() {
+            writer.pending.shutdown().await;
+        }
     }
 
     async fn after_execution_finished(&mut self, cx: AfterFinishCtx<'_>) -> Result<()> {
+        self.stats.update_load_meta_stat(cx.load_stat_diff);
+        self.stats
+            .update_collect_compaction_stat(cx.collect_compaction_stat_diff);
         let collector_is_empty = self.collector.is_empty();
         if collector_is_empty {
-            if cx.this.cfg.shard.is_none() {
-                warn!("Nothing to write, skipping saving meta.");
+            let artifacts = final_artifacts_prefix(&cx.this.out_prefix);
+            let migrations = MigrationStorageWrapper::new(cx.storage.as_ref())
+                .load()
+                .await?;
+            if migrations
+                .iter()
+                .flat_map(|m| m.get_compactions())
+                .any(|c| c.get_artifacts() == artifacts)
+            {
+                info!("Migration already committed."; "artifacts" => artifacts);
                 return Ok(());
             }
-            info!("No subcompactions matched shard; saving an empty migration.");
+            info!("No subcompactions matched. Saving an empty migration.");
         }
         let generated_cmeta_files_total_size = if let Some(writer) = self.meta_writer.as_mut() {
-            writer.flush(cx.storage.as_ref()).await?;
-            writer.generated_cmeta_files_total_size
+            writer.finish().await?
         } else {
             0
         };
@@ -474,10 +515,121 @@ impl ExecHooks for SaveMeta {
                 .await?;
         } else {
             self.collector
-                .write_migration(Arc::clone(cx.storage), cx.this.cfg.shard)
+                .write_migration(cx.storage, cx.this.cfg.metadata_scan_options())
                 .await?;
         }
         info!("Migration written."; "duration" => ?begin.elapsed());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::FutureExt;
+
+    use super::{
+        AbortedCtx, BatchConfig, ExecHooks, MetaBatchWriter, SaveMeta,
+        load_checkpointed_subcompaction_meta,
+    };
+    use crate::{ErrorKind, test_util::TmpStorage};
+
+    #[tokio::test]
+    async fn test_upload_overlaps_only_one_batch() {
+        let st = TmpStorage::create();
+        let cfg = BatchConfig {
+            max_subcompactions_per_batch: 2,
+            ..Default::default()
+        };
+        let mut writer = MetaBatchWriter::new(st.storage().clone(), "test-output", cfg);
+        // On this single-thread runtime the upload cannot run until we yield.
+        // Filling the first batch and starting the next must not yield.
+        for _ in 0..3 {
+            writer
+                .append_and_flush_if_needed(Default::default())
+                .now_or_never()
+                .expect("waited for the first upload too early")
+                .unwrap();
+        }
+        assert_eq!(writer.pending.len(), 1);
+        assert_eq!(writer.generated_cmeta_files_total_size, 0);
+        {
+            let fourth = writer.append_and_flush_if_needed(Default::default());
+            tokio::pin!(fourth);
+            assert!(futures::poll!(&mut fourth).is_pending());
+            fourth.await.unwrap();
+        }
+        let first_size = writer.generated_cmeta_files_total_size;
+        assert!(first_size > 0);
+        assert_eq!(writer.pending.len(), 1);
+        assert_eq!(writer.finish().await.unwrap(), 2 * first_size);
+        assert!(writer.pending.is_empty());
+        assert_eq!(
+            st.load_subcompactions(&writer.artifacts_dir)
+                .await
+                .unwrap()
+                .len(),
+            4
+        );
+    }
+
+    #[tokio::test]
+    async fn test_failed_upload_stops_next_batch_and_finish() {
+        let st = TmpStorage::create();
+        for buffered in [false, true] {
+            let mut writer =
+                MetaBatchWriter::new(st.storage().clone(), "test-output", Default::default());
+            writer
+                .pending
+                .spawn(async { Err(ErrorKind::Other("upload failed".into()).into()) });
+            if buffered {
+                writer
+                    .append_and_flush_if_needed(Default::default())
+                    .await
+                    .unwrap();
+            }
+            let err = writer.finish().await.unwrap_err();
+            assert!(err.to_string().contains("upload failed"), "{err}");
+            assert_eq!(writer.generated_cmeta_files_total_size, 0);
+            assert_eq!(writer.next_batch_seq, 0);
+            assert!(writer.pending.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_abort_drains_pending_upload() {
+        let st = TmpStorage::create();
+        let mut writer =
+            MetaBatchWriter::new(st.storage().clone(), "test-output", Default::default());
+        let upload = writer.pending.spawn(std::future::pending());
+        writer
+            .append_and_flush_if_needed(Default::default())
+            .await
+            .unwrap();
+        // Simulate cancellation while waiting for the previous batch.
+        assert!(writer.flush().now_or_never().is_none());
+        let mut hook = SaveMeta {
+            meta_writer: Some(writer),
+            ..Default::default()
+        };
+        hook.on_aborted(AbortedCtx {
+            storage: st.storage().as_ref(),
+            err: &ErrorKind::Other("cancelled".into()).into(),
+        })
+        .await;
+        assert!(upload.is_finished());
+        assert!(hook.meta_writer.unwrap().pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_missing_checkpoint_batch_reports_path() {
+        let st = TmpStorage::create();
+        let key = "test-output/metas/missing.cmeta";
+        let Err(err) =
+            load_checkpointed_subcompaction_meta(st.storage().as_ref(), key.into()).await
+        else {
+            panic!("missing checkpoint batch was accepted");
+        };
+        assert!(matches!(err.kind, ErrorKind::Io(_)));
+        assert!(err.to_string().contains(key), "{err}");
     }
 }

@@ -4,6 +4,26 @@ use std::{fmt::Display, future::Future, task::Poll};
 
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_RAFT, CF_WRITE, CfName, SstCompressionType};
 use external_storage::ExternalStorage;
+use tikv_util::sys::thread::StdThreadBuildWrapper;
+
+/// Keep driving a non-Send future when its caller drops the result receiver.
+/// Use a dedicated thread because storage I/O can itself need Tokio's blocking
+/// pool.
+pub(crate) async fn run_on_thread<F: Future<Output = crate::Result<()>>>(
+    name: &'static str,
+    start: impl FnOnce() -> F + Send + 'static,
+) -> crate::Result<()> {
+    let runtime = tokio::runtime::Handle::current();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new().name(name.into()).spawn_wrapper(move || {
+        let result = runtime.block_on(async { start().await });
+        if let Err(Err(err)) = tx.send(result) {
+            tikv_util::warn!("Compaction task failed after caller dropped."; "task" => name, "err" => %err);
+        }
+    })?;
+    rx.await
+        .map_err(|_| crate::ErrorKind::Other(format!("{name} exited without a result")))?
+}
 
 /// A helper for cooperative concurrency.
 ///

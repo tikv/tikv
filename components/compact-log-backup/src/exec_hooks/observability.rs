@@ -21,8 +21,8 @@ use crate::{
 /// This prints the log when events happens, and prints statistics after
 /// compaction finished.
 ///
-/// This also enables async-backtrace, you can send `SIGUSR1` to the executing
-/// compaction task and the running async tasks will be dumped to a file.
+/// The CLI installs the async-backtrace subscriber before execution.
+/// Send `SIGUSR1` to dump the running async tasks to a file.
 #[derive(Default)]
 pub struct Observability {
     stats: CollectStatistic,
@@ -83,6 +83,9 @@ impl ExecHooks for Observability {
     }
 
     async fn after_execution_finished(&mut self, cx: AfterFinishCtx<'_>) -> Result<()> {
+        self.stats.update_load_meta_stat(cx.load_stat_diff);
+        self.stats
+            .update_collect_compaction_stat(cx.collect_compaction_stat_diff);
         if self.stats.load_meta_stat.meta_files_in == 0 {
             let url = storage_url(cx.storage);
             warn!("No non-empty meta files loaded, skipping compaction."; "url" => %url);
@@ -93,30 +96,32 @@ impl ExecHooks for Observability {
     }
 
     async fn before_execution_started(&mut self, cx: BeforeStartCtx<'_>) -> Result<()> {
-        tracing_active_tree::init();
-
-        let sigusr1_handler = async {
-            let mut signal = tokio::signal::unix::signal(SignalKind::user_defined1()).unwrap();
-            while signal.recv().await.is_some() {
-                let file_name = "/tmp/compact-sst.dump".to_owned();
-                let res = async {
-                    let mut file = tokio::fs::File::create(&file_name).await?;
-                    file.write_all(&tracing_active_tree::layer::global().fmt_bytes())
-                        .await
-                }
-                .await;
-                match res {
-                    Ok(_) => warn!("dumped async backtrace."; "to" => file_name),
-                    Err(err) => warn!("failed to dump async backtrace."; "err" => %err),
-                }
-            }
-        };
-
-        cx.async_rt.spawn(sigusr1_handler);
         self.meta_len = cx.meta_count;
 
         info!("About to start compaction."; &cx.this.cfg,
             "url" => cx.storage.url().map(|v| v.to_string()).unwrap_or_else(|err| format!("<err: {err}>")));
         Ok(())
     }
+}
+
+/// Register synchronously before the CLI acquires a remote lock. SIGUSR1
+/// could otherwise terminate the process during the first metadata scan.
+pub fn install_sigusr1_handler() -> std::io::Result<()> {
+    let mut signal = tokio::signal::unix::signal(SignalKind::user_defined1())?;
+    tokio::spawn(async move {
+        while signal.recv().await.is_some() {
+            let file_name = "/tmp/compact-sst.dump".to_owned();
+            let res = async {
+                let mut file = tokio::fs::File::create(&file_name).await?;
+                file.write_all(&tracing_active_tree::layer::global().fmt_bytes())
+                    .await
+            }
+            .await;
+            match res {
+                Ok(_) => warn!("dumped async backtrace."; "to" => file_name),
+                Err(err) => warn!("failed to dump async backtrace."; "err" => %err),
+            }
+        }
+    });
+    Ok(())
 }

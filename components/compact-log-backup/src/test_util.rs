@@ -306,7 +306,7 @@ impl LogFileBuilder {
     pub async fn must_save(self, st: &dyn ExternalStorage) -> LogFile {
         let (info, content) = self.build();
         let cl = content.len() as u64;
-        st.write(&info.id.name, ACursor::new(content).into(), cl)
+        st.write(&info.id.physical.name, ACursor::new(content).into(), cl)
             .await
             .unwrap();
 
@@ -334,7 +334,10 @@ impl LogFileBuilder {
             file_real_size: self.file_real_size,
 
             id: LogFileId {
-                name: Chars::from(self.name),
+                physical: Arc::new(crate::storage::PhysicalFileInfo {
+                    name: Chars::from(self.name),
+                    size: cnt.get_ref().len() as u64,
+                }),
                 offset: 0,
                 length: cnt.get_ref().len() as u64,
             },

@@ -19,6 +19,7 @@ use kvproto::brpb::StorageBackend;
 use tikv_util::config::ReadableSize;
 use tokio::{
     runtime::Handle,
+    signal::unix::{SignalKind, signal},
     task::{JoinError, JoinHandle},
 };
 use tokio_stream::Stream;
@@ -26,7 +27,7 @@ use tracing::trace_span;
 use tracing_active_tree::{frame, root};
 use txn_types::TimeStamp;
 
-use self::hooking::AbortedCtx;
+use self::hooking::{AbortedCtx, BeforeScanCtx};
 use super::{
     compaction::{
         Subcompaction,
@@ -49,6 +50,8 @@ const COMPACTION_V1_PREFIX: &str = "v1/compactions";
 
 pub fn create_storage(storage_backend: &StorageBackend) -> Result<Arc<dyn ExternalStorage>> {
     let backend_config = BackendConfig {
+        // Avoid serial multipart requests for medium-sized SSTs.
+        s3_multi_part_size: ReadableSize::mb(32).0 as usize,
         ..Default::default()
     };
     let storage = external_storage::create_storage(storage_backend, backend_config)?;
@@ -164,10 +167,9 @@ pub struct ExecutionConfig {
     /// Minimal subcompaction input size in bytes. Smaller subcompactions are
     /// skipped when the skip-small-compaction hook is installed.
     pub minimal_compaction_size: u64,
-    /// Filter out write CF files don't have any record with TS less than this.
+    /// Inclusive lower bound for selecting write CF files.
     pub from_ts: u64,
-    /// Filter out write CF files don't have any record with TS great or equal
-    /// than this.
+    /// Inclusive upper bound for selecting write and default CF files.
     pub until_ts: u64,
     /// The max count of running prefetch tasks.
     pub prefetch_running_count: u64,
@@ -176,6 +178,8 @@ pub struct ExecutionConfig {
     /// Bytes reserved for caching raw physical log files. Zero disables the
     /// cache and keeps the historical per-logical-file range downloads.
     pub physical_file_cache_capacity: u64,
+    /// Include source Region epochs and boundaries in subcompaction metadata.
+    pub collect_epoch_hints: bool,
     /// The compress algorithm we are going to use for output.
     pub compression: SstCompressionType,
     /// The compress level we are going to use.
@@ -192,6 +196,7 @@ impl slog::KV for ExecutionConfig {
     ) -> slog::Result {
         serializer.emit_u64("shift_ts", self.shift_ts)?;
         serializer.emit_bool("calculate_shift_ts", self.calculate_shift_ts)?;
+        serializer.emit_bool("collect_epoch_hints", self.collect_epoch_hints)?;
         serializer.emit_u64("minimal_compaction_size", self.minimal_compaction_size)?;
         serializer.emit_u64("from_ts", self.from_ts)?;
         serializer.emit_u64("until_ts", self.until_ts)?;
@@ -280,6 +285,18 @@ where
 }
 
 impl ExecutionConfig {
+    /// Shared by input collection and the scan for files to expire.
+    pub(crate) fn metadata_scan_options(&self) -> LoadFromExt<'static> {
+        LoadFromExt {
+            shard: self.shard,
+            shift_ts: self.shift_ts,
+            until_ts: self.until_ts,
+            prefetch_running_count: self.prefetch_running_count as usize,
+            prefetch_buffer_count: self.prefetch_buffer_count as usize,
+            ..Default::default()
+        }
+    }
+
     /// Create a suitable (but not forced) prefix for the artifices of the
     /// compaction.
     ///
@@ -299,6 +316,11 @@ impl ExecutionConfig {
         hasher.write(&self.minimal_compaction_size.to_le_bytes());
         hasher.write(&util::compression_type_to_u8(self.compression).to_le_bytes());
         hasher.write(&self.compression_level.unwrap_or(0).to_le_bytes());
+        // Older runs always collected hints. Keep their checkpoints usable
+        // only when the requested output includes hints as well.
+        if !self.collect_epoch_hints {
+            hasher.write(b"no-epoch-hints");
+        }
 
         let shard_suffix = self
             .shard
@@ -377,10 +399,8 @@ impl Execution {
         storage: &dyn ExternalStorage,
         hooks: &mut impl ExecHooks,
     ) -> Result<()> {
-        while let Some(join) = pending.pop() {
-            let (cres, cid) = Self::unpack_compaction_join(frame!("final_wait"; join).await)?;
-            self.on_compaction_finish(cid, &cres, storage, hooks)
-                .await?;
+        while !pending.is_empty() {
+            self.wait_one_compaction(pending, storage, hooks).await?;
         }
         Ok(())
     }
@@ -485,14 +505,19 @@ impl Execution {
         storage: &Arc<dyn ExternalStorage>,
         hooks: &mut impl ExecHooks,
         pending: &mut Vec<CompactJoin>,
-    ) -> Result<()>
+    ) -> Result<(CollectSubcompactionStatistic, LoadMetaStatistic)>
     where
         S: Stream<Item = Result<Subcompaction>> + TakeStreamingSubcompactionStatistic + Unpin,
     {
         let mut id = 0;
-        while let Some(c) = compact_stream.next().await {
+        loop {
+            let next = compact_stream.next().await;
             let cstat = compact_stream.take_collect_statistic();
             let lstat = compact_stream.take_load_meta_statistic();
+            // The last poll can scan filtered files without yielding a subcompaction.
+            let Some(c) = next else {
+                return Ok((cstat, lstat));
+            };
             let c = c?;
             if let Some(cid) = self
                 .prepare_subcompaction(
@@ -516,14 +541,13 @@ impl Execution {
                 .await?;
             }
         }
-        Ok(())
     }
 
-    async fn run_prepared(&mut self, cx: &mut ExecuteCtx<'_, impl ExecHooks>) -> Result<()> {
-        let mut ext = LoadFromExt::default();
-        ext.prefetch_running_count = self.cfg.prefetch_running_count as usize;
-        ext.prefetch_buffer_count = self.cfg.prefetch_buffer_count as usize;
-
+    async fn run_prepared(
+        &mut self,
+        cx: &mut ExecuteCtx<'_, impl ExecHooks>,
+        pending: &mut Vec<CompactJoin>,
+    ) -> Result<(CollectSubcompactionStatistic, LoadMetaStatistic)> {
         let ExecuteCtx {
             ref storage,
             ref mut hooks,
@@ -541,18 +565,19 @@ impl Execution {
         self.cfg.shift_ts = metadata_scan.shift_ts;
 
         let cx = BeforeStartCtx {
-            storage: storage.as_ref(),
+            storage,
             async_rt: &tokio::runtime::Handle::current(),
             this: self,
             meta_count: metadata_scan.count,
         };
         hooks.before_execution_started(cx).await?;
 
+        let mut ext = self.cfg.metadata_scan_options();
         // Avoid setting an explicit parent here: this span may be dropped while
         // the parent span is not currently entered (e.g. early-abort paths),
         // which can violate invariants of `tracing-active-tree`.
         ext.loading_content_span = Some(trace_span!("load_meta_file_names"));
-        ext.shard = self.cfg.shard;
+        ext.collect_epoch_hints = self.cfg.collect_epoch_hints;
 
         let storage = Arc::clone(storage);
         let meta = StreamMetaStorage::load_from_ext(&storage, ext).await?;
@@ -562,8 +587,7 @@ impl Execution {
             compact_to_ts: self.cfg.until_ts,
             subcompaction_size_threshold: ReadableSize::mb(128).0,
         };
-        let mut pending = Vec::new();
-        let schedule_res = if self.cfg.physical_file_cache_capacity > 0 {
+        let remaining_stats = if self.cfg.physical_file_cache_capacity > 0 {
             let physical_file_cache = Arc::new(PhysicalFileCache::new(
                 self.cfg.physical_file_cache_capacity,
             ));
@@ -585,7 +609,7 @@ impl Execution {
                 Some(physical_file_cache),
                 &storage,
                 *hooks,
-                &mut pending,
+                pending,
             )
             .await
         } else {
@@ -594,41 +618,17 @@ impl Execution {
                 Err(err) => stream::once(futures::future::err(err)).right_stream(),
             });
             let mut compact_stream = CollectSubcompaction::new(stream, collect_cfg);
-            self.run_streaming_subcompactions(
-                &mut compact_stream,
-                None,
-                &storage,
-                *hooks,
-                &mut pending,
-            )
-            .await
-        };
+            self.run_streaming_subcompactions(&mut compact_stream, None, &storage, *hooks, pending)
+                .await
+        }?;
 
-        if let Err(err) = schedule_res {
-            Self::abort_and_drain(&mut pending).await;
-            return Err(err);
-        }
-
-        if let Err(err) = self.drain_compactions(&mut pending, &storage, *hooks).await {
-            Self::abort_and_drain(&mut pending).await;
-            return Err(err);
-        }
-
-        let cx = AfterFinishCtx {
-            async_rt: &Handle::current(),
-            this: self,
-            storage: &storage,
-        };
-        hooks.after_execution_finished(cx).await?;
-
-        Result::Ok(())
+        self.drain_compactions(pending, &storage, *hooks).await?;
+        Ok(remaining_stats)
     }
 
     #[cfg(test)]
-    pub fn run(self, hooks: impl ExecHooks) -> Result<()> {
-        let storage =
-            external_storage::create_storage(&self.external_storage, BackendConfig::default())?;
-        let storage: Arc<dyn ExternalStorage> = Arc::from(storage);
+    pub fn run(self, hooks: impl ExecHooks + Send) -> Result<()> {
+        let storage = create_storage(&self.external_storage)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -637,31 +637,90 @@ impl Execution {
     }
 
     pub async fn run_with_storage_async(
+        self,
+        storage: Arc<dyn ExternalStorage>,
+        hooks: impl ExecHooks + Send,
+    ) -> Result<()> {
+        // Register both signals before any hook starts acquiring remote resources.
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        // A dropped caller cancels scanning like SIGINT. The worker still owns
+        // the hooks, so it can finish publication and release both locks.
+        let (_cancel_on_drop, cancelled) = tokio::sync::oneshot::channel::<()>();
+        util::run_on_thread("compact-log-backup", move || async move {
+            self.run_until(storage, hooks, async {
+                tokio::select! {
+                    _ = interrupt.recv() => "Ctrl-C",
+                    _ = terminate.recv() => "SIGTERM",
+                    _ = cancelled => "caller dropped",
+                }
+            })
+            .await
+        })
+        .await
+    }
+
+    async fn run_until(
         mut self,
         storage: Arc<dyn ExternalStorage>,
         mut hooks: impl ExecHooks,
+        cancel: impl std::future::Future<Output = &'static str>,
     ) -> Result<()> {
-        let mut cx = ExecuteCtx {
-            storage: &storage,
-            hooks: &mut hooks,
-        };
+        if self.cfg.from_ts > self.cfg.until_ts {
+            return Err(ErrorKind::Other(format!(
+                "invalid compaction range: --from ({}) must not exceed --until ({})",
+                self.cfg.from_ts, self.cfg.until_ts
+            ))
+            .into());
+        }
+
+        for (name, count) in [
+            ("prefetch-running-count", self.cfg.prefetch_running_count),
+            ("prefetch-buffer-count", self.cfg.prefetch_buffer_count),
+        ] {
+            if count == 0 || usize::try_from(count).is_err() {
+                return Err(ErrorKind::Other(format!(
+                    "--{name} must be a positive usize, got {count}"
+                ))
+                .into());
+            }
+        }
 
         let guarded = async {
-            let all_works = self.run_prepared(&mut cx);
-            let res = tokio::select! {
-                res = all_works => res,
-                _ = tokio::signal::ctrl_c() => Err(ErrorKind::Other("User canceled by Ctrl-C".to_owned()).into())
-            };
+            let mut pending = Vec::new();
+            let res = async {
+                // Never drop a hook in the middle of acquiring a lock or publishing
+                // a migration. Only scanning and subcompaction work is cancellable.
+                hooks.before_metadata_scan(BeforeScanCtx {
+                    this: &self,
+                    storage: storage.as_ref(),
+                }).await?;
+
+                let mut cx = ExecuteCtx { storage: &storage, hooks: &mut hooks };
+                let (cstat, lstat) = tokio::select! {
+                    biased;
+                    reason = cancel => return Err(ErrorKind::Other(format!("Compaction canceled: {reason}")).into()),
+                    res = self.run_prepared(&mut cx, &mut pending) => res?,
+                };
+
+                hooks.after_execution_finished(AfterFinishCtx {
+                    async_rt: &Handle::current(),
+                    this: &self,
+                    storage: &storage,
+                    load_stat_diff: &lstat,
+                    collect_compaction_stat_diff: &cstat,
+                }).await
+            }.await;
 
             if let Err(ref err) = res {
-                cx.hooks
+                Self::abort_and_drain(&mut pending).await;
+                hooks
                     .on_aborted(AbortedCtx {
-                        storage: cx.storage.as_ref(),
+                        storage: storage.as_ref(),
                         err,
                     })
-                    .await
+                    .await;
             }
-
             res
         };
 

@@ -21,8 +21,15 @@ pub struct Input {
     pub file_real_size: u64,
     pub compression: brpb::CompressionType,
     pub crc64xor: u64,
-    pub key_value_size: u64,
     pub num_of_entries: u64,
+}
+
+impl Input {
+    fn key_value_size(&self) -> u64 {
+        // Each encoded entry includes two u32 lengths for its key and value.
+        const HEADER_SIZE_PER_ENTRY: u64 = std::mem::size_of::<u32>() as u64 * 2;
+        self.file_real_size - HEADER_SIZE_PER_ENTRY * self.num_of_entries
+    }
 }
 
 /// The group key of collecting subcompactions.
@@ -106,9 +113,11 @@ impl Subcompaction {
             self.max_key = max_key;
         }
 
-        let mut merged_hints: HashSet<_> = self.epoch_hints.drain(..).collect();
-        merged_hints.extend(epoch_hints);
-        self.epoch_hints = merged_hints.into_iter().collect();
+        if !epoch_hints.is_empty() {
+            let mut merged_hints: HashSet<_> = self.epoch_hints.drain(..).collect();
+            merged_hints.extend(epoch_hints);
+            self.epoch_hints = merged_hints.into_iter().collect();
+        }
     }
 }
 
@@ -150,23 +159,39 @@ struct UnformedSubcompaction {
     inputs: Vec<Input>,
     min_ts: u64,
     max_ts: u64,
-    min_key: Bytes,
-    max_key: Bytes,
+    // Own only the selected bounds and reuse their buffers as the range grows.
+    min_key: Vec<u8>,
+    max_key: Vec<u8>,
     epoch_hints: HashSet<EpochHint>,
 }
 
 impl UnformedSubcompaction {
     /// create the initial state by a singleton file.
-    fn by_file(file: &LogFile) -> Self {
-        let epoch_hints = file.epoch_hints().collect();
+    fn by_file(file: LogFile) -> Self {
+        let mut epoch_hints = HashSet::new();
+        Self::collect_epoch_hints(&mut epoch_hints, &file);
         UnformedSubcompaction {
             size: file.file_real_size,
-            inputs: vec![to_input(file)],
             min_ts: file.min_ts,
             max_ts: file.max_ts,
-            min_key: file.min_key.clone(),
-            max_key: file.max_key.clone(),
+            min_key: file.min_key.to_vec(),
+            max_key: file.max_key.to_vec(),
             epoch_hints,
+            inputs: vec![to_input(file)],
+        }
+    }
+
+    fn collect_epoch_hints(hints: &mut HashSet<EpochHint>, file: &LogFile) {
+        for hint in file.epoch_hints() {
+            // Only detach new hints from the metadata buffer. Most inputs
+            // in the same region repeat the same epoch and key range.
+            if !hints.contains(&hint) {
+                hints.insert(EpochHint {
+                    start_key: Bytes::copy_from_slice(&hint.start_key),
+                    end_key: Bytes::copy_from_slice(&hint.end_key),
+                    region_epoch: hint.region_epoch,
+                });
+            }
         }
     }
 
@@ -181,8 +206,8 @@ impl UnformedSubcompaction {
             size: self.size,
             input_min_ts: self.min_ts,
             input_max_ts: self.max_ts,
-            min_key: self.min_key,
-            max_key: self.max_key,
+            min_key: self.min_key.into(),
+            max_key: self.max_key.into(),
             compact_from_ts: cfg.compact_from_ts,
             compact_to_ts: cfg.compact_to_ts,
             subc_key: *key,
@@ -192,18 +217,18 @@ impl UnformedSubcompaction {
 
     /// add a new file to the state.
     fn add_file(&mut self, file: LogFile) {
-        self.epoch_hints.extend(file.epoch_hints());
+        Self::collect_epoch_hints(&mut self.epoch_hints, &file);
 
-        self.inputs.push(to_input(&file));
         self.size += file.file_real_size;
         self.min_ts = self.min_ts.min(file.min_ts);
         self.max_ts = self.max_ts.max(file.max_ts);
-        if self.max_key < file.max_key {
-            self.max_key = file.max_key;
+        if self.max_key.as_slice() < file.max_key.as_ref() {
+            file.max_key.as_ref().clone_into(&mut self.max_key);
         }
-        if self.min_key > file.min_key {
-            self.min_key = file.min_key;
+        if self.min_key.as_slice() > file.min_key.as_ref() {
+            file.min_key.as_ref().clone_into(&mut self.min_key);
         }
+        self.inputs.push(to_input(file));
     }
 }
 
@@ -221,13 +246,12 @@ impl SubcompactionCollectKey {
 }
 
 /// Convert a log file to an input of compaction.
-fn to_input(file: &LogFile) -> Input {
+fn to_input(file: LogFile) -> Input {
     Input {
-        id: file.id.clone(),
+        id: file.id,
         file_real_size: file.file_real_size,
         compression: file.compression,
         crc64xor: file.crc64xor,
-        key_value_size: file.hacky_key_value_size(),
         num_of_entries: file.number_of_entries as u64,
     }
 }

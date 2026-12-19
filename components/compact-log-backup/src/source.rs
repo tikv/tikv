@@ -14,6 +14,7 @@ use tikv_util::{
     codec::stream_event::{self, Iterator},
     stream::{JustRetry, RetryExt, retry_all_ext},
 };
+use tracing::Instrument;
 use txn_types::Key;
 
 use super::{statistic::LoadStatistic, util::Cooperate};
@@ -41,7 +42,10 @@ impl Source {
         }
     }
 
-    pub(crate) fn cache_input_refs(&self, inputs: &[Input]) -> Option<PhysicalFileCacheRefGuard> {
+    pub(crate) fn cache_input_refs<'a>(
+        &self,
+        inputs: &'a [Input],
+    ) -> Option<PhysicalFileCacheRefGuard<'a>> {
         self.physical_file_cache
             .as_ref()
             .map(|cache| PhysicalFileCacheRefGuard::new(Arc::clone(cache), inputs))
@@ -69,7 +73,6 @@ impl Record {
 
 impl Source {
     /// Load the content of an input.
-    #[tracing::instrument(skip_all)]
     pub(crate) async fn load_remote(
         &self,
         input: Input,
@@ -88,7 +91,7 @@ impl Source {
             async move {
                 if let Some(cache) = physical_file_cache {
                     if let Some((content, physical_bytes_in)) = cache
-                        .load_part(storage.clone(), &id.name, id.offset, id.length)
+                        .load_part(storage.clone(), &id.physical.name, id.offset, id.length)
                         .await?
                     {
                         let (content, _) =
@@ -98,8 +101,19 @@ impl Source {
                     }
                 }
 
-                let source = storage.read_part(&id.name, id.offset, id.length);
-                load_compressed(compression, source, file_real_size).await
+                // Only trace remote reads, so cache hits never format a file path.
+                let span = tracing::info_span!(
+                    "download_range",
+                    name = %id.physical.name,
+                    offset = id.offset,
+                    length = id.length,
+                );
+                async {
+                    let source = storage.read_part(&id.physical.name, id.offset, id.length);
+                    load_compressed(compression, source, file_real_size).await
+                }
+                .instrument(span)
+                .await
             }
         };
         let (content, size) = retry_all_ext(fetch, ext).await?;
@@ -110,7 +124,6 @@ impl Source {
         Ok(content)
     }
 
-    #[tracing::instrument(skip_all, fields(id=?input.id))]
     pub(crate) async fn load(
         &self,
         input: Input,
@@ -220,14 +233,16 @@ mod tests {
     fn input_of_physical_file(name: &Chars) -> Input {
         Input {
             id: LogFileId {
-                name: name.clone(),
+                physical: Arc::new(crate::storage::PhysicalFileInfo {
+                    name: name.clone(),
+                    size: 10,
+                }),
                 offset: 0,
                 length: 0,
             },
             file_real_size: 0,
             compression: kvproto::brpb::CompressionType::Zstd,
             crc64xor: 0,
-            key_value_size: 0,
             num_of_entries: 0,
         }
     }
@@ -242,7 +257,8 @@ mod tests {
         ));
 
         let input = input_of_physical_file(&name);
-        let refs = PhysicalFileCacheRefGuard::new(Arc::clone(&cache), &[input.clone(), input]);
+        let inputs = [input.clone(), input];
+        let refs = PhysicalFileCacheRefGuard::new(Arc::clone(&cache), &inputs);
         assert!(matches!(
             cache.register_physical_file(&Chars::from("another.log"), 10, 1),
             RegisterPhysicalFileResult::Full(_)

@@ -411,6 +411,7 @@ fn main() {
             prefetch_running_count,
             prefetch_buffer_count,
             physical_file_cache_capacity,
+            collect_epoch_hints,
         } => {
             let maybe_external_storage = base64::decode(storage_base64)
                 .map_err(|err| format!("cannot parse base64: {}", err))
@@ -447,13 +448,31 @@ fn main() {
                 .enable_all()
                 .build()
                 .expect("failed to build runtime for compact-log-backup");
+
+            // The initial checkpoint read can block before compaction starts.
+            use tracing_subscriber::layer::SubscriberExt;
+            let subscriber =
+                tracing_subscriber::registry().with(tracing_active_tree::layer::global().clone());
+            if let Err(err) = tracing::subscriber::set_global_default(subscriber) {
+                warn!(
+                    "Could not enable compact-log-backup async backtraces: {}",
+                    err
+                );
+            }
+            {
+                let _enter = runtime.enter();
+                if let Err(err) = compact_log_hooks::observability::install_sigusr1_handler() {
+                    tikv_util::error!("Failed to install SIGUSR1 handler."; "err" => %err);
+                    tikv_util::logger::exit_process_gracefully(1);
+                }
+            }
             let until_ts_unspecified = until_ts.is_none();
             let until_ts = match until_ts {
                 Some(until_ts) => until_ts,
                 None => {
-                    match runtime
-                        .block_on(compact_log::load_until_ts_from_checkpoint(storage.as_ref()))
-                    {
+                    let load_checkpoint =
+                        compact_log::load_until_ts_from_checkpoint(storage.as_ref());
+                    match runtime.block_on(tracing_active_tree::root!(load_checkpoint)) {
                         Ok(until_ts) => {
                             tikv_util::info!(
                                 "Loaded compact log backup until-ts from checkpoint.";
@@ -482,9 +501,10 @@ fn main() {
                 minimal_compaction_size: minimal_compaction_size.0,
                 from_ts,
                 until_ts,
-                prefetch_running_count,
-                prefetch_buffer_count,
+                prefetch_running_count: prefetch_running_count.get(),
+                prefetch_buffer_count: prefetch_buffer_count.get(),
                 physical_file_cache_capacity: physical_file_cache_capacity.0,
+                collect_epoch_hints,
                 compression,
                 compression_level,
             };
@@ -505,7 +525,7 @@ fn main() {
             let exec = compact_log::Execution {
                 out_prefix,
                 cfg: ccfg,
-                max_concurrent_subcompaction: max_compaction_num,
+                max_concurrent_subcompaction: max_compaction_num.get(),
                 external_storage,
                 db: Some(tmp_engine.rocks),
             };
@@ -551,18 +571,21 @@ fn main() {
             };
             let with_status_server = ExportTiKVInfo { cfg: cfg.clone() };
             let skip_small_compaction = SkipSmallCompaction::new(minimal_compaction_size.0);
-            let hooks = (
+            let hooks = compact_log::hooking::Nested(
+                with_lock,
                 (
-                    (log_to_term, checkpoint),
-                    (with_status_server, skip_small_compaction),
+                    (
+                        (log_to_term, checkpoint),
+                        (with_status_server, skip_small_compaction),
+                    ),
+                    save_meta,
                 ),
-                (save_meta, with_lock),
             );
             match runtime.block_on(exec.run_with_storage_async(storage, hooks)) {
                 Ok(()) => tikv_util::info!("Compact log backup successfully."),
                 Err(err) => {
                     tikv_util::error!("Failed to compact log backup."; "err" => %err, "err_verbose" => ?err);
-                    std::process::exit(1);
+                    tikv_util::logger::exit_process_gracefully(1);
                 }
             }
         }

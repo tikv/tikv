@@ -90,24 +90,21 @@ pub struct PhysicalFileCache {
     shards: Box<[Mutex<CacheShard>]>,
 }
 
-pub(crate) struct PhysicalFileCacheRefGuard {
+pub(crate) struct PhysicalFileCacheRefGuard<'a> {
     cache: Arc<PhysicalFileCache>,
-    file_names: Vec<Chars>,
+    inputs: &'a [Input],
 }
 
-impl PhysicalFileCacheRefGuard {
-    pub(crate) fn new(cache: Arc<PhysicalFileCache>, inputs: &[Input]) -> Self {
-        Self {
-            cache,
-            file_names: inputs.iter().map(|input| input.id.name.clone()).collect(),
-        }
+impl<'a> PhysicalFileCacheRefGuard<'a> {
+    pub(crate) fn new(cache: Arc<PhysicalFileCache>, inputs: &'a [Input]) -> Self {
+        Self { cache, inputs }
     }
 }
 
-impl Drop for PhysicalFileCacheRefGuard {
+impl Drop for PhysicalFileCacheRefGuard<'_> {
     fn drop(&mut self) {
-        for name in self.file_names.drain(..) {
-            self.cache.drop_physical_file_ref(&name);
+        for input in self.inputs {
+            self.cache.drop_physical_file_ref(&input.id.physical.name);
         }
     }
 }
@@ -324,6 +321,7 @@ impl PhysicalFileCache {
         Ok(decision)
     }
 
+    #[tracing::instrument(skip_all, fields(name=%name, size=physical_size))]
     async fn download_physical_file(
         &self,
         storage: &dyn ExternalStorage,
@@ -332,6 +330,14 @@ impl PhysicalFileCache {
     ) -> io::Result<(Bytes, u64)> {
         let mut content = Vec::with_capacity(physical_size as usize);
         let read_size = read_to_end(storage.read(name), &mut content).await?;
+        if read_size != physical_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "physical file {name} size mismatch: expected {physical_size}, got {read_size}"
+                ),
+            ));
+        }
         debug!("loaded physical file into cache"; "name" => name.to_string(), "size" => read_size);
         Ok((Bytes::from(content), read_size))
     }
@@ -414,6 +420,36 @@ mod tests {
         let entry = shard.entries.get(&name).unwrap();
         assert!(!entry.loading);
         assert!(entry.content.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_short_download_is_not_cached() {
+        let st = crate::test_util::TmpStorage::create();
+        let cache = PhysicalFileCache::new(6);
+        let name = Chars::from("partial.log");
+        let path = st.path().join("partial.log");
+        cache.register_physical_file(&name, 6, 1);
+
+        // Even a range that fits in the short download must not populate the cache.
+        std::fs::write(&path, b"abc").unwrap();
+        let err = cache
+            .load_part(st.storage().clone(), &name, 0, 3)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("partial.log"), "{err}");
+
+        std::fs::write(&path, b"abcdef").unwrap();
+        let (part, bytes_read) = cache
+            .load_part(st.storage().clone(), &name, 3, 3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&part[..], b"def");
+        assert_eq!(bytes_read, 6);
+        drop(part);
+        cache.drop_physical_file_ref(&name);
+        assert_eq!(cache.reserved_bytes(), 0);
     }
 
     #[test]

@@ -1,8 +1,9 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 use std::{
-    collections::{BTreeSet, HashMap, HashSet, VecDeque, hash_map::Entry},
+    borrow::Cow,
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     future::Future,
-    ops::{Deref, Not},
+    io,
     path::Path,
     pin::Pin,
     sync::Arc,
@@ -15,8 +16,8 @@ use engine_traits::CfName;
 use external_storage::{BlobObject, ExternalStorage, UnpinReader};
 use futures::{
     future::{FusedFuture, FutureExt, TryFutureExt},
-    io::Cursor,
-    stream::{Fuse, FusedStream, StreamExt, TryStreamExt},
+    io::{AsyncRead, Cursor},
+    stream::{Fuse, FusedStream, LocalBoxStream, StreamExt, TryStreamExt},
 };
 use kvproto::{
     brpb::{self, DataFileInfo, FileType, MetaEdit, Metadata, Migration},
@@ -26,7 +27,7 @@ use prometheus::core::{Atomic, AtomicU64};
 use protobuf::{Chars, ProtobufEnum};
 use tikv_util::{
     info, retry_expr,
-    stream::{JustRetry, RetryExt},
+    stream::{JustRetry, RetryError, RetryExt, retry},
 };
 use tokio::time::Instant;
 use tokio_stream::Stream;
@@ -45,6 +46,59 @@ pub const MIGRATION_PREFIX: &str = "v1/migrations";
 pub const LOCK_PREFIX: &str = "v1/LOCK";
 pub const MIGRATION_APPEND_LOCK: &str = "v1/APPEND_LOCK";
 
+/// Object stores match raw prefixes, so "metas" would also list "metas-old".
+pub(crate) fn directory_prefix(prefix: &str) -> Cow<'_, str> {
+    if prefix.is_empty() || prefix.ends_with('/') {
+        Cow::Borrowed(prefix)
+    } else {
+        Cow::Owned(format!("{prefix}/"))
+    }
+}
+
+fn iter_files<'a>(
+    storage: &'a dyn ExternalStorage,
+    prefix: &str,
+) -> LocalBoxStream<'a, std::io::Result<BlobObject>> {
+    // S3 listings can include markers for the directory itself and its
+    // subdirectories.
+    storage
+        .iter_prefix(&directory_prefix(prefix))
+        .try_filter(|object| futures::future::ready(!object.key.ends_with('/')))
+        .boxed_local()
+}
+
+/// S3 can fail while streaming a successful GET. Reopen the object and
+/// discard the partial body on each retry. Parse only after a complete read.
+pub(crate) async fn read_metadata_with_retry<R: AsyncRead + Unpin>(
+    mut open: impl FnMut() -> R,
+) -> io::Result<Vec<u8>> {
+    struct ReadError(io::Error);
+
+    impl RetryError for ReadError {
+        fn is_retryable(&self) -> bool {
+            !matches!(
+                self.0.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::InvalidInput
+                    | io::ErrorKind::InvalidData
+                    | io::ErrorKind::Unsupported
+            )
+        }
+    }
+
+    retry(|| {
+        let reader = open();
+        async move {
+            let mut content = Vec::new();
+            read_to_end(reader, &mut content).await.map_err(ReadError)?;
+            Ok(content)
+        }
+    })
+    .await
+    .map_err(|err: ReadError| err.0)
+}
+
 /// The in-memory presentation of the message [`brpb::Metadata`].
 #[derive(Debug, PartialEq, Eq)]
 pub struct MetaFile {
@@ -61,20 +115,37 @@ impl From<Metadata> for MetaFile {
 }
 
 impl MetaFile {
-    pub fn from_file(name: Arc<str>, mut meta_file: Metadata) -> Self {
+    pub fn from_file(name: Arc<str>, meta_file: Metadata) -> Self {
+        Self::from_file_with_options(name, meta_file, true)
+    }
+
+    fn from_file_with_options(
+        name: Arc<str>,
+        mut meta_file: Metadata,
+        collect_epoch_hints: bool,
+    ) -> Self {
         let mut log_files = vec![];
         let min_ts = meta_file.min_ts;
         let max_ts = meta_file.max_ts;
 
-        // NOTE: perhaps we also need consider non-grouped backup meta here?
         for mut group in meta_file.take_file_groups().into_iter() {
+            // The decoded path is a slice of the entire metadata object. Detach
+            // it once per physical file and share it across all logical inputs.
+            let physical = Arc::new(PhysicalFileInfo {
+                name: Chars::from(group.get_path()),
+                size: group.length,
+            });
             let mut g = PhysicalLogFile {
                 size: group.length,
-                name: group.path.clone(),
+                name: physical.name.clone(),
                 files: Vec::with_capacity(group.data_files_info.len()),
             };
             for log_file in group.take_data_files_info().into_iter() {
-                g.files.push(LogFile::from_pb(group.path.clone(), log_file))
+                g.files.push(LogFile::from_pb(
+                    Arc::clone(&physical),
+                    log_file,
+                    collect_epoch_hints,
+                ))
             }
             log_files.push(g);
         }
@@ -132,10 +203,8 @@ impl From<Epoch> for RegionEpoch {
 }
 
 /// The in-memory presentation of the message [`brpb::DataFileInfo`].
-/// The difference is that all `Vec<u8>` are replaced with `Arc<[u8]>` to save
-/// memory.
+/// Key and checksum slices borrow the decoded metadata buffer until collection.
 #[derive(Debug, Clone, PartialEq, Eq)]
-
 pub struct LogFile {
     pub id: LogFileId,
     pub file_real_size: u64,
@@ -160,11 +229,6 @@ pub struct LogFile {
 }
 
 impl LogFile {
-    pub fn hacky_key_value_size(&self) -> u64 {
-        const HEADER_SIZE_PER_ENTRY: u64 = std::mem::size_of::<u32>() as u64 * 2;
-        self.file_real_size - HEADER_SIZE_PER_ENTRY * self.number_of_entries as u64
-    }
-
     pub fn epoch_hints(&self) -> impl Iterator<Item = EpochHint> + '_ {
         self.region_epoches.iter().flat_map(|epoches| {
             self.region_start_key.iter().flat_map(|sk| {
@@ -180,12 +244,19 @@ impl LogFile {
     }
 }
 
+/// Shared by all logical inputs from the same physical log file.
+#[derive(Debug, Eq, PartialEq, Hash)]
+pub struct PhysicalFileInfo {
+    pub name: Chars,
+    pub size: u64,
+}
+
 /// The identity of a log file.
 /// A log file can be located in the storage with this.
 #[derive(Clone, Display, Eq, PartialEq, Hash)]
-#[display(fmt = "{}@{}+{}", name, offset, length)]
+#[display(fmt = "{}@{}+{}", "physical.name", offset, length)]
 pub struct LogFileId {
-    pub name: Chars,
+    pub physical: Arc<PhysicalFileInfo>,
     pub offset: u64,
     pub length: u64,
 }
@@ -270,7 +341,7 @@ fn parse_backupmeta_path(path: &str) -> std::io::Result<ParsedBackupMetaName> {
 impl std::fmt::Debug for LogFileId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("Id")
-            .field(&self.name)
+            .field(&self.physical.name)
             .field(&format_args!("@{}+{}", self.offset, self.length))
             .finish()
     }
@@ -285,9 +356,14 @@ pub struct LoadFromExt<'a> {
     /// The prefix of metadata in the external storage.
     /// By default it is `v1/backupmeta`.
     pub meta_prefix: &'a str,
+    /// Inclusive scan bounds. Default CF may need records before from_ts.
+    pub shift_ts: u64,
+    pub until_ts: u64,
     /// Optional shard filter applied from the backupmeta path before reading
     /// the metadata file.
     pub shard: Option<ShardConfig>,
+    /// Retain Region history when converting decoded data files to log inputs.
+    pub collect_epoch_hints: bool,
     /// Max number of running tasks to fetch metadatas
     pub prefetch_running_count: usize,
     /// Max number of spawning tasks to fetch metadatas
@@ -317,7 +393,10 @@ impl<'a> Default for LoadFromExt<'a> {
         Self {
             loading_content_span: None,
             meta_prefix: METADATA_PREFIX,
+            shift_ts: 0,
+            until_ts: u64::MAX,
             shard: None,
+            collect_epoch_hints: false,
             prefetch_running_count: 128,
             prefetch_buffer_count: 1024,
         }
@@ -326,8 +405,7 @@ impl<'a> Default for LoadFromExt<'a> {
 
 /// The storage of log backup.
 ///
-/// For now, it supports load all metadata only, by consuming the stream.
-/// [`StreamyMetaStorage`] is a [`Stream`] that yields `Result<MetaFile>`.
+/// A [`Stream`] that yields `Result<MetaFile>` in listing order.
 pub struct StreamMetaStorage<'a> {
     // NOTE: we want to keep the order of incoming meta files, so calls with the same argument can
     // generate the same compactions.
@@ -340,7 +418,7 @@ pub struct StreamMetaStorage<'a> {
     ext: LoadFromExt<'a>,
     stat: LoadMetaStatistic,
 
-    files: Fuse<Pin<Box<dyn Stream<Item = std::io::Result<BlobObject>> + 'a>>>,
+    files: Fuse<LocalBoxStream<'a, std::io::Result<BlobObject>>>,
 
     skip_map: MetaEditFilters,
 
@@ -419,11 +497,10 @@ impl<'a> Stream for StreamMetaStorage<'a> {
         let first_result = self.poll_first_prefetch(cx);
         match first_result {
             Poll::Ready(item) => {
-                let result = item.map(|mut meta| {
-                    let sm = &self.skip_map;
-                    let skipped = sm.apply_to(&mut meta);
+                let result = item.and_then(|mut meta| {
+                    let skipped = self.skip_map.apply_to(&mut meta)?;
                     self.stat.log_filtered_out_by_migration += skipped as u64;
-                    meta
+                    Ok(meta)
                 });
                 let _ = self.poll_fetch_or_finish(cx);
                 Poll::Ready(Some(result))
@@ -471,14 +548,20 @@ impl<'a> StreamMetaStorage<'a> {
                         continue;
                     }
                     let parsed_backupmeta = parse_backupmeta_path(&load.key);
-                    if parsed_backupmeta
-                        .as_ref()
-                        .map(|parsed| parsed.is_empty)
-                        .unwrap_or(false)
-                    {
-                        info!("Skipping an empty metadata."; "name" => %load.key);
-                        self.stat.empty_meta_files_skipped += 1;
-                        continue;
+                    if let Ok(parsed) = &parsed_backupmeta {
+                        if parsed.is_empty {
+                            info!("Skipping an empty metadata."; "name" => %load.key);
+                            self.stat.empty_meta_files_skipped += 1;
+                            continue;
+                        }
+                        if !intersects_ts_window(
+                            parsed.min_ts,
+                            parsed.max_ts,
+                            self.ext.shift_ts,
+                            self.ext.until_ts,
+                        ) {
+                            continue;
+                        }
                     }
                     let path_store_id = match self.ext.shard {
                         Some(shard) => {
@@ -498,8 +581,12 @@ impl<'a> StreamMetaStorage<'a> {
                         None => None,
                     };
                     let storage = Arc::clone(&self.ext_storage);
-                    let handle =
-                        tokio::spawn(MetaFile::load_from_owned(storage, load, path_store_id));
+                    let handle = tokio::spawn(MetaFile::load_from_owned(
+                        storage,
+                        load,
+                        path_store_id,
+                        self.ext.collect_epoch_hints,
+                    ));
                     let mut fut = Prefetch::new(async move { handle.await.unwrap() }.boxed());
                     // start the execution of this future.
                     let poll = fut.poll_unpin(cx);
@@ -551,9 +638,9 @@ impl<'a> StreamMetaStorage<'a> {
         s: &'a Arc<dyn ExternalStorage>,
         ext: LoadFromExt<'a>,
     ) -> Result<Self> {
-        let files = s.iter_prefix(ext.meta_prefix).fuse();
+        let files = iter_files(s.as_ref(), ext.meta_prefix).fuse();
         let mig_ext = MigrationStorageWrapper::new(s);
-        let skip_map = MetaEditFilters::from_migrations(mig_ext.load().await?);
+        let skip_map = MetaEditFilters::from_migrations(mig_ext.load().await?)?;
         Ok(Self {
             prefetch: VecDeque::new(),
             files,
@@ -576,7 +663,7 @@ impl<'a> StreamMetaStorage<'a> {
         let mut count = 0;
         let mut shift_ts = ext.from_ts;
         // NOTE: should we allow user to specify the prefix?
-        let mut items = s.iter_prefix(METADATA_PREFIX);
+        let mut items = iter_files(s, METADATA_PREFIX);
         while let Some(item) = items.try_next().await? {
             count += 1;
             if !ext.calculate_shift_ts {
@@ -602,8 +689,9 @@ impl MetaFile {
         s: Arc<dyn ExternalStorage>,
         blob: BlobObject,
         path_store_id: Option<u64>,
+        collect_epoch_hints: bool,
     ) -> Result<(Self, LoadMetaStatistic)> {
-        Self::load_from(s.as_ref(), blob, path_store_id).await
+        Self::load_from(s.as_ref(), blob, path_store_id, collect_epoch_hints).await
     }
 
     #[tracing::instrument(skip_all, fields(blob=%blob))]
@@ -611,6 +699,7 @@ impl MetaFile {
         s: &dyn ExternalStorage,
         blob: BlobObject,
         path_store_id: Option<u64>,
+        collect_epoch_hints: bool,
     ) -> Result<(Self, LoadMetaStatistic)> {
         use protobuf::{CodedInputStream, Message};
 
@@ -641,6 +730,16 @@ impl MetaFile {
 
         let mut meta_file = Metadata::new();
         meta_file.merge_from(&mut CodedInputStream::from_carllerche_bytes(&content))?;
+        // V1 stores logs in Metadata.files. Treating it as an empty list of
+        // groups would let the migration mark uncompacted metadata for deletion.
+        if meta_file.get_meta_version() != brpb::MetaVersion::V2 {
+            return Err(ErrorKind::Other(format!(
+                "unsupported backup metadata version {:?} in {}: compact-log-backup requires V2",
+                meta_file.get_meta_version(),
+                blob.key
+            ))
+            .into());
+        }
         if let Some(path_store_id) = path_store_id {
             validate_store_id_for_sharding(
                 &blob.key,
@@ -649,7 +748,7 @@ impl MetaFile {
             )?;
         }
         let name = Arc::from(blob.key.into_boxed_str());
-        let result = Self::from_file(name, meta_file);
+        let result = Self::from_file_with_options(name, meta_file, collect_epoch_hints);
 
         stat.physical_data_files_in += result.physical_files.len() as u64;
         stat.logical_data_files_in += result
@@ -664,8 +763,15 @@ impl MetaFile {
 }
 
 impl LogFile {
-    fn from_pb(host_file: Chars, mut pb_info: DataFileInfo) -> Self {
-        let region_epoches = pb_info.region_epoch.is_empty().not().then(|| {
+    fn from_pb(
+        physical: Arc<PhysicalFileInfo>,
+        mut pb_info: DataFileInfo,
+        collect_epoch_hints: bool,
+    ) -> Self {
+        // Skip the per-file Arc allocation and release both Region key slices
+        // before the log file enters the prefetch queue when hints are off.
+        let keep_hints = collect_epoch_hints && !pb_info.region_epoch.is_empty();
+        let region_epoches = keep_hints.then(|| {
             pb_info
                 .region_epoch
                 .iter()
@@ -675,7 +781,7 @@ impl LogFile {
         });
         Self {
             id: LogFileId {
-                name: host_file,
+                physical,
                 offset: pb_info.range_offset,
                 length: pb_info.range_length,
             },
@@ -686,16 +792,8 @@ impl LogFile {
             min_ts: pb_info.min_ts,
             max_key: pb_info.take_end_key(),
             min_key: pb_info.take_start_key(),
-            region_start_key: pb_info
-                .region_epoch
-                .is_empty()
-                .not()
-                .then(|| pb_info.take_region_start_key()),
-            region_end_key: pb_info
-                .region_epoch
-                .is_empty()
-                .not()
-                .then(|| pb_info.take_region_end_key()),
+            region_start_key: keep_hints.then(|| pb_info.take_region_start_key()),
+            region_end_key: keep_hints.then(|| pb_info.take_region_end_key()),
             is_meta: pb_info.is_meta,
             min_start_ts: pb_info.min_begin_ts_in_default_cf,
             ty: pb_info.r_type,
@@ -768,20 +866,17 @@ impl Default for VersionedMigration {
 struct MetaEditFilters(HashMap<String, MetaEditFilter>);
 
 impl MetaEditFilters {
-    fn from_migrations(migs: impl IntoIterator<Item = Migration>) -> Self {
+    fn from_migrations(migs: impl IntoIterator<Item = Migration>) -> Result<Self> {
         let iter = migs
             .into_iter()
             .flat_map(|mut m| m.take_edit_meta().into_iter());
         let mut m: HashMap<String, MetaEditFilter> = HashMap::with_capacity(iter.size_hint().0);
-        iter.for_each(|em| {
-            match m.entry(em.path.clone()) {
-                Entry::Occupied(mut o) => o.get_mut().merge_from_meta_edit(em),
-                Entry::Vacant(v) => {
-                    v.insert(MetaEditFilter::from_meta_edit(em));
-                }
-            };
-        });
-        Self(m)
+        for mut em in iter {
+            m.entry(em.take_path())
+                .or_default()
+                .merge_from_meta_edit(em)?;
+        }
+        Ok(Self(m))
     }
 
     fn should_fully_skip(&self, meta: &str) -> bool {
@@ -793,59 +888,47 @@ impl MetaEditFilters {
 
     /// Apply the meta edition to a meta file and returns how many log files are
     /// deleted.
-    fn apply_to(&self, meta: &mut MetaFile) -> usize {
+    fn apply_to(&self, meta: &mut MetaFile) -> Result<usize> {
         let mut deleted = 0;
         if let Some(meta_edit) = self.0.get(meta.name.as_ref()) {
             info!("Applying meta edition to a meta file."; "edition" => ?meta_edit, "meta" => %meta.name);
-            meta.physical_files.retain_mut(|v| {
-                let before = v.files.len();
-                v.files.retain(|f| meta_edit.should_retain(&f.id));
-                deleted += before - v.files.len();
-                !v.files.is_empty()
-            })
+            for physical in &mut meta.physical_files {
+                let before = physical.files.len();
+                let mut error = None;
+                physical
+                    .files
+                    .retain(|f| match meta_edit.should_retain(&f.id) {
+                        Ok(keep) => keep,
+                        Err(err) => {
+                            error = Some(err);
+                            true
+                        }
+                    });
+                if let Some(err) = error {
+                    return Err(err);
+                }
+                deleted += before - physical.files.len();
+            }
+            meta.physical_files.retain(|p| !p.files.is_empty());
         }
-        deleted
+        Ok(deleted)
     }
 }
 
 /// The same content as [`kvproto::brpb::MetaEdit`], but provides some utility
 /// to apply directly in the memory content.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct MetaEditFilter {
     // Full deleted files
     full_files: HashSet<String>,
-    // FileName -> Offset
-    segments: HashMap<String, BTreeSet<u64>>,
+    // File name -> offset -> length.
+    segments: HashMap<String, BTreeMap<u64, u64>>,
     destructed_self: bool,
     all_data_files_compacted: bool,
 }
 
 impl MetaEditFilter {
-    fn from_meta_edit(mut em: MetaEdit) -> Self {
-        let mut this = Self {
-            full_files: Default::default(),
-            segments: Default::default(),
-            destructed_self: em.destruct_self,
-            all_data_files_compacted: em.all_data_files_compacted,
-        };
-        this.full_files
-            .extend(em.take_delete_physical_files().into_iter());
-        for deletion in em.get_delete_logical_files() {
-            if !this.segments.contains_key(deletion.get_path()) {
-                this.segments
-                    .insert(deletion.get_path().to_owned(), Default::default());
-            }
-
-            this.segments
-                .get_mut(deletion.get_path())
-                .unwrap()
-                .extend(deletion.get_spans().iter().map(|span| span.offset));
-        }
-
-        this
-    }
-
-    fn merge_from_meta_edit(&mut self, mut em: MetaEdit) {
+    fn merge_from_meta_edit(&mut self, mut em: MetaEdit) -> Result<()> {
         self.destructed_self = self.destructed_self || em.destruct_self;
         self.all_data_files_compacted =
             self.all_data_files_compacted || em.all_data_files_compacted;
@@ -855,40 +938,50 @@ impl MetaEditFilter {
             // self.segments and self.full_files can be clear here.
             self.full_files = Default::default();
             self.segments = Default::default();
-            return;
+            return Ok(());
         }
         self.full_files
             .extend(em.take_delete_physical_files().into_iter());
         for deletion in em.get_delete_logical_files() {
-            if !self.segments.contains_key(deletion.get_path()) {
-                self.segments
-                    .insert(deletion.get_path().to_owned(), Default::default());
+            let path = deletion.get_path();
+            let spans = self.segments.entry(path.to_owned()).or_default();
+            for span in deletion.get_spans() {
+                if let Some(previous) = spans.insert(span.offset, span.length) {
+                    if previous != span.length {
+                        return Err(ErrorKind::Other(format!(
+                            "conflicting migration span lengths for {path} at offset {}: {previous} and {}",
+                            span.offset, span.length
+                        )).into());
+                    }
+                }
             }
-
-            self.segments
-                .get_mut(deletion.get_path())
-                .unwrap()
-                .extend(deletion.get_spans().iter().map(|span| span.offset));
         }
         for path in &self.full_files {
             self.segments.remove(path);
         }
         self.segments.shrink_to_fit();
+        Ok(())
     }
 
-    fn should_retain(&self, file: &LogFileId) -> bool {
-        if self.full_files.contains(file.name.deref()) {
-            return false;
+    fn should_retain(&self, file: &LogFileId) -> Result<bool> {
+        let name: &str = &file.physical.name;
+        if self.full_files.contains(name) {
+            return Ok(false);
         }
-        if self
+        let Some(&length) = self
             .segments
-            .get(file.name.deref())
-            .is_some_and(|map| map.contains(&file.offset))
-        {
-            return false;
+            .get(name)
+            .and_then(|spans| spans.get(&file.offset))
+        else {
+            return Ok(true);
+        };
+        if length != file.length {
+            return Err(ErrorKind::Other(format!(
+                "migration span length mismatch for {file}: migration length {length}, metadata length {}",
+                file.length
+            )).into());
         }
-
-        true
+        Ok(false)
     }
 }
 
@@ -910,11 +1003,12 @@ impl<'a> MigrationStorageWrapper<'a> {
 
         let id = self.largest_id().await?;
         let name = name_of_migration(id + 1, migration);
+        let key = format!("{}{name}", directory_prefix(self.migrations_prefix));
         let bytes = migration.write_to_bytes()?;
         retry_expr!(
             self.storage
                 .write(
-                    &format!("{}/{}", self.migrations_prefix, name),
+                    &key,
                     UnpinReader(Box::new(Cursor::new(&bytes))),
                     bytes.len() as u64
                 )
@@ -926,12 +1020,14 @@ impl<'a> MigrationStorageWrapper<'a> {
     }
 
     pub async fn load(&self) -> Result<Vec<Migration>> {
-        self.storage
-            .iter_prefix(self.migrations_prefix)
+        iter_files(self.storage, self.migrations_prefix)
             .err_into()
             .and_then(|item| async move {
-                let mut content = vec![];
-                read_to_end(self.storage.read(&item.key), &mut content).await?;
+                let content = read_metadata_with_retry(|| self.storage.read(&item.key))
+                    .await
+                    .map_err(|err| {
+                        Error::from(err).message(format_args!("reading migration {}", item.key))
+                    })?;
                 protobuf::parse_from_bytes(&content).adapt_err()
             })
             .try_collect()
@@ -969,8 +1065,7 @@ impl<'a> MigrationStorageWrapper<'a> {
     }
 
     pub async fn largest_id(&self) -> Result<u64> {
-        self.storage
-            .iter_prefix(self.migrations_prefix)
+        iter_files(self.storage, self.migrations_prefix)
             .err_into::<Error>()
             .map(|v| {
                 v.and_then(|v| match id_of_migration(&v.key) {
@@ -995,10 +1090,7 @@ pub fn id_of_migration(name: &str) -> Option<u64> {
     if file_name == "BASE" {
         return Some(0);
     }
-    if file_name.len() < 8 {
-        return None;
-    }
-    file_name[..8].parse::<u64>().ok()
+    file_name.get(..8)?.parse::<u64>().ok()
 }
 
 pub fn hash_migration(m: &Migration) -> u64 {
@@ -1038,19 +1130,109 @@ pub fn hash_meta_edit(meta_edit: &brpb::MetaEdit) -> u64 {
 mod test {
     use std::sync::Arc;
 
+    use bytes::Bytes;
     use external_storage::ExternalStorage;
     use futures::stream::TryStreamExt;
-    use kvproto::brpb::{DeleteSpansOfFile, MetaEdit, Migration, Span};
-    use protobuf::Chars;
+    use kvproto::brpb::{DeleteSpansOfFile, MetaEdit, Metadata, Migration};
+    use protobuf::{Chars, CodedInputStream, Message};
 
     use super::{
         CountObjectsExt, LoadFromExt, MetaFile, StreamMetaStorage,
         parse_approx_ts_range_from_backupmeta_path, parse_store_id_from_backupmeta_path,
+        read_metadata_with_retry,
     };
     use crate::{
+        compaction::{Input, Subcompaction},
         storage::{LogFileId, MetaEditFilters, MigrationStorageWrapper},
         test_util::{KvGen, LogFileBuilder, TmpStorage, gen_step},
     };
+
+    #[tokio::test]
+    async fn test_metadata_retry_discards_partial_body() {
+        let mut attempts = 0;
+        let content = read_metadata_with_retry(|| {
+            attempts += 1;
+            let tail = if attempts == 1 {
+                Err(std::io::Error::other("interrupted response body"))
+            } else {
+                Ok(&b"data"[..])
+            };
+            futures::stream::iter([Ok(&b"meta"[..]), tail]).into_async_read()
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(content, b"metadata");
+    }
+
+    #[test]
+    fn test_disabled_epoch_hints_drop_region_fields_before_collection() {
+        let mut meta = Metadata::new();
+        let group = meta.mut_file_groups().push_default();
+        let file = group.mut_data_files_info().push_default();
+        file.set_start_key(Bytes::from_static(b"b"));
+        file.set_end_key(Bytes::from_static(b"y"));
+        file.set_region_start_key(Bytes::from_static(b"a"));
+        file.set_region_end_key(Bytes::from_static(b"z"));
+        file.mut_region_epoch().push_default().set_version(1);
+
+        let opts = LoadFromExt::default();
+        let file =
+            MetaFile::from_file_with_options("test.meta".into(), meta, opts.collect_epoch_hints)
+                .into_logs()
+                .next()
+                .unwrap();
+        assert!(file.region_epoches.is_none());
+        assert!(file.region_start_key.is_none());
+        assert!(file.region_end_key.is_none());
+        assert_eq!(file.min_key, "b");
+        assert_eq!(file.max_key, "y");
+    }
+
+    #[test]
+    fn test_compaction_releases_decoded_metadata() {
+        let mut meta = Metadata::new();
+        let group = meta.mut_file_groups().push_default();
+        group.set_path("physical.log".into());
+        for (start, end) in [("b", "m"), ("a", "z")] {
+            let file = group.mut_data_files_info().push_default();
+            file.set_start_key(Bytes::from_static(start.as_bytes()));
+            file.set_end_key(Bytes::from_static(end.as_bytes()));
+            file.set_region_start_key(Bytes::from_static(b"region-start"));
+            file.set_region_end_key(Bytes::from_static(b"region-end"));
+            file.mut_region_epoch().push_default().set_version(1);
+        }
+
+        let content = Bytes::from(meta.write_to_bytes().unwrap());
+        let mut decoded = Metadata::new();
+        decoded
+            .merge_from(&mut CodedInputStream::from_carllerche_bytes(&content))
+            .unwrap();
+        assert!(!content.is_unique());
+        let physical = MetaFile::from(decoded).physical_files.pop().unwrap();
+        let subc = Subcompaction::of_many(physical.files);
+
+        // Neither the cache key nor the collected inputs and bounds may pin
+        // the original metadata, even while the subcompaction is pending.
+        assert!(content.is_unique());
+        assert_eq!(&*physical.name, "physical.log");
+        assert!(Arc::ptr_eq(
+            &subc.inputs[0].id.physical,
+            &subc.inputs[1].id.physical
+        ));
+        assert_eq!(subc.inputs[0].id.physical.name, physical.name);
+        assert_eq!(subc.min_key, "a");
+        assert_eq!(subc.max_key, "z");
+        assert_eq!(subc.epoch_hints.len(), 1);
+        assert_eq!(subc.epoch_hints[0].start_key, "region-start");
+        assert_eq!(subc.epoch_hints[0].end_key, "region-end");
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn test_compaction_input_size() {
+        assert_eq!(std::mem::size_of::<Input>(), 56);
+    }
 
     async fn construct_storage(
         st: &TmpStorage,
@@ -1185,16 +1367,20 @@ mod test {
     async fn test_merge_meta_edits() {
         let meta_path = |i| format!("v1/backupmeta/00000000-{i}.meta");
         let file_path = |i| format!("v1/00000000/00000000-{i}.log");
+        let log_file_id = |name: String, offset: u64| LogFileId {
+            physical: Arc::new(super::PhysicalFileInfo {
+                name: Chars::from(name),
+                size: 1024,
+            }),
+            offset,
+            length: offset + 1,
+        };
         let span = |i, i1, i2, i3| {
             let mut s = DeleteSpansOfFile::new();
             s.set_path(file_path(i));
-            let mut s1 = Span::new();
-            s1.set_offset(i1);
-            let mut s2 = Span::new();
-            s2.set_offset(i2);
-            let mut s3 = Span::new();
-            s3.set_offset(i3);
-            s.set_spans(vec![s1, s2, s3].into());
+            for offset in [i1, i2, i3] {
+                s.mut_spans().push(log_file_id(file_path(i), offset).span());
+            }
             s
         };
         let mut meta_edit1 = MetaEdit::new();
@@ -1220,24 +1406,73 @@ mod test {
         mig2.mut_edit_meta().push(meta_edit2);
         mig2.mut_edit_meta().push(meta_edit4);
         let migs = vec![mig1, mig2];
-        let mefs = MetaEditFilters::from_migrations(migs);
+        let mefs = MetaEditFilters::from_migrations(migs).unwrap();
         assert!(mefs.should_fully_skip(&meta_path(2)));
         assert!(!mefs.should_fully_skip(&meta_path(1)));
         let f1 = mefs.0.get(&meta_path(1)).unwrap();
-        let log_file_id = |name: String, offset: u64| LogFileId {
-            name: Chars::from(name),
-            offset,
-            length: offset + 1,
+        assert!(!f1.should_retain(&log_file_id(file_path(1), 234)).unwrap());
+        assert!(!f1.should_retain(&log_file_id(file_path(2), 435)).unwrap());
+        for offset in 1..=6 {
+            assert!(
+                !f1.should_retain(&log_file_id(file_path(3), offset))
+                    .unwrap()
+            );
+        }
+        assert!(f1.should_retain(&log_file_id(file_path(3), 7)).unwrap());
+    }
+
+    #[test]
+    fn test_duplicate_migration_spans_require_matching_lengths() {
+        let migration = |length| {
+            let mut mig = Migration::new();
+            let edit = mig.mut_edit_meta().push_default();
+            edit.set_path("dup.meta".into());
+            let deletion = edit.mut_delete_logical_files().push_default();
+            deletion.set_path("dup.log".into());
+            deletion.mut_spans().push_default().set_length(length);
+            mig
         };
-        assert!(!f1.should_retain(&log_file_id(file_path(1), 234)));
-        assert!(!f1.should_retain(&log_file_id(file_path(2), 435)));
-        assert!(!f1.should_retain(&log_file_id(file_path(3), 1)));
-        assert!(!f1.should_retain(&log_file_id(file_path(3), 2)));
-        assert!(!f1.should_retain(&log_file_id(file_path(3), 3)));
-        assert!(!f1.should_retain(&log_file_id(file_path(3), 4)));
-        assert!(!f1.should_retain(&log_file_id(file_path(3), 5)));
-        assert!(!f1.should_retain(&log_file_id(file_path(3), 6)));
-        assert!(f1.should_retain(&log_file_id(file_path(3), 7)));
+        MetaEditFilters::from_migrations([migration(3), migration(3)]).unwrap();
+        let err = MetaEditFilters::from_migrations([migration(3), migration(4)]).unwrap_err();
+        assert!(err.to_string().contains("dup.log"), "{err}");
+    }
+
+    #[test]
+    fn test_directory_prefix() {
+        assert_eq!(super::directory_prefix("prefix"), "prefix/");
+        assert_eq!(super::directory_prefix("prefix/"), "prefix/");
+        assert_eq!(super::directory_prefix(""), "");
+    }
+
+    #[tokio::test]
+    async fn test_metadata_scan_ignores_sibling_directory() {
+        let st = TmpStorage::create();
+        let path = "v1/backupmeta-old/000000000000012C0000000000000001-d0000000000000020l0000000000000040u00000000000000D0.meta";
+        st.build_flush(
+            "old.log",
+            path,
+            [LogFileBuilder::from_iter(
+                KvGen::new([(1, 1, 42)].into_iter(), |_| vec![1]),
+                |_| {},
+            )],
+        )
+        .await;
+        let storage: Arc<dyn ExternalStorage> = st.storage().clone();
+        let scan = StreamMetaStorage::count_objects(
+            storage.as_ref(),
+            CountObjectsExt {
+                calculate_shift_ts: true,
+                from_ts: 0x40,
+                until_ts: 0xD0,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!((scan.count, scan.shift_ts), (0, 0x40));
+        let mut files = StreamMetaStorage::load_from_ext(&storage, LoadFromExt::default())
+            .await
+            .unwrap();
+        assert!(files.try_next().await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -1282,18 +1517,10 @@ mod test {
                 me.mut_delete_logical_files().push({
                     let mut ds = DeleteSpansOfFile::new();
                     ds.set_path(log(0));
-                    ds.mut_spans().push({
-                        let mut span = Span::new();
-                        span.offset = 51;
-                        span.length = 52;
-                        span
-                    });
-                    ds.mut_spans().push({
-                        let mut span = Span::new();
-                        span.offset = 155;
-                        span.length = 52;
-                        span
-                    });
+                    for index in [1, 3] {
+                        ds.mut_spans()
+                            .push(mfs[0].physical_files[0].files[index].id.span());
+                    }
                     ds
                 });
                 me
@@ -1378,8 +1605,8 @@ mod test {
 
         let st = TmpStorage::create();
         let names = [
-            // in range, min_begin_default=0x20
-            "v1/backupmeta/000000000000012C0000000000000001-d0000000000000020l0000000000000064u00000000000000C8.meta",
+            // min_ts == until_ts still contributes to the shift.
+            "v1/backupmeta/000000000000012C0000000000000001-d0000000000000020l00000000000000D0u00000000000000D0.meta",
             // in range, but min_begin_default is larger.
             "v1/backupmeta/000000000000012C0000000000000002-d0000000000000030l0000000000000040u00000000000000D0.meta",
             // empty, should be counted but should not affect shift_ts.

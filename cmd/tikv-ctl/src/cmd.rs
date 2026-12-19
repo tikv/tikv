@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{borrow::ToOwned, str, string::ToString, sync::LazyLock};
+use std::{borrow::ToOwned, num::NonZeroU64, str, string::ToString, sync::LazyLock};
 
 use clap::{AppSettings, crate_authors};
 use compact_log_backup::ShardConfig;
@@ -637,9 +637,7 @@ pub enum Cmd {
             short,
             long,
             default_value = "compaction",
-            help(
-                "name of the compaction, register this will help you find the compaction easier."
-            )
+            help("compaction name as a relative path, e.g. team/daily or 123/")
         )]
         name: String,
         #[structopt(
@@ -661,16 +659,15 @@ pub enum Cmd {
         #[structopt(
             long = "from",
             help(
-                "from when we need to include files into the compaction.\
-                files contains any record within the [--from, --until) will be selected."
+                "inclusive lower timestamp bound. Select files whose timestamp range overlaps \
+                [--from, --until]. The default CF lower bound can be extended by --cal-shift-ts."
             )
         )]
         from_ts: u64,
         #[structopt(
             long = "until",
             help(
-                "optional upper timestamp bound for selecting files into the compaction. \
-                Files containing any record within [--from, --until) will be selected. \
+                "inclusive upper timestamp bound for selecting files. Must be at least --from. \
                 If omitted, compact-log-backup reads the bound from checkpoint state."
             )
         )]
@@ -679,17 +676,24 @@ pub enum Cmd {
             long = "cal-shift-ts",
             help(
                 "extend the default CF scan lower bound to the minimum min_begin_default_ts in \
-                metadata overlapping [--from, --until)."
+                metadata overlapping [--from, --until]."
             )
         )]
         cal_shift_ts: bool,
         #[structopt(
+            long,
+            help(
+                "collect source Region epochs and key ranges as hints in the output metadata (disabled by default)."
+            )
+        )]
+        collect_epoch_hints: bool,
+        #[structopt(
             short = "N",
             long = "concurrency",
             default_value = "32",
-            help("how many compactions can be executed concurrently.")
+            help("maximum number of concurrent compactions (must be positive)")
         )]
-        max_concurrent_compactions: u64,
+        max_concurrent_compactions: NonZeroU64,
         #[structopt(
             short = "s",
             long = "storage-base64",
@@ -735,16 +739,16 @@ pub enum Cmd {
         #[structopt(
             long,
             default_value = "128",
-            help("specify the maximum count of running tasks to download a metadata")
+            help("maximum number of concurrent metadata downloads (must be positive)")
         )]
-        prefetch_running_count: u64,
+        prefetch_running_count: NonZeroU64,
 
         #[structopt(
             long,
             default_value = "1024",
-            help("specify the maximum count of spawning tasks to download a metadata")
+            help("maximum number of queued metadata prefetch tasks (must be positive)")
         )]
-        prefetch_buffer_count: u64,
+        prefetch_buffer_count: NonZeroU64,
 
         #[structopt(
             long,
@@ -938,6 +942,55 @@ mod tests {
     use structopt::StructOpt;
 
     use super::{Cmd, Opt};
+
+    #[test]
+    fn compact_log_backup_requires_positive_counts() {
+        let args = [
+            "tikv-ctl",
+            "compact-log-backup",
+            "--from",
+            "1",
+            "--storage-base64",
+            "AA==",
+        ];
+        for flag in [
+            "--concurrency",
+            "--prefetch-running-count",
+            "--prefetch-buffer-count",
+        ] {
+            let parse = |value| Opt::from_iter_safe(args.into_iter().chain([flag, value]));
+            let Err(err) = parse("0") else {
+                panic!("{flag} accepted zero");
+            };
+            assert_eq!(err.kind, clap::ErrorKind::ValueValidation);
+            assert!(err.message.contains(flag), "{}", err.message);
+            parse("1").unwrap();
+        }
+    }
+
+    #[test]
+    fn compact_log_backup_epoch_hints_are_opt_in() {
+        let args = [
+            "tikv-ctl",
+            "compact-log-backup",
+            "--from",
+            "1",
+            "--storage-base64",
+            "AA==",
+        ];
+        for enabled in [false, true] {
+            let flag = enabled.then_some("--collect-epoch-hints");
+            let opt = Opt::from_iter_safe(args.into_iter().chain(flag)).unwrap();
+            let Cmd::CompactLogBackup {
+                collect_epoch_hints,
+                ..
+            } = opt.cmd.unwrap()
+            else {
+                panic!("expected compact-log-backup");
+            };
+            assert_eq!(collect_epoch_hints, enabled);
+        }
+    }
 
     #[test]
     fn compact_log_backup_cal_shift_ts_flag() {

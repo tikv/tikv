@@ -11,7 +11,7 @@ use std::{
 };
 
 use engine_rocks::RocksEngine;
-use external_storage::{BackendConfig, ExternalStorage};
+use external_storage::ExternalStorage;
 use futures::{future::FutureExt, io::AsyncReadExt, stream::TryStreamExt};
 use kvproto::brpb::StorageBackend;
 use protobuf::Message;
@@ -26,8 +26,11 @@ use crate::{
         checkpoint::Checkpoint, consistency::StorageConsistencyGuard, save_meta::SaveMeta,
         skip_small_compaction::SkipSmallCompaction,
     },
-    execute::hooking::{AfterFinishCtx, BeforeStartCtx, CId, ExecHooks, SubcompactionFinishCtx},
-    storage::{LOCK_PREFIX, hash_meta_edit},
+    execute::hooking::{
+        AbortedCtx, AfterFinishCtx, BeforeScanCtx, BeforeStartCtx, CId, ExecHooks, Nested,
+        SubcompactionFinishCtx,
+    },
+    storage::{Epoch, LOCK_PREFIX, hash_meta_edit},
     test_util::{CompactInMem, KvGen, LogFileBuilder, TmpStorage, gen_step},
 };
 
@@ -80,6 +83,7 @@ pub fn create_compaction(st: StorageBackend) -> Execution {
             prefetch_buffer_count: 128,
             prefetch_running_count: 128,
             physical_file_cache_capacity: 0,
+            collect_epoch_hints: false,
         },
         max_concurrent_subcompaction: 3,
         external_storage: st,
@@ -454,6 +458,339 @@ async fn load_locks(storage: &dyn ExternalStorage) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn test_v1_metadata_aborts_mixed_backup() {
+    let st = TmpStorage::create();
+    st.build_flush(
+        "new.log",
+        "v1/backupmeta/new.meta",
+        gen_builder(&mut HashMap::new(), 0, 1),
+    )
+    .await;
+    let path = "v1/backupmeta/legacy.meta";
+    // The version field is absent in legacy backups and defaults to V1.
+    let mut legacy = kvproto::brpb::Metadata::new();
+    legacy.mut_files().push_default().set_path("old.log".into());
+    let bytes = legacy.write_to_bytes().unwrap();
+    let storage: Arc<dyn ExternalStorage> = st.storage().clone();
+    storage
+        .write(
+            path,
+            futures::io::Cursor::new(&bytes).into(),
+            bytes.len() as u64,
+        )
+        .await
+        .unwrap();
+
+    let hooks = Nested(
+        StorageConsistencyGuard::without_checkpoint_check(),
+        SaveMeta::default(),
+    );
+    let err = create_compaction(st.backend())
+        .run_with_storage_async(storage.clone(), hooks)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("V1"), "{err}");
+    assert!(err.to_string().contains(path), "{err}");
+    assert!(st.load_migrations().await.unwrap().is_empty());
+    assert!(load_locks(storage.as_ref()).await.is_empty());
+}
+
+#[tokio::test]
+async fn test_invalid_migration_name_releases_both_locks() {
+    use crate::storage::MIGRATION_APPEND_LOCK;
+
+    let st = TmpStorage::create();
+    // The eight-byte sequence number ends inside a UTF-8 character.
+    let path = "v1/migrations/0000000备份.mgrt";
+    st.storage()
+        .write(path, futures::io::Cursor::new(Vec::<u8>::new()).into(), 0)
+        .await
+        .unwrap();
+    let hooks = Nested(
+        StorageConsistencyGuard::without_checkpoint_check(),
+        SaveMeta::default(),
+    );
+    let err = create_compaction(st.backend())
+        .run_with_storage_async(st.storage().clone(), hooks)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains(path), "{err}");
+    assert!(load_locks(st.storage().as_ref()).await.is_empty());
+    assert!(
+        !st.path()
+            .join(format!("{MIGRATION_APPEND_LOCK}.WRIT"))
+            .exists()
+    );
+    assert_eq!(st.load_migrations().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_mismatched_migration_span_aborts_compaction() {
+    let st = TmpStorage::create();
+    let path = "v1/backupmeta/partial.meta";
+    let meta = st
+        .build_flush("partial.log", path, gen_store_builders(1))
+        .await;
+    let physical = &meta.physical_files[0];
+    let mut migration = kvproto::brpb::Migration::new();
+    let edit = migration.mut_edit_meta().push_default();
+    edit.set_path(path.into());
+    let deletion = edit.mut_delete_logical_files().push_default();
+    deletion.set_path("partial.log".into());
+    deletion.set_whole_file_length(physical.size);
+    let mut span = physical.files[0].id.span();
+    span.length -= 1;
+    deletion.mut_spans().push(span);
+    crate::storage::MigrationStorageWrapper::new(st.storage().as_ref())
+        .write(migration.into())
+        .await
+        .unwrap();
+
+    let hooks = Nested(
+        StorageConsistencyGuard::without_checkpoint_check(),
+        SaveMeta::default(),
+    );
+    let err = create_compaction(st.backend())
+        .run_with_storage_async(st.storage().clone(), hooks)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("partial.log"), "{err}");
+    assert!(err.to_string().contains("length"), "{err}");
+    assert_eq!(st.load_migrations().await.unwrap().len(), 1);
+    assert!(load_locks(st.storage().as_ref()).await.is_empty());
+}
+
+#[tokio::test]
+async fn test_empty_subcompaction_does_not_publish_checkpoint() {
+    let st = TmpStorage::create();
+    st.build_flush(
+        "empty.log",
+        "v1/backupmeta/empty.meta",
+        [LogFileBuilder::new(|_| {})],
+    )
+    .await;
+    let hooks = Nested(
+        StorageConsistencyGuard::without_checkpoint_check(),
+        (Checkpoint::default(), SaveMeta::default()),
+    );
+    let exec = create_compaction(st.backend());
+    let artifacts = format!("{}/{META_OUT_REL}", exec.out_prefix);
+    let err = exec
+        .run_with_storage_async(st.storage().clone(), hooks)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("empty.log"), "{err}");
+    assert!(st.load_subcompactions(&artifacts).await.unwrap().is_empty());
+    assert!(st.load_migrations().await.unwrap().is_empty());
+    assert!(load_locks(st.storage().as_ref()).await.is_empty());
+}
+
+#[tokio::test]
+async fn test_invalid_physical_length_releases_lock() {
+    let st = TmpStorage::create();
+    let path = "v1/backupmeta/short.meta";
+    let mut meta = crate::test_util::save_many_log_files(
+        "short.log",
+        gen_store_builders(1),
+        st.storage().as_ref(),
+    )
+    .await
+    .unwrap();
+    meta.file_groups[0].length -= 1;
+    let bytes = meta.write_to_bytes().unwrap();
+    st.storage()
+        .write(
+            path,
+            futures::io::Cursor::new(&bytes).into(),
+            bytes.len() as u64,
+        )
+        .await
+        .unwrap();
+
+    let hooks = Nested(
+        StorageConsistencyGuard::without_checkpoint_check(),
+        SaveMeta::default(),
+    );
+    let err = create_compaction(st.backend())
+        .run_with_storage_async(st.storage().clone(), hooks)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("short.log"), "{err}");
+    assert!(st.load_migrations().await.unwrap().is_empty());
+    assert!(load_locks(st.storage().as_ref()).await.is_empty());
+}
+
+#[tokio::test]
+async fn test_invalid_checkpoint_batch_prevents_publication() {
+    for bytes in [vec![0xff], vec![], vec![0x0a, 0x00]] {
+        let st = TmpStorage::create();
+        let storage: Arc<dyn ExternalStorage> = st.storage().clone();
+        let mut exec = create_compaction(st.backend());
+        // An empty shard would publish a migration if the bad batch were ignored.
+        exec.cfg.shard = Some(ShardConfig::new(1, 1).unwrap());
+        let path = format!("{}/{META_OUT_REL}/bad.cmeta", exec.out_prefix);
+        storage
+            .write(
+                &path,
+                futures::io::Cursor::new(&bytes).into(),
+                bytes.len() as u64,
+            )
+            .await
+            .unwrap();
+        let hooks = Nested(
+            StorageConsistencyGuard::without_checkpoint_check(),
+            (Checkpoint::default(), SaveMeta::default()),
+        );
+        let err = exec
+            .run_with_storage_async(storage.clone(), hooks)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(&path), "{err}");
+        assert!(st.load_migrations().await.unwrap().is_empty());
+        assert!(load_locks(storage.as_ref()).await.is_empty());
+    }
+}
+
+#[test]
+fn test_metadata_scan_options_preserve_prefetch_limits_and_shard() {
+    let mut cfg = create_compaction(StorageBackend::default()).cfg;
+    cfg.prefetch_running_count = 2;
+    cfg.prefetch_buffer_count = 5;
+    cfg.shard = Some(ShardConfig::new(2, 3).unwrap());
+    cfg.collect_epoch_hints = true;
+
+    let options = cfg.metadata_scan_options();
+    assert_eq!(options.prefetch_running_count, 2);
+    assert_eq!(options.prefetch_buffer_count, 5);
+    assert_eq!(options.shard, cfg.shard);
+    // Only input collection needs to opt in to epoch hints.
+    assert!(!options.collect_epoch_hints);
+}
+
+#[tokio::test]
+async fn test_reject_zero_prefetch_before_starting() {
+    struct NeverStart;
+    impl ExecHooks for NeverStart {
+        async fn before_metadata_scan(&mut self, _: BeforeScanCtx<'_>) -> crate::Result<()> {
+            panic!("invalid prefetch counts must fail before acquiring locks");
+        }
+    }
+    let st = TmpStorage::create();
+    for (running, buffer, flag) in [
+        (0, 1, "prefetch-running-count"),
+        (1, 0, "prefetch-buffer-count"),
+    ] {
+        let mut exec = create_compaction(st.backend());
+        exec.cfg.prefetch_running_count = running;
+        exec.cfg.prefetch_buffer_count = buffer;
+        let err = exec
+            .run_with_storage_async(st.storage().clone(), NeverStart)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(flag), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn test_reject_inverted_range_before_starting() {
+    let st = TmpStorage::create();
+    let storage: Arc<dyn ExternalStorage> = st.storage().clone();
+    put_crr_checkpoint(storage.as_ref(), 40).await;
+    for until in [
+        39,
+        super::load_until_ts_from_checkpoint(storage.as_ref())
+            .await
+            .unwrap(),
+    ] {
+        let mut exec = create_compaction(st.backend());
+        exec.cfg.from_ts = 50;
+        exec.cfg.until_ts = until;
+        exec.cfg.shard = Some(ShardConfig::new(1, 2).unwrap());
+        exec.cfg.calculate_shift_ts = true;
+        let err = exec
+            .run_with_storage_async(storage.clone(), SaveMeta::default())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("--from (50)"), "{err}");
+        assert!(
+            err.to_string().contains(&format!("--until ({until})")),
+            "{err}"
+        );
+    }
+    assert!(st.load_migrations().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_collect_epoch_hints_is_opt_in() {
+    for capacity in [0, 1024 * 1024] {
+        for enabled in [false, true] {
+            let st = TmpStorage::create();
+            let files = [41, 42].map(|ts| {
+                LogFileBuilder::from_iter(
+                    KvGen::new([(1, 1, ts)].into_iter(), |_| vec![42]),
+                    |file| {
+                        file.region_start_key = Some(b"a".to_vec());
+                        file.region_end_key = Some(b"z".to_vec());
+                        file.region_epoches.push(Epoch {
+                            version: 7,
+                            conf_ver: 3,
+                        });
+                    },
+                )
+            });
+            st.build_flush("data.log", "v1/backupmeta/data.meta", files)
+                .await;
+            let mut exec = create_compaction(st.backend());
+            exec.cfg.physical_file_cache_capacity = capacity;
+            let default_prefix = exec.cfg.recommended_prefix("hints");
+            exec.cfg.collect_epoch_hints = enabled;
+            exec.out_prefix = exec.cfg.recommended_prefix("hints");
+            assert_eq!(exec.out_prefix != default_prefix, enabled);
+            exec.run_with_storage_async(st.storage().clone(), SaveMeta::default())
+                .await
+                .unwrap();
+
+            let migrations = st.load_migrations().await.unwrap();
+            let compaction = &migrations[0].1.compactions[0];
+            let comments: serde_json::Value =
+                serde_json::from_str(compaction.get_comments()).unwrap();
+            assert_eq!(comments["config"]["collect-epoch-hints"], enabled);
+            let outputs = st.load_subcompactions(&compaction.artifacts).await.unwrap();
+            assert_eq!(outputs.len(), 1);
+            assert_eq!(outputs[0].get_sst_outputs().len(), 1);
+            let hints = outputs[0].get_region_meta_hints();
+            assert_eq!(hints.len(), usize::from(enabled));
+            if enabled {
+                assert_eq!(hints[0].get_start_key(), b"a");
+                assert_eq!(hints[0].get_end_key(), b"z");
+                assert_eq!(hints[0].get_region_epoch().version, 7);
+                assert_eq!(hints[0].get_region_epoch().conf_ver, 3);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_inclusive_single_timestamp_range() {
+    let st = TmpStorage::create();
+    let files = [41, 42, 43].map(|ts| {
+        LogFileBuilder::from_iter(KvGen::new([(1, 1, ts)].into_iter(), |_| vec![42]), |_| {})
+    });
+    st.build_flush("data.log", "v1/backupmeta/data.meta", files)
+        .await;
+    let mut exec = create_compaction(st.backend());
+    exec.cfg.from_ts = 42;
+    exec.cfg.until_ts = 42;
+    exec.run_with_storage_async(st.storage().clone(), SaveMeta::default())
+        .await
+        .unwrap();
+    let migrations = st.load_migrations().await.unwrap();
+    assert_eq!(migrations.len(), 1);
+    let c = &migrations[0].1.compactions[0];
+    assert_eq!((c.input_min_ts, c.input_max_ts), (42, 42));
+}
+
+#[tokio::test]
 async fn test_load_until_ts_from_checkpoint_prefers_crr_checkpoint() {
     let st = TmpStorage::create();
     let storage = st.storage().as_ref();
@@ -506,6 +843,27 @@ async fn test_consistency_guard() {
     tokio::task::block_in_place(|| exec.run(c).unwrap());
 }
 
+#[tokio::test]
+async fn test_checkpoint_checked_before_shift_ts_scan() {
+    let st = TmpStorage::create();
+    put_checkpoint(st.storage().as_ref(), 1, 42).await;
+    // The shift-ts scan would fail to parse this filename if it ran first.
+    st.build_flush("a.log", "v1/backupmeta/bad.meta", gen_store_builders(1))
+        .await;
+    let mut exec = create_compaction(st.backend());
+    exec.cfg.until_ts = 43;
+    exec.cfg.calculate_shift_ts = true;
+    let err = exec
+        .run_with_storage_async(st.storage().clone(), StorageConsistencyGuard::default())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("greater than the checkpoint"),
+        "{err}"
+    );
+    assert!(load_locks(st.storage().as_ref()).await.is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_consistency_guard_prefers_crr_checkpoint() {
     let st = TmpStorage::create();
@@ -555,7 +913,7 @@ async fn test_locking() {
         rx.await.unwrap();
     });
 
-    let hooks = (Blocking(Some(run)), StorageConsistencyGuard::default());
+    let hooks = Nested(StorageConsistencyGuard::default(), Blocking(Some(run)));
     let hnd = tokio::task::spawn_blocking(move || exec.run(hooks));
 
     prx.await.unwrap();
@@ -587,14 +945,259 @@ async fn test_abort_unlocking() {
     }
 
     let exec = create_compaction(st.backend());
-    let hooks = (Abort, StorageConsistencyGuard::default());
+    put_checkpoint(st.storage().as_ref(), 1, u64::MAX).await;
+    let hooks = Nested(StorageConsistencyGuard::default(), Abort);
 
-    tokio::task::spawn_blocking(move || exec.run(hooks))
+    let err = tokio::task::spawn_blocking(move || exec.run(hooks))
         .await
         .unwrap()
         .unwrap_err();
+    assert!(err.to_string().contains("Journey ends here."));
     let l = load_locks(st.storage().as_ref()).await;
     assert_eq!(l.len(), 0, "it is {:?}", l);
+}
+
+#[tokio::test]
+async fn test_drain_reports_failure_before_slow_compaction() {
+    use tokio::time::{Duration, timeout};
+
+    let st = TmpStorage::create();
+    let exec = create_compaction(st.backend());
+    let failed = tokio::spawn(async { Err(ErrorKind::Other("compaction failed".into()).into()) });
+    let slow = tokio::spawn(std::future::pending());
+    let slow_id = slow.id();
+    let mut pending = vec![failed, slow];
+    let err = timeout(
+        Duration::from_secs(5),
+        exec.drain_compactions(
+            &mut pending,
+            st.storage().as_ref(),
+            &mut SaveMeta::default(),
+        ),
+    )
+    .await
+    .expect("drain waited for the slow compaction")
+    .unwrap_err();
+    assert!(err.to_string().contains("compaction failed"), "{err}");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id(), slow_id);
+    Execution::abort_and_drain(&mut pending).await;
+}
+
+#[tokio::test]
+async fn test_read_lock_covers_migration_publication() {
+    use external_storage::locking::LockExt;
+    use tokio::time::{Duration, sleep, timeout};
+
+    use crate::storage::MIGRATION_APPEND_LOCK;
+
+    let st = TmpStorage::create();
+    let storage: Arc<dyn ExternalStorage> = st.storage().clone();
+    st.build_flush(
+        "0.log",
+        "v1/backupmeta/0.meta",
+        gen_builder(&mut HashMap::new(), 0, 1),
+    )
+    .await;
+
+    // Another shard holds the append lock. SaveMeta can flush the final
+    // batch but cannot publish the migration until we release that lock.
+    let append = storage
+        .lock_for_write(MIGRATION_APPEND_LOCK, "other shard".into())
+        .await
+        .unwrap();
+    let exec = create_compaction(st.backend());
+    let artifacts = format!("{}/{}", exec.out_prefix, META_OUT_REL);
+    let hooks = Nested(
+        StorageConsistencyGuard::without_checkpoint_check(),
+        SaveMeta::default(),
+    );
+    let cancel = tokio::sync::Notify::new();
+    let run = exec.run_until(storage.clone(), hooks, cancel.notified().map(|_| "SIGTERM"));
+    let check = async {
+        while !storage
+            .iter_prefix(&artifacts)
+            .try_any(|item| futures::future::ready(item.key.ends_with(".cmeta")))
+            .await
+            .unwrap()
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(st.load_migrations().await.unwrap().is_empty());
+        // A late termination signal must not interrupt publication.
+        cancel.notify_one();
+        let err = storage
+            .lock_for_write(LOCK_PREFIX, "truncate".into())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        append.unlock(storage.as_ref()).await.unwrap();
+    };
+    timeout(Duration::from_secs(15), async {
+        let (result, ()) = tokio::join!(run, check);
+        result.unwrap();
+    })
+    .await
+    .unwrap();
+    assert_eq!(st.load_migrations().await.unwrap().len(), 1);
+    assert!(load_locks(storage.as_ref()).await.is_empty());
+    let truncate = storage
+        .lock_for_write(LOCK_PREFIX, "truncate".into())
+        .await
+        .unwrap();
+    truncate.unlock(storage.as_ref()).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_drop_during_publication_finishes_before_unlock() {
+    use tokio::time::{Duration, sleep, timeout};
+
+    use crate::storage::{MIGRATION_APPEND_LOCK, MIGRATION_PREFIX, name_of_migration};
+
+    let st = TmpStorage::create();
+    let storage: Arc<dyn ExternalStorage> = st.storage().clone();
+    // An empty migration has hash zero. Block the final rename until the
+    // caller has dropped the execution future with both locks held.
+    let target = st
+        .path()
+        .join(MIGRATION_PREFIX)
+        .join(name_of_migration(1, &Default::default()));
+    std::fs::create_dir_all(&target).unwrap();
+    let append_lock = st.path().join(format!("{MIGRATION_APPEND_LOCK}.WRIT"));
+    let hooks = Nested(
+        StorageConsistencyGuard::without_checkpoint_check(),
+        SaveMeta::default(),
+    );
+    let mut run =
+        Box::pin(create_compaction(st.backend()).run_with_storage_async(storage.clone(), hooks));
+    timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            res = &mut run => panic!("unexpected early completion: {res:?}"),
+            _ = async {
+                while !append_lock.exists() {
+                    tokio::task::yield_now().await;
+                }
+            } => (),
+        }
+        drop(run);
+        assert_eq!(load_locks(storage.as_ref()).await.len(), 1);
+        std::fs::remove_dir(&target).unwrap();
+        while !load_locks(storage.as_ref()).await.is_empty() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(target.is_file());
+        assert!(!append_lock.exists());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn test_drop_before_publication_aborts_and_unlocks() {
+    use tokio::{
+        sync::oneshot,
+        time::{Duration, timeout},
+    };
+
+    struct Wait(Option<oneshot::Sender<()>>);
+    impl ExecHooks for Wait {
+        async fn before_execution_started(&mut self, _: BeforeStartCtx<'_>) -> crate::Result<()> {
+            self.0.take().unwrap().send(()).unwrap();
+            futures::future::pending().await
+        }
+    }
+
+    let st = TmpStorage::create();
+    let storage: Arc<dyn ExternalStorage> = st.storage().clone();
+    let (started, ready) = oneshot::channel();
+    let hooks = Nested(
+        StorageConsistencyGuard::without_checkpoint_check(),
+        (Wait(Some(started)), SaveMeta::default()),
+    );
+    let mut run =
+        Box::pin(create_compaction(st.backend()).run_with_storage_async(storage.clone(), hooks));
+    timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            res = &mut run => panic!("unexpected early completion: {res:?}"),
+            res = ready => res.unwrap(),
+        }
+        drop(run);
+        while !load_locks(storage.as_ref()).await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert!(st.load_migrations().await.unwrap().is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn test_nested_abort_runs_before_unlock() {
+    struct FinishAfterYield(Arc<std::sync::atomic::AtomicBool>);
+    impl ExecHooks for FinishAfterYield {
+        async fn after_execution_finished(&mut self, cx: AfterFinishCtx<'_>) -> crate::Result<()> {
+            tokio::task::yield_now().await;
+            assert_eq!(load_locks(cx.storage.as_ref()).await.len(), 1);
+            self.0.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    struct FailFinish;
+    impl ExecHooks for FailFinish {
+        async fn before_metadata_scan(&mut self, cx: BeforeScanCtx<'_>) -> crate::Result<()> {
+            assert_eq!(load_locks(cx.storage).await.len(), 1);
+            Ok(())
+        }
+        async fn after_execution_finished(&mut self, cx: AfterFinishCtx<'_>) -> crate::Result<()> {
+            assert_eq!(load_locks(cx.storage.as_ref()).await.len(), 1);
+            Err(ErrorKind::Other("publication failed".into()).into())
+        }
+        async fn on_aborted(&mut self, cx: AbortedCtx<'_>) {
+            assert_eq!(load_locks(cx.storage).await.len(), 1);
+        }
+    }
+    let st = TmpStorage::create();
+    let storage: Arc<dyn ExternalStorage> = st.storage().clone();
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hooks = Nested(
+        Some(StorageConsistencyGuard::without_checkpoint_check()),
+        (FailFinish, FinishAfterYield(finished.clone())),
+    );
+    let err = create_compaction(st.backend())
+        .run_with_storage_async(storage.clone(), hooks)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("publication failed"));
+    assert!(finished.load(Ordering::SeqCst));
+    assert!(load_locks(storage.as_ref()).await.is_empty());
+}
+
+#[tokio::test]
+async fn test_cancel_before_publication_releases_lock() {
+    struct Cancel(Arc<tokio::sync::Notify>);
+    impl ExecHooks for Cancel {
+        async fn before_execution_started(&mut self, cx: BeforeStartCtx<'_>) -> crate::Result<()> {
+            assert_eq!(load_locks(cx.storage).await.len(), 1);
+            self.0.notify_one();
+            futures::future::pending().await
+        }
+        async fn after_execution_finished(&mut self, _: AfterFinishCtx<'_>) -> crate::Result<()> {
+            panic!("cancelled execution must not publish");
+        }
+    }
+    let st = TmpStorage::create();
+    let storage: Arc<dyn ExternalStorage> = st.storage().clone();
+    let cancel = Arc::new(tokio::sync::Notify::new());
+    let hooks = Nested(
+        StorageConsistencyGuard::without_checkpoint_check(),
+        Cancel(cancel.clone()),
+    );
+    let err = create_compaction(st.backend())
+        .run_until(storage.clone(), hooks, cancel.notified().map(|_| "Ctrl-C"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Ctrl-C"));
+    assert!(load_locks(storage.as_ref()).await.is_empty());
 }
 
 #[tokio::test]
@@ -662,6 +1265,139 @@ async fn test_comments_record_execution_config_for_coverage() {
 }
 
 #[tokio::test]
+async fn test_rerun_ignores_sibling_directories() {
+    let st = TmpStorage::create();
+    populate_stores(&st, 1..=1).await;
+    let run = |prefix: &str| {
+        let mut exec = create_compaction(st.backend());
+        exec.out_prefix = prefix.to_owned();
+        exec.run_with_storage_async(
+            st.storage().clone(),
+            (Checkpoint::default(), SaveMeta::default()),
+        )
+    };
+    run("test-output").await.unwrap();
+    for dir in ["v1/migrations", "test-output/metas"] {
+        std::fs::rename(st.path().join(dir), st.path().join(format!("{dir}-old"))).unwrap();
+    }
+
+    run("test-output/").await.unwrap();
+    assert!(st.path().join("v1/migrations").is_dir());
+    let migrations = st.load_migrations().await.unwrap();
+    assert_eq!(migrations.len(), 1);
+    assert_eq!(migrations[0].0, 1);
+    let compaction = &migrations[0].1.compactions[0];
+    assert_eq!(compaction.get_artifacts(), "test-output/metas");
+    assert_eq!(compaction.get_generated_files(), "test-output/outputs");
+    assert!(st.path().join(compaction.get_artifacts()).is_dir());
+    assert_eq!(
+        st.load_subcompactions(compaction.get_artifacts())
+            .await
+            .unwrap()
+            .len(),
+        4
+    );
+}
+
+#[tokio::test]
+async fn test_rerun_skips_empty_migration_only_for_committed_output() {
+    for shard in [None, Some(ShardConfig::new(1, 2).unwrap())] {
+        let st = TmpStorage::create();
+        populate_stores(&st, 1..=6).await;
+        run_exec(st.backend(), shard, "original").await;
+        let committed = st.load_migrations().await.unwrap();
+        assert_eq!(committed.len(), 1);
+        assert!(!committed[0].1.edit_meta.is_empty());
+
+        run_exec(st.backend(), shard, "original").await;
+        assert_eq!(st.load_migrations().await.unwrap(), committed);
+
+        // A different output still needs its own coverage record.
+        run_exec(st.backend(), shard, "other").await;
+        assert_eq!(st.load_migrations().await.unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn test_migration_stats_include_filtered_files_at_end_of_scan() {
+    for capacity in [0, 1024 * 1024] {
+        for (until_ts, filtered, emitted) in [(40, 3, 0), (42, 1, 1)] {
+            let st = TmpStorage::create();
+            let file = |ts| {
+                LogFileBuilder::from_iter(
+                    KvGen::new([(1, 1, ts)].into_iter(), |_| vec![42]),
+                    |_| {},
+                )
+            };
+            let mut meta = crate::test_util::save_many_logs_files(
+                "data",
+                [vec![file(41), file(42)], vec![file(43)]],
+                st.storage().as_ref(),
+            )
+            .await
+            .unwrap();
+            // The second input pushes the first group over the threshold
+            // before the collector reads the filtered tail.
+            // Skip execution so the synthetic size is only used for scheduling.
+            meta.file_groups[0].data_files_info[0].length = (128 << 20) - 1;
+            let bytes = meta.write_to_bytes().unwrap();
+            st.storage()
+                .write(
+                    "v1/backupmeta/data.meta",
+                    futures::io::Cursor::new(&bytes).into(),
+                    bytes.len() as u64,
+                )
+                .await
+                .unwrap();
+
+            let mut exec = create_compaction(st.backend());
+            exec.cfg.until_ts = until_ts;
+            exec.cfg.physical_file_cache_capacity = capacity;
+            let hooks = (SkipSmallCompaction::new(u64::MAX), SaveMeta::default());
+            exec.run_with_storage_async(st.storage().clone(), hooks)
+                .await
+                .unwrap();
+
+            let migs = st.load_migrations().await.unwrap();
+            let stats: serde_json::Value =
+                serde_json::from_str(migs[0].1.compactions[0].get_comments()).unwrap();
+            assert_eq!(stats["load-meta-stat"]["meta-files-in"], 1);
+            assert_eq!(stats["load-meta-stat"]["logical-data-files-in"], 3);
+            let collect = &stats["collect-subcompactions-stat"];
+            assert_eq!(collect["files-filtered-out"], filtered);
+            assert_eq!(collect["compactions-out"], emitted);
+            assert_eq!(collect["files-in"], 3 - filtered);
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_empty_unsharded_interval_records_coverage() {
+    let st = TmpStorage::create();
+    let mut exec = create_compaction(st.backend());
+    exec.cfg.from_ts = 20;
+    exec.cfg.until_ts = 40;
+    exec.cfg.calculate_shift_ts = true;
+    exec.run_with_storage_async(st.storage().clone(), SaveMeta::default())
+        .await
+        .unwrap();
+
+    let migs = st.load_migrations().await.unwrap();
+    assert_eq!(migs.len(), 1);
+    let mig = &migs[0].1;
+    assert!(mig.edit_meta.is_empty());
+    assert_eq!(mig.compactions.len(), 1);
+    let comments: serde_json::Value =
+        serde_json::from_str(mig.compactions[0].get_comments()).unwrap();
+    let config = &comments["config"];
+    assert_eq!(config["from-ts"], 20);
+    assert_eq!(config["until-ts"], 40);
+    assert_eq!(config["cal-shift-ts"], true);
+    assert_eq!(config["minimal-compaction-size"], 0);
+    assert!(config["shard"].is_null());
+}
+
+#[tokio::test]
 async fn test_empty_execution_still_writes_migration_with_comments() {
     let st = TmpStorage::create();
     let mut exec = create_compaction(st.backend());
@@ -722,7 +1458,7 @@ async fn test_empty_migration_does_not_scan_backup_metadata() {
             async_rt: &handle,
             this: &exec,
             meta_count: 1,
-            storage: storage.as_ref(),
+            storage: &storage,
         })
         .await
         .unwrap();
@@ -731,6 +1467,8 @@ async fn test_empty_migration_does_not_scan_backup_metadata() {
             async_rt: &handle,
             this: &exec,
             storage: &storage,
+            load_stat_diff: &Default::default(),
+            collect_compaction_stat_diff: &Default::default(),
         })
         .await
         .unwrap();
@@ -785,6 +1523,45 @@ async fn test_sharding_rejects_path_and_metadata_store_id_mismatch() {
             .to_string()
             .contains("backup metadata store id mismatch")
     );
+}
+
+#[tokio::test]
+async fn test_both_metadata_scans_use_inclusive_shifted_window() {
+    use engine_traits::{CF_DEFAULT, CF_WRITE};
+
+    let st = TmpStorage::create();
+    let path = |ts: u64| {
+        format!(
+            "v1/backupmeta/{ts:016X}0000000000000001-d0000000000000028l{ts:016X}u{ts:016X}.meta"
+        )
+    };
+    // Either scan would fail if it tried to read these out-of-range objects.
+    for ts in [39, 61] {
+        st.storage()
+            .write(&path(ts), futures::io::Cursor::new(vec![0xff]).into(), 1)
+            .await
+            .unwrap();
+    }
+    // The write at the upper bound pulls the default CF lower bound back to 40.
+    for (ts, cf) in [(40, CF_DEFAULT), (60, CF_WRITE)] {
+        let mut file = LogFileBuilder::new(|file| file.cf = cf);
+        file.add_encoded(&crate::test_util::sow((1, 1, ts)), b"value");
+        st.build_flush(&format!("{ts}.log"), &path(ts), [file])
+            .await;
+    }
+    let mut exec = create_compaction(st.backend());
+    exec.cfg.from_ts = 50;
+    exec.cfg.until_ts = 60;
+    exec.cfg.calculate_shift_ts = true;
+    exec.run_with_storage_async(st.storage().clone(), SaveMeta::default())
+        .await
+        .unwrap();
+    let migrations = st.load_migrations().await.unwrap();
+    let edits = meta_edits_by_path(&migrations[0].1);
+    assert_eq!(edits.len(), 2);
+    for ts in [40, 60] {
+        assert!(edits[&path(ts)].destruct_self);
+    }
 }
 
 #[tokio::test]

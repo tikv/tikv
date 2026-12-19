@@ -69,6 +69,9 @@ tikv = { workspace = true }
 tikv_util = { workspace = true }
 tokio = { version = "1.5", features = ["rt-multi-thread", "time"] }
 toml = "0.5"
+tracing = { workspace = true }
+tracing-active-tree = { workspace = true }
+tracing-subscriber = { version = "0.3.20", default-features = false, features = ["registry"] }
 txn_types = { workspace = true }
 
 [build-dependencies]

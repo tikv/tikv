@@ -7552,6 +7552,9 @@ dependencies = [
  "time 0.1.43",
  "tokio",
  "toml",
+ "tracing",
+ "tracing-active-tree",
+ "tracing-subscriber",
  "txn_types",
 ]
 

@@ -28,6 +28,13 @@ impl std::fmt::Display for CId {
 }
 
 #[derive(Clone, Copy)]
+pub struct BeforeScanCtx<'a> {
+    /// The calculated shift timestamp is not available until the scan finishes.
+    pub this: &'a Execution,
+    pub storage: &'a dyn ExternalStorage,
+}
+
+#[derive(Clone, Copy)]
 pub struct BeforeStartCtx<'a> {
     /// The asynchronous runtime that we are about to use.
     pub async_rt: &'a Handle,
@@ -35,8 +42,8 @@ pub struct BeforeStartCtx<'a> {
     pub this: &'a Execution,
     /// Number of metadata objects found under the backup metadata prefix.
     pub meta_count: u64,
-    /// The source external storage of this compaction.
-    pub storage: &'a dyn ExternalStorage,
+    /// Shared storage for the scan and background checkpoint uploads.
+    pub storage: &'a Arc<dyn ExternalStorage>,
 }
 
 #[derive(Clone, Copy)]
@@ -49,6 +56,11 @@ pub struct AfterFinishCtx<'a> {
     ///
     /// For now, it is always the same as the source storage.
     pub storage: &'a Arc<dyn ExternalStorage>,
+    /// Metadata loaded since the last subcompaction start, or the entire scan
+    /// if no subcompaction was emitted.
+    pub load_stat_diff: &'a LoadMetaStatistic,
+    /// Collection statistics for the same interval as `load_stat_diff`.
+    pub collect_compaction_stat_diff: &'a CollectSubcompactionStatistic,
 }
 
 #[derive(Clone, Copy)]
@@ -111,6 +123,12 @@ pub struct AbortedCtx<'a> {
 #[allow(async_fn_in_trait)]
 #[allow(clippy::unused_async)]
 pub trait ExecHooks: 'static {
+    /// Acquire resources needed across the initial metadata scan and
+    /// publication.
+    async fn before_metadata_scan(&mut self, _cx: BeforeScanCtx<'_>) -> Result<()> {
+        Ok(())
+    }
+
     /// This hook will be called when a subcompaction is about to start.
     fn before_a_subcompaction_start(&mut self, _cid: CId, _c: SubcompactionStartCtx<'_>) {}
     /// This hook will be called when a subcompaction has been finished.
@@ -127,9 +145,8 @@ pub trait ExecHooks: 'static {
         Ok(())
     }
 
-    /// This hook will be called before all works begin.
-    /// In this time, the asynchronous runtime and external storage have been
-    /// created.
+    /// Called after the initial metadata scan, before scheduling
+    /// subcompactions.
     ///
     /// If an error was returned, the execution will be aborted.
     async fn before_execution_started(&mut self, _cx: BeforeStartCtx<'_>) -> Result<()> {
@@ -142,14 +159,71 @@ pub trait ExecHooks: 'static {
         Ok(())
     }
 
-    /// This hook will be called once the compaction failed due to some reason.
+    /// Called on any failure, including partial initialization and finish
+    /// errors. Release only resources that are still held.
     async fn on_aborted(&mut self, _cx: AbortedCtx<'_>) {}
 
     /// This hook will be called once a subcompaction is skipped.
     async fn on_subcompaction_skipped(&mut self, _cx: SubcompactionSkippedCtx<'_>) {}
 }
 
+/// Enter the outer hook first and leave it last. In particular, the outer
+/// hook can hold a lock while the inner hook publishes a migration. If an
+/// inner callback fails, Execution calls on_aborted for both hooks.
+pub struct Nested<Outer, Inner>(pub Outer, pub Inner);
+
+impl<Outer: ExecHooks, Inner: ExecHooks> ExecHooks for Nested<Outer, Inner> {
+    async fn before_metadata_scan(&mut self, cx: BeforeScanCtx<'_>) -> Result<()> {
+        self.0.before_metadata_scan(cx).await?;
+        self.1.before_metadata_scan(cx).await
+    }
+
+    async fn before_execution_started(&mut self, cx: BeforeStartCtx<'_>) -> Result<()> {
+        self.0.before_execution_started(cx).await?;
+        self.1.before_execution_started(cx).await
+    }
+
+    fn before_a_subcompaction_start(&mut self, cid: CId, cx: SubcompactionStartCtx<'_>) {
+        self.0.before_a_subcompaction_start(cid, cx);
+        self.1.before_a_subcompaction_start(cid, cx);
+    }
+
+    async fn after_a_subcompaction_end(
+        &mut self,
+        cid: CId,
+        cx: SubcompactionFinishCtx<'_>,
+    ) -> Result<()> {
+        self.1.after_a_subcompaction_end(cid, cx).await?;
+        self.0.after_a_subcompaction_end(cid, cx).await
+    }
+
+    async fn after_execution_finished(&mut self, cx: AfterFinishCtx<'_>) -> Result<()> {
+        self.1.after_execution_finished(cx).await?;
+        self.0.after_execution_finished(cx).await
+    }
+
+    async fn on_aborted(&mut self, cx: AbortedCtx<'_>) {
+        self.1.on_aborted(cx).await;
+        self.0.on_aborted(cx).await;
+    }
+
+    async fn on_subcompaction_skipped(&mut self, cx: SubcompactionSkippedCtx<'_>) {
+        self.1.on_subcompaction_skipped(cx).await;
+        self.0.on_subcompaction_skipped(cx).await;
+    }
+}
+
 impl<T: ExecHooks, U: ExecHooks> ExecHooks for (T, U) {
+    async fn before_metadata_scan(&mut self, cx: BeforeScanCtx<'_>) -> Result<()> {
+        // Let both acquisitions finish so on_aborted can release their resources.
+        let (left, right) = futures::future::join(
+            self.0.before_metadata_scan(cx),
+            self.1.before_metadata_scan(cx),
+        )
+        .await;
+        left.and(right)
+    }
+
     fn before_a_subcompaction_start(&mut self, cid: CId, c: SubcompactionStartCtx<'_>) {
         self.0.before_a_subcompaction_start(cid, c);
         self.1.before_a_subcompaction_start(cid, c);
@@ -178,12 +252,14 @@ impl<T: ExecHooks, U: ExecHooks> ExecHooks for (T, U) {
     }
 
     async fn after_execution_finished(&mut self, cx: AfterFinishCtx<'_>) -> Result<()> {
-        futures::future::try_join(
+        // A sibling error must not detach an in-flight migration and let an
+        // outer consistency guard release its read lock before publication.
+        let (left, right) = futures::future::join(
             self.0.after_execution_finished(cx),
             self.1.after_execution_finished(cx),
         )
-        .await?;
-        Ok(())
+        .await;
+        left.and(right)
     }
 
     async fn on_aborted(&mut self, cx: AbortedCtx<'_>) {
@@ -200,6 +276,13 @@ impl<T: ExecHooks, U: ExecHooks> ExecHooks for (T, U) {
 }
 
 impl<T: ExecHooks> ExecHooks for Option<T> {
+    async fn before_metadata_scan(&mut self, cx: BeforeScanCtx<'_>) -> Result<()> {
+        if let Some(h) = self {
+            h.before_metadata_scan(cx).await?;
+        }
+        Ok(())
+    }
+
     fn before_a_subcompaction_start(&mut self, cid: CId, c: SubcompactionStartCtx<'_>) {
         if let Some(h) = self {
             h.before_a_subcompaction_start(cid, c);

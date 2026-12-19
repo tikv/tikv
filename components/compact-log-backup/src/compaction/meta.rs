@@ -1,7 +1,6 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 use std::{collections::HashMap, sync::Arc};
 
-use bytes::Bytes;
 use external_storage::ExternalStorage;
 use futures::stream::TryStreamExt;
 use kvproto::brpb::{self, DeleteSpansOfFile};
@@ -12,11 +11,9 @@ use super::{
     collector::CollectSubcompactionConfig,
 };
 use crate::{
-    ShardConfig,
-    errors::Result,
+    errors::{ErrorKind, Result},
     storage::{
-        LoadFromExt, LogFile, LogFileId, MetaFile, MigrationStorageWrapper, PhysicalLogFile,
-        StreamMetaStorage,
+        LoadFromExt, LogFile, LogFileId, MetaFile, MigrationStorageWrapper, StreamMetaStorage,
     },
 };
 
@@ -58,7 +55,7 @@ impl Subcompaction {
         let mut crc64_xor = 0;
         for input in &self.inputs {
             let mut crc = crc64fast::Digest::new();
-            crc.write(input.id.name.as_bytes());
+            crc.write(input.id.physical.name.as_bytes());
             crc.write(&input.id.offset.to_le_bytes());
             crc.write(&input.id.length.to_le_bytes());
             crc64_xor ^= crc.sum64();
@@ -100,9 +97,9 @@ impl Subcompaction {
         let mut res = HashMap::<&str, brpb::SpansOfFile>::new();
 
         for input in &self.inputs {
-            let spans = res.entry(&input.id.name).or_insert_with(|| {
+            let spans = res.entry(&input.id.physical.name).or_insert_with(|| {
                 let mut s = brpb::SpansOfFile::new();
-                s.set_path(input.id.name.to_string());
+                s.set_path(input.id.physical.name.to_string());
                 s
             });
             spans.mut_spans().push(input.id.span());
@@ -111,15 +108,17 @@ impl Subcompaction {
         res.into_values().collect()
     }
 
+    #[cfg(test)]
     pub fn singleton(c: LogFile) -> Self {
         Self::of_many([c])
     }
 
+    #[cfg(test)]
     pub fn of_many(items: impl IntoIterator<Item = LogFile>) -> Self {
         let mut it = items.into_iter();
         let initial_file = it.next().expect("of_many: empty iterator");
-        let mut c = UnformedSubcompaction::by_file(&initial_file);
         let key = SubcompactionCollectKey::by_file(&initial_file);
+        let mut c = UnformedSubcompaction::by_file(initial_file);
         for item in it {
             assert_eq!(key, SubcompactionCollectKey::by_file(&item));
             c.add_file(item);
@@ -160,14 +159,6 @@ impl SortByOffset {
         }
     }
 
-    fn offset(&self) -> u64 {
-        self.offset
-    }
-
-    fn length(&self) -> u64 {
-        self.length
-    }
-
     fn span(&self) -> brpb::Span {
         let mut span = brpb::Span::default();
         span.set_offset(self.offset);
@@ -176,12 +167,82 @@ impl SortByOffset {
     }
 }
 
-/// Collecting metadata of subcomapctions.
-///
-/// Finally, it calculates which files can be deleted.
+#[derive(Debug)]
+enum FileCoverage {
+    Partial {
+        size: u64,
+        spans: Vec<SortByOffset>,
+        bytes: u64,
+    },
+    Full {
+        size: u64,
+    },
+    // Checkpoint hits use an infallible hook. Report errors before publishing.
+    Invalid(String),
+}
+
+impl FileCoverage {
+    fn check_size(&self, name: &str, actual: u64) -> std::result::Result<(), String> {
+        match self {
+            Self::Invalid(err) => Err(err.clone()),
+            Self::Partial { size, .. } | Self::Full { size } if *size != actual => Err(format!(
+                "physical file {name} changed length from {size} to {actual}"
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    fn add(&mut self, id: &LogFileId) {
+        let size = id.physical.size;
+        if let Err(err) = self.check_size(&id.physical.name, size) {
+            *self = Self::Invalid(err);
+            return;
+        }
+        if id
+            .offset
+            .checked_add(id.length)
+            .is_none_or(|end| end > size)
+        {
+            *self = Self::Invalid(format!(
+                "span {}+{} exceeds physical file {} of length {}",
+                id.offset, id.length, id.physical.name, size
+            ));
+            return;
+        }
+        if let Self::Partial { spans, bytes, .. } = self {
+            spans.push(SortByOffset::new(id));
+            let previous = *bytes;
+            *bytes = bytes.saturating_add(id.length);
+            if previous < size && *bytes >= size {
+                self.normalize();
+            }
+        }
+    }
+
+    fn normalize(&mut self) {
+        let Self::Partial { spans, bytes, size } = self else {
+            return;
+        };
+        // A byte count only triggers verification. Replayed spans and overlaps
+        // must never turn a gap into a whole-file deletion.
+        spans.sort_unstable();
+        spans.dedup();
+        *bytes = 0;
+        let mut contiguous = true;
+        for span in spans.iter() {
+            contiguous &= span.offset == *bytes;
+            *bytes = bytes.saturating_add(span.length);
+        }
+        if contiguous && *bytes == *size {
+            *self = Self::Full { size: *size };
+        }
+    }
+}
+
+/// Collects completed inputs to determine which log files can be deleted.
 #[derive(Debug)]
 pub struct CompactionRunInfoBuilder {
-    files: HashMap<Bytes, Vec<SortByOffset>>,
+    files: HashMap<Chars, FileCoverage>,
     compaction: brpb::LogFileCompaction,
 }
 
@@ -256,14 +317,14 @@ impl CompactionRunInfoBuilder {
 
     pub fn add_origin_subcompaction(&mut self, c: &Subcompaction) {
         for file in &c.inputs {
-            if let Some(spans) = self.files.get_mut(file.id.name.as_bytes()) {
-                spans.push(SortByOffset::new(&file.id));
-            } else {
-                let mut spans = Vec::with_capacity(16);
-                spans.push(SortByOffset::new(&file.id));
-                self.files
-                    .insert(Bytes::copy_from_slice(file.id.name.as_bytes()), spans);
-            }
+            self.files
+                .entry(file.id.physical.name.clone())
+                .or_insert_with(|| FileCoverage::Partial {
+                    size: file.id.physical.size,
+                    spans: Vec::with_capacity(16),
+                    bytes: 0,
+                })
+                .add(&file.id);
         }
         self.compaction.artifacts_hash ^= c.crc64();
         self.compaction.input_min_ts = self.compaction.input_min_ts.min(c.input_min_ts);
@@ -280,11 +341,11 @@ impl CompactionRunInfoBuilder {
 
     pub async fn write_migration(
         &mut self,
-        s: Arc<dyn ExternalStorage>,
-        shard: Option<ShardConfig>,
+        s: &Arc<dyn ExternalStorage>,
+        ext: LoadFromExt<'_>,
     ) -> Result<()> {
         self.normalize_spans();
-        let migration = self.migration_of(self.find_expiring_files(s.clone(), shard).await?);
+        let migration = self.migration_of(self.find_expiring_files(s, ext).await?);
         let wrapped_storage = MigrationStorageWrapper::new(s.as_ref());
         wrapped_storage.write(migration.into()).await?;
         Ok(())
@@ -318,16 +379,14 @@ impl CompactionRunInfoBuilder {
 
     async fn find_expiring_files(
         &self,
-        s: Arc<dyn ExternalStorage>,
-        shard: Option<ShardConfig>,
+        s: &Arc<dyn ExternalStorage>,
+        ext: LoadFromExt<'_>,
     ) -> Result<Vec<ExpiringFilesOfMeta>> {
-        let mut ext = LoadFromExt::default();
-        ext.shard = shard;
-        let mut storage = StreamMetaStorage::load_from_ext(&s, ext).await?;
+        let mut storage = StreamMetaStorage::load_from_ext(s, ext).await?;
 
         let mut result = vec![];
         while let Some(item) = storage.try_next().await? {
-            let exp = self.expiring(&item);
+            let exp = self.expiring(&item)?;
             if !exp.is_empty() {
                 result.push(exp);
             }
@@ -335,68 +394,43 @@ impl CompactionRunInfoBuilder {
         Ok(result)
     }
 
-    fn full_covers(&self, file: &PhysicalLogFile) -> bool {
-        match self.files.get(file.name.as_bytes()) {
-            None => false,
-            Some(spans) => {
-                let mut cur_offset = 0;
-                for span in spans {
-                    if span.offset() != cur_offset {
-                        return false;
-                    }
-                    cur_offset += span.length()
-                }
-                assert!(
-                    cur_offset <= file.size,
-                    "{},{},{:?}",
-                    cur_offset,
-                    file.size,
-                    spans
-                );
-                cur_offset == file.size
-            }
-        }
-    }
-
     fn normalize_spans(&mut self) {
-        for spans in self.files.values_mut() {
-            spans.sort_unstable();
-            spans.dedup();
+        for coverage in self.files.values_mut() {
+            coverage.normalize();
         }
     }
 
-    fn expiring(&self, file: &MetaFile) -> ExpiringFilesOfMeta {
+    fn expiring(&self, file: &MetaFile) -> Result<ExpiringFilesOfMeta> {
         let mut result = ExpiringFilesOfMeta::of(&file.name);
         let mut all_full_covers = true;
         let mut all_data_files_compacted = true;
         for p in &file.physical_files {
-            let full_covers = self.full_covers(p);
-            if full_covers {
-                result.logs.push(p.name.clone());
-            } else {
-                if let Some(vs) = self.files.get(p.name.as_bytes()) {
+            if let Some(coverage) = self.files.get(&p.name) {
+                coverage
+                    .check_size(&p.name, p.size)
+                    .map_err(ErrorKind::Other)?;
+                if matches!(coverage, FileCoverage::Full { .. }) {
+                    result.logs.push(p.name.clone());
+                    continue;
+                }
+                if let FileCoverage::Partial { spans, .. } = coverage {
                     let segs = result
                         .spans_of_file
                         .entry(p.name.clone())
                         .or_insert_with(|| (vec![], p.size));
-                    for f in vs {
-                        segs.0.push(f.span());
-                    }
+                    segs.0.extend(spans.iter().map(SortByOffset::span));
                 }
-                all_full_covers = false;
-
-                // Meta KV files and data KV files belong to different physical files.
-                // Therefore, only if this physical file contains no `is_meta` entries
-                // should `all_data_files_full_covers` be set to false.
-                if p.files.iter().any(|f| !f.is_meta) {
-                    all_data_files_compacted = false;
-                }
+            }
+            all_full_covers = false;
+            // Meta KV files and data KV files belong to different physical files.
+            if p.files.iter().any(|f| !f.is_meta) {
+                all_data_files_compacted = false;
             }
         }
         result.destruct_self = all_full_covers;
         result.all_data_files_compacted = all_data_files_compacted;
 
-        result
+        Ok(result)
     }
 }
 
@@ -426,8 +460,80 @@ mod test {
     impl CompactionRunInfoBuilder {
         async fn mig(&mut self, s: Arc<dyn ExternalStorage>) -> crate::Result<brpb::Migration> {
             self.normalize_spans();
-            Ok(self.migration_of(self.find_expiring_files(s, None).await?))
+            Ok(self.migration_of(self.find_expiring_files(&s, Default::default()).await?))
         }
+    }
+
+    fn test_meta(size: u64, spans: &[(u64, u64)]) -> super::MetaFile {
+        let mut meta = brpb::Metadata::default();
+        let group = meta.mut_file_groups().push_default();
+        group.set_path("data.log".into());
+        group.set_length(size);
+        for &(offset, length) in spans {
+            let info = group.mut_data_files_info().push_default();
+            info.set_cf("write".into());
+            info.set_range_offset(offset);
+            info.set_range_length(length);
+        }
+        meta.into()
+    }
+
+    #[test]
+    fn test_overflowing_span_after_gap_is_rejected() {
+        let meta = test_meta(u64::MAX, &[(u64::MAX, 1)]);
+        let mut builder = CompactionRunInfoBuilder::default();
+        builder.add_origin_subcompaction(&Subcompaction::singleton(
+            meta.physical_files[0].files[0].clone(),
+        ));
+        let err = builder.expiring(&meta).err().unwrap();
+        assert!(err.to_string().contains("data.log"), "{err}");
+    }
+
+    #[test]
+    fn test_release_completed_spans_before_migration() {
+        let mut meta = test_meta(12, &[(0, 4), (4, 4), (8, 4)]);
+        let file = &meta.physical_files[0];
+        let mut builder = CompactionRunInfoBuilder::default();
+        let input = |i: usize| Subcompaction::singleton(file.files[i].clone());
+
+        // Out-of-order completions and a replay reach 12 bytes with a gap.
+        for i in [2, 0, 2] {
+            builder.add_origin_subcompaction(&input(i));
+        }
+        let partial = builder.expiring(&meta).unwrap();
+        assert!(!partial.destruct_self && !partial.all_data_files_compacted);
+        assert_eq!(partial.to_delete().count(), 0);
+        let spans = partial.spans().next().unwrap();
+        assert_eq!(spans.spans.len(), 2);
+        assert_eq!(spans.spans[0].offset, 0);
+        assert_eq!(spans.spans[1].offset, 8);
+
+        builder.add_origin_subcompaction(&input(1));
+        assert!(matches!(
+            builder.files[&file.name],
+            super::FileCoverage::Full { size: 12 }
+        ));
+        builder.add_origin_subcompaction(&input(0));
+        let full = builder.expiring(&meta).unwrap();
+        assert!(full.destruct_self && full.all_data_files_compacted);
+        assert_eq!(full.to_delete().collect::<Vec<_>>(), ["data.log"]);
+        assert_eq!(full.spans().count(), 0);
+
+        meta.physical_files[0].size += 1;
+        assert!(builder.expiring(&meta).is_err());
+    }
+
+    #[test]
+    fn test_overlap_cannot_cover_a_gap() {
+        let meta = test_meta(12, &[(0, 6), (4, 6)]);
+        let mut builder = CompactionRunInfoBuilder::default();
+        builder.add_origin_subcompaction(&Subcompaction::of_many(
+            meta.physical_files[0].files.iter().cloned(),
+        ));
+        builder.normalize_spans();
+        let partial = builder.expiring(&meta).unwrap();
+        assert_eq!(partial.to_delete().count(), 0);
+        assert_eq!(partial.spans().next().unwrap().spans.len(), 2);
     }
 
     #[tokio::test]

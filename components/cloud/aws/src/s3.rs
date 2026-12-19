@@ -12,7 +12,11 @@ use aws_credential_types::{Credentials, provider::ProvideCredentials};
 use aws_sdk_s3::{
     Client,
     config::{HttpClient, StalledStreamProtectionConfig},
-    operation::get_object::GetObjectError,
+    error::DisplayErrorContext,
+    operation::{
+        get_object::GetObjectError,
+        list_objects_v2::{ListObjectsV2Error, ListObjectsV2Output},
+    },
     types::{CompletedMultipartUpload, CompletedPart},
 };
 use bytes::Bytes;
@@ -35,8 +39,9 @@ pub use kvproto::brpb::S3 as InputConfig;
 use thiserror::Error;
 use tikv_util::{
     debug,
-    stream::{RetryError, error_stream},
+    stream::{RetryError, RetryExt, error_stream, retry_ext},
     time::Instant,
+    warn,
 };
 use tokio::time::{sleep, timeout};
 use tokio_util::io::ReaderStream;
@@ -809,6 +814,76 @@ impl DeletableStorage for S3Storage {
     }
 }
 
+#[derive(Debug, Error)]
+enum ListPageError {
+    #[error("invalid ListObjectsV2 page: {0}")]
+    Invalid(String),
+    #[error("ListObjectsV2 failed: {}", DisplayErrorContext(.0))]
+    Sdk(Box<SdkError<ListObjectsV2Error>>),
+}
+
+impl RetryError for ListPageError {
+    fn is_retryable(&self) -> bool {
+        match self {
+            Self::Invalid(_) => true,
+            Self::Sdk(err) => {
+                // The SDK can report malformed XML on HTTP 200 and SlowDown as
+                // a service error after exhausting its own retries.
+                util::is_retryable(err)
+                    || err.raw_response().is_some_and(|response| {
+                        let status = response.status();
+                        status.is_success()
+                            || status.is_server_error()
+                            || matches!(status.as_u16(), 408 | 429)
+                    })
+            }
+        }
+    }
+}
+
+impl S3Storage {
+    // Validate the whole page before yielding any keys so a retry cannot
+    // duplicate the successfully parsed part of an incomplete response.
+    fn parse_list_page(
+        &self,
+        page: ListObjectsV2Output,
+        token: Option<&str>,
+    ) -> Result<(Vec<BlobObject>, Option<String>), ListPageError> {
+        // This request has no delimiter, so KeyCount counts only Contents.
+        let count = page.contents().len();
+        if page.key_count() != Some(count as i32) {
+            return Err(ListPageError::Invalid(format!(
+                "KeyCount {:?} does not match {count} objects",
+                page.key_count()
+            )));
+        }
+        match (page.is_truncated(), page.next_continuation_token()) {
+            (Some(false), None) => {}
+            (Some(true), Some(next)) if !next.is_empty() && Some(next) != token => {}
+            _ => {
+                return Err(ListPageError::Invalid(
+                    "inconsistent IsTruncated or missing, empty or repeated continuation token"
+                        .into(),
+                ));
+            }
+        }
+        let objects =
+            page.contents
+                .unwrap_or_default()
+                .into_iter()
+                .map(|object| {
+                    let key = object.key.filter(|key| !key.is_empty()).ok_or_else(|| {
+                        ListPageError::Invalid("missing or empty object key".into())
+                    })?;
+                    Ok(BlobObject {
+                        key: self.strip_prefix_if_needed(key),
+                    })
+                })
+                .collect::<Result<_, ListPageError>>()?;
+        Ok((objects, page.next_continuation_token))
+    }
+}
+
 impl IterableStorage for S3Storage {
     fn iter_prefix(
         &self,
@@ -819,37 +894,41 @@ impl IterableStorage for S3Storage {
             .list_objects_v2()
             .bucket(self.config.bucket.bucket.to_string())
             .prefix(self.maybe_prefix_key(prefix));
-        let mut page_stream = builder.into_paginator().send();
-        let stream = futures::stream::poll_fn(move |cx| page_stream.poll_next(cx));
 
-        stream
-            .map_ok(|page| {
-                page.contents
-                    .map(|cs| {
-                        futures::stream::iter(cs.into_iter().map(|v| {
-                            Ok(BlobObject {
-                                key: v.key.map(|k| self.strip_prefix_if_needed(k)).ok_or_else(
-                                    || {
-                                        io::Error::new(
-                                            io::ErrorKind::InvalidData,
-                                            "object key is empty",
-                                        )
-                                    },
-                                )?,
-                            })
-                        }))
-                        .left_stream()
-                    })
-                    .unwrap_or_else(|| futures::stream::empty().right_stream())
-            })
-            .map_err(|err| {
-                io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("sdk encounters an unexpected error: {:?}", err),
-                )
-            })
-            .try_flatten()
-            .boxed_local()
+        futures::stream::try_unfold(Some(builder), move |request| async move {
+            let Some(request) = request else {
+                return Ok::<_, io::Error>(None);
+            };
+            let retry = RetryExt::default().with_max_retry_times(3).with_fail_hook(
+                |err: &ListPageError| {
+                    warn!("S3 ListObjectsV2 page failed";
+                        "err" => %err, "retryable" => err.is_retryable());
+                },
+            );
+            let (objects, next) = retry_ext(
+                || async {
+                    let page = request
+                        .clone()
+                        .send()
+                        .await
+                        .map_err(|err| ListPageError::Sdk(Box::new(err)))?;
+                    self.parse_list_page(page, request.get_continuation_token().as_deref())
+                },
+                retry,
+            )
+            .await
+            .map_err(|err| match err {
+                ListPageError::Invalid(_) => io::Error::new(io::ErrorKind::InvalidData, err),
+                ListPageError::Sdk(_) => io::Error::other(err),
+            })?;
+            let next = next.map(|token| request.continuation_token(token));
+            Ok(Some((
+                futures::stream::iter(objects.into_iter().map(Ok)),
+                next,
+            )))
+        })
+        .try_flatten()
+        .boxed_local()
     }
 }
 
@@ -862,6 +941,114 @@ mod tests {
     use http::Uri;
 
     use super::*;
+
+    fn list_storage(responses: &[(u16, &'static str)]) -> (S3Storage, StaticReplayClient) {
+        let http = StaticReplayClient::new(
+            responses
+                .iter()
+                .map(|&(status, xml)| {
+                    ReplayEvent::new(
+                        http::Request::new(SdkBody::empty()),
+                        http::Response::builder()
+                            .status(status)
+                            .body(SdkBody::from(xml))
+                            .unwrap(),
+                    )
+                })
+                .collect(),
+        );
+        let mut bucket = BucketConf::default(StringNonEmpty::static_str("mybucket"));
+        bucket.prefix = Some(StringNonEmpty::static_str("archive"));
+        let config = Config::default(bucket);
+        // Exercise our retries independently of the SDK's retry budget.
+        let client = Client::from_conf(
+            aws_sdk_s3::Config::builder()
+                .behavior_version_latest()
+                .region(Region::new("us-east-1"))
+                .credentials_provider(Credentials::from_keys("abc", "xyz", None))
+                .http_client(http.clone())
+                .retry_config(aws_smithy_types::retry::RetryConfig::disabled())
+                .build(),
+        );
+        (S3Storage { config, client }, http)
+    }
+
+    const FIRST_PAGE: &str =
+        "<ListBucketResult><KeyCount>1</KeyCount><IsTruncated>true</IsTruncated>
+        <NextContinuationToken>next</NextContinuationToken>
+        <Contents><Key>archive/a</Key></Contents></ListBucketResult>";
+
+    #[tokio::test(start_paused = true)]
+    async fn test_list_retries_only_failed_page() {
+        let (storage, http) = list_storage(&[
+            (200, FIRST_PAGE),
+            (
+                200,
+                "<ListBucketResult><KeyCount>2</KeyCount><IsTruncated>false</IsTruncated>
+                <Contents><Key>archive/b</Key></Contents>",
+            ),
+            (503, "<Error><Code>SlowDown</Code></Error>"),
+            (
+                200,
+                "<ListBucketResult><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated>
+                <Contents><Key>archive/b</Key></Contents></ListBucketResult>",
+            ),
+        ]);
+        let keys = storage
+            .iter_prefix("")
+            .map_ok(|o| o.key)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(keys, ["a", "b"]);
+        let uris: Vec<_> = http.actual_requests().map(|r| r.uri().to_owned()).collect();
+        assert_eq!(uris.len(), 4);
+        assert!(!uris[0].contains("continuation-token"));
+        assert!(uris[1].contains("continuation-token=next"));
+        assert_eq!(uris[1], uris[2]);
+        assert_eq!(uris[1], uris[3]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_list_rejects_invalid_pages_after_retries() {
+        for invalid in [
+            FIRST_PAGE, // Repeats the request token.
+            "<ListBucketResult><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>",
+            "<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>true</IsTruncated></ListBucketResult>",
+            "<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>true</IsTruncated>
+                <NextContinuationToken/></ListBucketResult>",
+            "<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated>
+                <NextContinuationToken>unexpected</NextContinuationToken></ListBucketResult>",
+            "<ListBucketResult><KeyCount>0</KeyCount></ListBucketResult>",
+            "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+            "<ListBucketResult><KeyCount>2</KeyCount><IsTruncated>false</IsTruncated>
+                <Contents><Key>archive/b</Key></Contents><Contents/></ListBucketResult>",
+        ] {
+            let mut responses = vec![(200, FIRST_PAGE)];
+            responses.extend([(200, invalid); 4]);
+            let (storage, http) = list_storage(&responses);
+            let mut objects = storage.iter_prefix("");
+            assert_eq!(objects.try_next().await.unwrap().unwrap().key, "a");
+            let err = objects.try_next().await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(objects.next().await.is_none());
+            assert_eq!(http.actual_requests().count(), 5);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_list_empty_and_access_denied() {
+        let (storage, http) = list_storage(&[
+            (
+                200,
+                "<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>",
+            ),
+            (403, "<Error><Code>AccessDenied</Code></Error>"),
+        ]);
+        assert!(storage.iter_prefix("").next().await.is_none());
+        storage.iter_prefix("").try_next().await.unwrap_err();
+        assert_eq!(http.actual_requests().count(), 2);
+    }
 
     #[test]
     fn test_s3_get_content_md5() {

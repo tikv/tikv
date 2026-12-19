@@ -40,6 +40,8 @@ pub struct CompactLogBackupConfig {
     pub shift_ts: u64,
     /// Whether `shift_ts` was calculated from backup metadata.
     pub cal_shift_ts: bool,
+    /// Whether the output includes source Region history hints.
+    pub collect_epoch_hints: bool,
     /// Minimal subcompaction input size in bytes.
     pub minimal_compaction_size: u64,
     /// The shard compacted by this run. `None` means the run is unsharded.

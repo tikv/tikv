@@ -232,24 +232,20 @@ impl SubcompactionCollector {
         self.stat.bytes_in += file.file_real_size;
         self.stat.files_in += 1;
 
-        match self.items.entry(key) {
-            Entry::Occupied(mut o) => {
-                let key = *o.key();
-                let u = o.get_mut();
-                u.add_file(file);
-                if u.size > self.cfg.subcompaction_size_threshold {
-                    let uc = o.remove();
-                    let c = uc.form(&key, &self.cfg);
-                    self.stat.compactions_out += 1;
-                    self.stat.bytes_out += c.size;
-                    return Some(c);
-                }
+        let entry = match self.items.entry(key) {
+            Entry::Occupied(mut entry) => {
+                entry.get_mut().add_file(file);
+                entry
             }
-            Entry::Vacant(v) => {
-                v.insert(UnformedSubcompaction::by_file(&file));
-            }
+            Entry::Vacant(entry) => entry.insert_entry(UnformedSubcompaction::by_file(file)),
+        };
+        if entry.get().size < self.cfg.subcompaction_size_threshold {
+            return None;
         }
-        None
+        let c = entry.remove().form(&key, &self.cfg);
+        self.stat.compactions_out += 1;
+        self.stat.bytes_out += c.size;
+        Some(c)
     }
 
     /// Force create subcompaction by the current pending unformed
@@ -430,7 +426,10 @@ mod test {
     fn log_file(name: &str, len: u64, key: SubcompactionCollectKey) -> LogFile {
         LogFile {
             id: LogFileId {
-                name: Chars::from(name),
+                physical: Arc::new(crate::storage::PhysicalFileInfo {
+                    name: Chars::from(name),
+                    size: len,
+                }),
                 offset: 0,
                 length: len,
             },
@@ -511,6 +510,32 @@ mod test {
         assert_eq!(stat.bytes_out, 342);
         assert_eq!(stat.compactions_out, 4);
         assert_eq!(stat.files_filtered_out, 0);
+    }
+
+    #[tokio::test]
+    async fn test_first_file_reaching_threshold_is_emitted_immediately() {
+        let key = SubcompactionCollectKey::of_region(1);
+        let files = vec![
+            log_file("a", 160, key),
+            log_file("b", 128, key),
+            log_file("c", 1, key),
+        ];
+        let cfg = CollectSubcompactionConfig {
+            compact_shift_from_ts: 0,
+            compact_from_ts: 0,
+            compact_to_ts: u64::MAX,
+            subcompaction_size_threshold: 128,
+        };
+        let mut collector = CollectSubcompaction::new(stream::iter(files.into_iter().map(Ok)), cfg);
+        for size in [160, 128, 1] {
+            let c = collector.try_next().await.unwrap().unwrap();
+            assert_eq!(c.inputs.len(), 1);
+            assert_eq!(c.size, size);
+        }
+        assert!(collector.try_next().await.unwrap().is_none());
+        let stat = collector.take_statistic();
+        assert_eq!(stat.compactions_out, 3);
+        assert_eq!(stat.bytes_out, 289);
     }
 
     #[tokio::test]

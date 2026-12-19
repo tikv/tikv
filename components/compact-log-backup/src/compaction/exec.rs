@@ -23,7 +23,7 @@ use super::{EpochHint, Subcompaction, SubcompactionResult};
 use crate::{
     cache::PhysicalFileCache,
     compaction::SST_OUT_REL,
-    errors::{OtherErrExt, Result, TraceResultExt},
+    errors::{ErrorKind, OtherErrExt, Result, TraceResultExt},
     source::{Record, Source},
     statistic::{LoadStatistic, SubcompactStatistic, prom::*},
     storage::DEFAULT_COMPACTION_OUT_PREFIX,
@@ -456,7 +456,7 @@ where
                 *v ^= input.crc64xor;
             }
             result.expected_keys += input.num_of_entries;
-            result.expected_size += input.key_value_size;
+            result.expected_size += input.key_value_size();
         }
 
         let begin = Instant::now();
@@ -467,8 +467,14 @@ where
         let (sorted_items, cdiff) = Self::process_input(c, items).await;
         self.compact_stat.sort_duration += begin.saturating_elapsed();
         if sorted_items.is_empty() {
-            self.compact_stat.empty_generation += 1;
-            return Ok(result);
+            let first_file = c
+                .inputs
+                .first()
+                .map_or("<none>", |input| &input.id.physical.name);
+            return Err(ErrorKind::Other(format!(
+                "subcompaction {c} produced no records, first input file: {first_file}"
+            ))
+            .into());
         }
 
         if let Some(v) = result.expected_crc64.as_mut() {
@@ -492,12 +498,12 @@ where
             .display()
             .to_string();
         let begin = Instant::now();
-        assert!(!sorted_items.is_empty());
         let mut sst = self
             .write_sst(&out_name, c, sorted_items.as_slice(), &mut ext)
             .await?;
 
         self.compact_stat.write_sst_duration += begin.saturating_elapsed();
+        drop(sorted_items);
 
         let begin = Instant::now();
         result.meta =
