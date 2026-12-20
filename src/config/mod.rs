@@ -2507,8 +2507,8 @@ impl Default for MetricConfig {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReadPoolCpuControl {
-    #[default]
     CpuBudget,
+    #[default]
     DynamicThreads,
 }
 
@@ -2660,7 +2660,11 @@ mod unified_read_pool_tests {
     #[test]
     fn test_cpu_control() {
         let default: UnifiedReadPoolConfig = toml::from_str("").unwrap();
-        assert_eq!(default.cpu_control, ReadPoolCpuControl::CpuBudget);
+        assert_eq!(default.cpu_control, ReadPoolCpuControl::DynamicThreads);
+        assert!(!default.auto_adjust_pool_size);
+        let automatic: UnifiedReadPoolConfig =
+            toml::from_str("auto-adjust-pool-size = true\nread-cpu-ratio = 0.6").unwrap();
+        assert_eq!(automatic.cpu_control, ReadPoolCpuControl::DynamicThreads);
         for (name, mode) in [
             ("cpu-budget", ReadPoolCpuControl::CpuBudget),
             ("dynamic-threads", ReadPoolCpuControl::DynamicThreads),
@@ -6227,7 +6231,7 @@ mod tests {
             ),
             (
                 "readpool.unified.cpu-control".to_owned(),
-                "dynamic-threads".to_owned(),
+                "cpu-budget".to_owned(),
             ),
             (
                 "readpool.unified.cpu-refill-interval".to_owned(),

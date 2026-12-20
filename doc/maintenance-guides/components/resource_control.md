@@ -239,16 +239,17 @@ Group-fair read admission and accounting:
   group-fair penalties and reindexes queued groups. Legacy stops accepting
   new charges and retains previously accumulated VT. Write accounting,
   foreground base costs and admission limits are independent.
-- `readpool.unified.cpu-control` selects one control mechanism at startup.
-  The default `cpu-budget` fixes parallelism at `max-thread-count`, ignoring
-  automatic scaling and `cpu-threshold`. Even `read-cpu-ratio = 1.0` enforces
-  the process quota. The minimum refill interval defaults to 10 ms.
-- `dynamic-threads` builds no CPU bucket. Set `auto-adjust-pool-size = true`
+- `readpool.unified.cpu-control` selects the group-fair control mechanism at
+  startup. Neither legacy nor the default group-fair mode, `dynamic-threads`,
+  creates a shared read-pool CPU bucket. Set `auto-adjust-pool-size = true`
   to reuse the legacy utilization ladder, CPU threshold, pressure target,
   quiet CPU floor and recovery checks. This works independently of
   `enable-fair-scheduling`. Only the legacy priority pool changes phases or
-  releases scheduler backpressure. Disabling automatic adjustment restores
-  the configured worker count and leaves the budget disabled.
+  releases scheduler backpressure. Automatic adjustment is off by default.
+  Disabling it restores the configured worker count and leaves the budget disabled.
+- Explicit `cpu-control = "cpu-budget"` fixes parallelism at `max-thread-count`,
+  ignoring automatic scaling and `cpu-threshold`. Even `read-cpu-ratio = 1.0`
+  enforces the process quota. The minimum refill interval defaults to 10 ms.
 - Both modes measure poll CPU and settle wall-time VT. Temporary scaling
   changes the YATP worker target and the fair queue's dispatch limit together.
   Live capacity follows configured workers, even if the per-worker limit

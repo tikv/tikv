@@ -2113,6 +2113,7 @@ mod tests {
         }));
         let (mut runner, _pool) =
             test_runner(true, Some(manager.clone()), ReadPoolCpuControl::CpuBudget);
+        assert_eq!(runner.handle.cpu_budget_cores(), None);
         let controller = match &runner.handle {
             ReadPoolHandle::Yatp {
                 scheduler: UnifiedReadScheduler::Priority { controller, .. },
@@ -2143,6 +2144,7 @@ mod tests {
     fn test_fair_pool_keeps_configured_workers() {
         let manager = fair_group_manager();
         let (mut runner, _pool) = test_runner(true, Some(manager), ReadPoolCpuControl::CpuBudget);
+        assert!(runner.handle.cpu_budget_cores().is_some());
         runner.cpu_threshold = 0.01;
         runner.cpu_time_tracker.set_test_cpu_utilization(100.0);
         // Neither a low legacy CPU threshold nor apparent idle time caused by
@@ -2156,11 +2158,7 @@ mod tests {
     #[test]
     fn test_fair_dynamic_threads_follow_pressure_without_legacy_protections() {
         let manager = fair_group_manager();
-        let (mut runner, _pool) = test_runner(
-            true,
-            Some(manager.clone()),
-            ReadPoolCpuControl::DynamicThreads,
-        );
+        let (mut runner, _pool) = test_runner(true, Some(manager.clone()), Default::default());
         let queue = runner.handle.group_fair_queue().unwrap().clone();
         assert_eq!(queue.cpu_budget_cores(), None);
         assert!(!manager.protects_reads());

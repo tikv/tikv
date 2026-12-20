@@ -131,11 +131,12 @@
 ## Must be greater than 0.
 # max-tasks-per-resource-group = 65536
 
-## "cpu-budget" keeps max-thread-count workers and charges a shared CPU budget.
 ## "dynamic-threads" bypasses the budget. Set auto-adjust-pool-size = true
 ## to scale workers using the same load and pressure signals as the legacy pool.
+## With automatic adjustment off, the worker count stays at max-thread-count.
+## "cpu-budget" keeps max-thread-count workers and charges a shared CPU budget.
 ## Both modes keep group-fair ordering and foreground queue admission.
-# cpu-control = "cpu-budget"
+# cpu-control = "dynamic-threads"
 
 ## Shared read CPU budget as a fraction of the process CPU quota, in (0, 1].
 ## Only used in cpu-budget mode. A ratio of 1.0 still enforces the quota.
