@@ -46,10 +46,6 @@ impl CpuBudget {
         self.consume_with_clock(elapsed, Instant::now);
     }
 
-    pub(super) fn consume_and_retry_at(&self, elapsed: Duration) -> Option<Instant> {
-        self.consume_and_retry_at_with_clock(elapsed, Instant::now)
-    }
-
     fn retry_at_with_clock(&self, mut now: impl FnMut() -> Instant) -> Option<Instant> {
         let gate = self.gate.load(Ordering::Acquire);
         let next_ns = gate & !BLOCKED;
@@ -76,18 +72,6 @@ impl CpuBudget {
 
     fn consume_with_clock(&self, elapsed: Duration, now: impl FnOnce() -> Instant) {
         self.update(|bucket| bucket.consume(elapsed, now()));
-    }
-
-    fn consume_and_retry_at_with_clock(
-        &self,
-        elapsed: Duration,
-        mut now: impl FnMut() -> Instant,
-    ) -> Option<Instant> {
-        self.update(|bucket| {
-            bucket.consume(elapsed, now());
-            // Crossing a refill boundary after the charge can change the cap.
-            bucket.retry_at(now())
-        })
     }
 
     #[cfg(test)]
@@ -231,7 +215,8 @@ mod tests {
         assert_eq!(cached_check(start), None);
         budget.consume_with_clock(CPU_BURST_WINDOW, || start);
         assert_eq!(cached_check(start), Some(next));
-        let retry = budget.consume_and_retry_at_with_clock(interval, || next);
+        budget.consume_with_clock(interval, || next);
+        let retry = budget.retry_at_with_clock(|| next);
         assert_eq!(retry, Some(next + interval));
         assert_eq!(cached_check(next), retry);
         assert_eq!(budget.retry_at_with_clock(|| next + interval), None);
@@ -297,21 +282,8 @@ mod tests {
         let budget = CpuBudget::new(1.0, DEFAULT_CPU_REFILL_INTERVAL);
         let start = budget.bucket.lock().unwrap().last_refill;
         let next = start + DEFAULT_CPU_REFILL_INTERVAL;
-        let mut clock_calls = 0;
-        let retry_at = budget.consume_and_retry_at_with_clock(Duration::from_millis(5), || {
-            assert!(matches!(
-                budget.bucket.try_lock(),
-                Err(TryLockError::WouldBlock)
-            ));
-            clock_calls += 1;
-            match clock_calls {
-                1 => next - Duration::from_nanos(1),
-                2 => next,
-                _ => panic!("unexpected refill clock sample"),
-            }
-        });
-        assert_eq!(clock_calls, 2);
-        assert_eq!(retry_at, None);
+        budget.consume_with_clock(Duration::from_millis(5), || next - Duration::from_nanos(1));
+        assert_eq!(budget.retry_at_with_clock(|| next), None);
         let bucket = budget.bucket.lock().unwrap();
         // Consume sees no refill and leaves 95ms; retry crosses the boundary,
         // adds 10ms and caps at 100ms. A single refill would leave 95ms.
@@ -335,10 +307,9 @@ mod tests {
                 thread::spawn(move || {
                     barrier.wait();
                     for _ in 0..CHARGES {
-                        if worker % 2 == 0 {
-                            budget.consume_with_clock(elapsed, || due);
-                        } else {
-                            let _ = budget.consume_and_retry_at_with_clock(elapsed, || due);
+                        budget.consume_with_clock(elapsed, || due);
+                        if worker % 2 != 0 {
+                            let _ = budget.retry_at_with_clock(|| due);
                         }
                     }
                 })

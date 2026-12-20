@@ -169,7 +169,7 @@ in this order:
 - `scheduler.rs` coordinates admission, publication, claims and service accounting.
 - `task_queues.rs` owns each RG's MLFQs and cancellation positions.
 - `task.rs`: TaskRecord, permit, future slot and cancellation ownership.
-- `execution.rs`: TLS dispatch context, per-poll accounting and checkpoints.
+- `execution.rs`: TLS dispatch context and per-poll accounting.
 - `cpu_budget.rs`: the mutex-protected CPU bucket and cached dispatch decision.
 
 `GroupState` and `State` are private to the scheduler. White-box
@@ -184,7 +184,7 @@ avoid adding field getters that merely duplicate shared internal records.
 
 Keep policy constants in their owning modules: priority bounds in `mod.rs`,
 VT/capacity in `scheduler.rs`, level thresholds/probabilities in `task_queues.rs`,
-CPU checkpoint timing in `execution.rs`, and refill/credit limits in
+the wall-time slice in `task_reschedule.rs`, and refill/credit limits in
 `cpu_budget.rs`. Equal durations with different purposes remain independent.
 Comments should state units, ownership and concurrency constraints.
 
@@ -354,12 +354,13 @@ Group-fair read admission and accounting:
 - The CPU mutex serializes refill, capping and charging. Before unlocking,
   publish changes to the blocked flag and the next refill deadline together
   in one `AtomicU64`. Both open and blocked decisions expire at that deadline.
-  Recheck with a fresh clock under the mutex on expiry. Keep both clock
-  observations around a checkpoint charge within the same critical section.
-  Sample poll wall time before debiting the remaining thread CPU time. Keep
-  CPU and scheduler locks unnested, the poll-entry check for inline repolls
-  that bypass `pop`, and fallback accounting for internal tasks and early
-  cancellation.
+  Recheck with a fresh clock under the mutex on expiry. Check debt at poll
+  entry even on inline repolls that bypass `pop`. A normal time-slice yield
+  can repoll inline, so debt requires `yield_to_scheduler`.
+- Sample wall time and thread CPU once at settlement, before taking either
+  accounting lock. Charge the entire poll to the optional bucket, then settle
+  VT separately. A long synchronous poll can overshoot the budget until it
+  returns. Preserve fallback accounting for internal tasks and early cancellation.
 
 Queue concurrency in `tikv_util::yatp_pool::fair_queue`
 

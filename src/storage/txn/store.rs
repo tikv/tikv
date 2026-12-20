@@ -1,7 +1,7 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 
 use kvproto::kvrpcpb::IsolationLevel;
-use tikv_util::Either;
+use tikv_util::{Either, task_reschedule};
 use txn_types::{Key, KvPair, LastChange, OldValue, TimeStamp, TsSet, Value, ValueEntry, WriteRef};
 
 use super::{Error, ErrorInner, Result};
@@ -129,7 +129,7 @@ pub(crate) async fn scan_with_reschedule<S: Scanner + ?Sized>(
     limit: usize,
     sample_step: usize,
 ) -> Result<Vec<Result<KvPair>>> {
-    if !tikv_util::cooperative_safe_points_active() {
+    if !task_reschedule::is_reschedule_context_active() {
         return scanner.scan(limit, sample_step);
     }
     let mut row_count = 0;
@@ -142,7 +142,7 @@ pub(crate) async fn scan_with_reschedule<S: Scanner + ?Sized>(
         keys_since_checkpoint += 1;
         if keys_since_checkpoint >= CHECKPOINT_KEYS && results.len() < limit {
             keys_since_checkpoint = 0;
-            tikv_util::cooperative_checkpoint().await;
+            task_reschedule::reschedule_if_time_slice_exhausted().await;
         }
     }
     Ok(results)
@@ -543,7 +543,7 @@ impl<S: Snapshot> SnapshotStore<S> {
         load_commit_ts: bool,
         statistics: &mut Vec<Statistics>,
     ) -> Result<Vec<Result<Option<ValueEntry>>>> {
-        if !tikv_util::cooperative_safe_points_active() {
+        if !task_reschedule::is_reschedule_context_active() {
             return self.batch_get(keys, load_commit_ts, statistics);
         }
         let mut point_getter = self.batch_point_getter()?;
@@ -557,7 +557,7 @@ impl<S: Snapshot> SnapshotStore<S> {
             statistics.push(point_getter.take_statistics());
             let processed_keys = index + 1;
             if processed_keys < keys.len() && processed_keys.is_multiple_of(CHECKPOINT_KEYS) {
-                tikv_util::cooperative_checkpoint().await;
+                task_reschedule::reschedule_if_time_slice_exhausted().await;
             }
         }
         Ok(values)

@@ -115,7 +115,7 @@ High-risk contracts:
 ### Cooperative transactional reads
 
 - `SnapshotStore::batch_get_with_reschedule` and
-  `txn::scan_with_reschedule` check the poll-scoped scheduling budget every
+  `txn::scan_with_reschedule` check the poll-scoped wall-time slice every
   32 completed storage calls. Sampling skips and per-key lock errors count
   toward the Scan cadence; BatchGet retains one PointGetter and one statistics
   entry per input key.
@@ -129,16 +129,16 @@ High-risk contracts:
   cooperative yields. Background egress is charged once from the completed
   result's response bytes, independently of these per-poll observations.
 - `tikv_util::task_reschedule` supplies the 1 ms poll wall-time slice.
-  `cooperative_checkpoint` also checks the shared read CPU budget. These are
-  safe points between calls, not preemption inside a RocksDB/MVCC call. Raw KV
-  and transaction-write loops are outside this checkpoint integration.
+  A synchronous RocksDB/MVCC call can exceed the slice. The fair queue
+  checks its optional CPU budget before each poll and charges it on return.
+  Raw KV and transaction-write loops are outside this checkpoint integration.
 - Existing processing wall-time and stage-latency measurements can now include
   waits after cooperative requeue. Use the fair-pool per-poll CPU/wall metrics
   when distinguishing actual execution from scheduling and IO waits.
 - BatchGet's legacy `QuotaLimiter` sample is aggregated/consumed after the
   operation completes. Cancellation at a new yield point can discard a partial
   sample before that step; it does not yet have RAII partial settlement. The
-  new read queue's VT and global CPU budget are settled by poll guards and do
+  new read queue's VT and optional CPU budget are settled by poll guards and do
   not share this limitation.
 
 ### Raw KV

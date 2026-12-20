@@ -2,12 +2,7 @@
 
 //! Per-poll accounting and the longer-lived YATP dispatch context.
 
-use std::{
-    cell::RefCell,
-    rc::Rc,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
 
 use cpu_time::ThreadTime;
 use yatp::{
@@ -20,12 +15,7 @@ use super::{
     scheduler::{GroupHandle, PollReservation, QueueKey, ScheduledTask},
     task::TaskRecord,
 };
-use crate::{task_reschedule::PollRescheduleContextGuard, time::LazyInstant};
-
-// The first mid-poll CPU sample becomes eligible after this much poll wall
-// time. Later checkpoint calls in the same poll also sample; they do not reset
-// this threshold or wait another interval since the previous checkpoint.
-const CPU_CHECKPOINT_MIN_POLL_TIME: Duration = Duration::from_millis(1);
+use crate::task_reschedule::PollRescheduleContextGuard;
 
 thread_local! {
     static PREPARED: RefCell<Option<Dispatch>> = const { RefCell::new(None) };
@@ -51,9 +41,6 @@ pub(super) struct Dispatch {
     pub(super) reservation: Option<PollReservation>,
     wall_start: Instant,
     cpu_start: ThreadTime,
-    // CPU already charged since cpu_start, excluding it from subsequent
-    // checkpoints and the final tail charge.
-    cpu_charged: Duration,
 }
 
 pub(super) fn prepare_dispatch(shared: &Arc<Shared>, scheduled: ScheduledTask) -> Pop<TaskCell> {
@@ -79,7 +66,6 @@ pub(super) fn prepare_dispatch(shared: &Arc<Shared>, scheduled: ScheduledTask) -
             // the wrapped poll's accounting boundary.
             wall_start: Instant::now(),
             cpu_start: ThreadTime::now(),
-            cpu_charged: Duration::ZERO,
         });
     });
     Pop {
@@ -90,29 +76,22 @@ pub(super) fn prepare_dispatch(shared: &Arc<Shared>, scheduled: ScheduledTask) -
 }
 
 impl Dispatch {
-    fn take_cpu_delta(&mut self) -> Duration {
-        let elapsed = self.cpu_start.elapsed();
-        let delta = elapsed.saturating_sub(self.cpu_charged);
-        self.cpu_charged = elapsed;
-        delta
-    }
     pub(super) fn settle(&mut self) {
         let Some(reservation) = self.reservation.take() else {
             return;
         };
         // Exclude shared CPU accounting from service charged to the group.
         let wall = self.wall_start.elapsed();
-        let delta = self.take_cpu_delta();
+        let cpu = self.cpu_start.elapsed();
         if let Some(budget) = &self.shared.cpu_budget {
-            budget.consume(delta);
+            budget.consume(cpu);
         }
-        self.shared
-            .metrics
-            .record_worker_poll(wall, self.cpu_charged);
+        self.shared.metrics.record_worker_poll(wall, cpu);
         self.shared
             .scheduler
             .settle(self.queue_key, reservation, wall);
     }
+
     pub(super) fn begin_poll(&mut self) {
         if self.reservation.is_none() {
             self.reservation = Some(
@@ -123,7 +102,6 @@ impl Dispatch {
         }
         self.wall_start = Instant::now();
         self.cpu_start = ThreadTime::now();
-        self.cpu_charged = Duration::ZERO;
     }
 }
 
@@ -194,6 +172,12 @@ impl PollChargeGuard {
             _slice: slice,
         }
     }
+
+    pub(super) fn cpu_exhausted(&self) -> bool {
+        self.dispatch
+            .as_ref()
+            .is_some_and(|d| d.borrow().shared.cpu_retry_at().is_some())
+    }
 }
 
 impl Drop for PollChargeGuard {
@@ -207,42 +191,6 @@ impl Drop for PollChargeGuard {
     }
 }
 
-pub fn is_fair_cpu_dispatch_active() -> bool {
-    ACTIVE.with(|a| {
-        a.borrow()
-            .as_ref()
-            .is_some_and(|d| d.borrow().shared.cpu_budget.is_some())
-    })
-}
-
-pub async fn yield_if_fair_cpu_exhausted(now: &mut LazyInstant) -> bool {
-    let exhausted = ACTIVE.with(|a| {
-        let active = a.borrow();
-        let Some(dispatch) = active.as_ref() else {
-            return false;
-        };
-        let mut dispatch = dispatch.borrow_mut();
-        if dispatch.shared.cpu_budget.is_none()
-            || now.now().saturating_duration_since(dispatch.wall_start)
-                < CPU_CHECKPOINT_MIN_POLL_TIME
-        {
-            return false;
-        }
-        let delta = dispatch.take_cpu_delta();
-        dispatch
-            .shared
-            .cpu_budget
-            .as_ref()
-            .unwrap()
-            .consume_and_retry_at(delta)
-            .is_some()
-    });
-    if exhausted {
-        yatp::task::future::yield_to_scheduler().await;
-    }
-    exhausted
-}
-
 /// Resolve only the task being requeued by this pool's current runner.
 /// Release all TLS borrows before a caller drops a waker or consults history.
 pub(super) fn continuation_record(shared: &Arc<Shared>, id: u64) -> Option<Arc<TaskRecord>> {
@@ -251,14 +199,5 @@ pub(super) fn continuation_record(shared: &Arc<Shared>, id: u64) -> Option<Arc<T
         let dispatch = active.as_ref()?.borrow();
         (dispatch.record.id == id && Arc::ptr_eq(&dispatch.shared, shared))
             .then(|| dispatch.record.clone())
-    })
-}
-
-pub(super) fn cpu_exhausted() -> bool {
-    ACTIVE.with(|active| {
-        active
-            .borrow()
-            .as_ref()
-            .is_some_and(|d| d.borrow().shared.cpu_retry_at().is_some())
     })
 }

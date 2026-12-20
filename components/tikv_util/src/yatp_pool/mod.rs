@@ -7,7 +7,6 @@ pub mod metrics;
 use std::sync::Arc;
 
 use fail::fail_point;
-pub use fair_queue::{is_fair_cpu_dispatch_active, yield_if_fair_cpu_exhausted};
 pub use future_pool::{Full, FuturePool};
 use futures::{StreamExt, compat::Stream01CompatExt};
 use prometheus::local::LocalHistogram;

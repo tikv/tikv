@@ -2412,7 +2412,7 @@ mod tests {
                     if i == 1 {
                         yatp::task::future::reschedule().await;
                     }
-                    assert!(crate::cooperative_safe_points_active());
+                    assert!(crate::task_reschedule::is_reschedule_context_active());
                     let start = ThreadTime::now();
                     while start.elapsed() < Duration::from_micros(100) {
                         std::hint::spin_loop();
@@ -2432,7 +2432,7 @@ mod tests {
     }
 
     #[test]
-    fn real_pool_requeue_cancel_and_cpu_tail() {
+    fn real_pool_requeue_cancel_and_poll_accounting() {
         use crate::yatp_pool::{DefaultTicker, YatpPoolBuilder};
         let q = queue(&[10_000, 10_000]);
         assert_eq!(q.cpu_budget_cores(), Some(128.0));
@@ -2470,8 +2470,7 @@ mod tests {
         pool.shutdown();
         assert_eq!(q.snapshot().reserved_vt, 0);
         assert_eq!(q.snapshot().live_tasks, 0);
-        // Every slice is shorter than the checkpoint interval: tail accounting
-        // must still consume tokens (no refill during this short workload).
+        // Even short polls that never yield in a scanner consume tokens.
         assert!(cpu_budget(&q).balance_ns() < initial_balance);
     }
 

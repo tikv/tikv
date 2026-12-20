@@ -10,8 +10,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::time::LazyInstant;
-
 /// The wall-time slice for cooperative read scheduling. Synchronous work
 /// between checkpoints can exceed it.
 pub const MAX_TIME_SLICE: Duration = Duration::from_millis(1);
@@ -66,11 +64,9 @@ pub fn is_reschedule_context_active() -> bool {
 ///
 /// This function is a no-op outside a poll with an active reschedule context.
 /// Callers own the cadence at which they invoke this check.
-/// Use a fresh timestamp for checks after this call since it may resume in a
-/// new poll.
 #[inline]
-pub(crate) async fn reschedule_if_time_slice_exhausted(now: &mut LazyInstant) {
-    if is_time_slice_exhausted_with_now(|| now.now()) {
+pub async fn reschedule_if_time_slice_exhausted() {
+    if is_time_slice_exhausted_with_now(Instant::now) {
         yatp::task::future::reschedule().await;
     }
 }
@@ -114,8 +110,7 @@ mod tests {
             task::{Context, Poll},
         };
 
-        let mut now = LazyInstant::default();
-        let mut checkpoint = Box::pin(reschedule_if_time_slice_exhausted(&mut now));
+        let mut checkpoint = Box::pin(reschedule_if_time_slice_exhausted());
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         {
             let _guard = PollRescheduleContextGuard::new(Instant::now() - MAX_TIME_SLICE);
