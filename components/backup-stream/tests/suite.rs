@@ -611,8 +611,9 @@ impl Suite {
         let _ = self.force_flush_files_and_wait(task);
     }
 
-    pub fn force_flush_files_and_wait(&self, task: &str) -> impl Future<Output = ()> + '_ {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    pub fn force_flush_files_and_wait(&self, task: &str) -> impl Future<Output = ()> + 'static {
+        // Each endpoint uses try_send and may finish before we poll the receiver.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(self.endpoints.len());
         self.run(|| Task::ForceFlush(TaskSelector::ByName(task.to_owned()), tx.clone()));
         drop(tx);
 
@@ -959,7 +960,7 @@ impl Suite {
 
     pub fn wait_with_timeout(
         &self,
-        cond: impl FnMut(&mut TestEndpoint) -> bool + Send + 'static + Clone,
+        cond: impl FnMut(u64, &mut TestEndpoint) -> bool + Send + 'static + Clone,
         timeout: Duration,
     ) -> bool {
         let deadline = Instant::now() + timeout;
@@ -967,17 +968,19 @@ impl Suite {
             .endpoints
             .iter()
             .map({
-                move |(_, wkr)| {
+                move |(&store_id, wkr)| {
                     let (tx, rx) = std::sync::mpsc::channel();
                     let mut cond = cond.clone();
                     wkr.scheduler()
                         .schedule(Task::Sync(
-                            Box::new(move || tx.send(()).unwrap()),
+                            Box::new(move || {
+                                let _ = tx.send(());
+                            }),
                             Box::new(move |this| {
                                 let ep = this
                                     .downcast_mut::<TestEndpoint>()
                                     .expect("`Sync` with wrong type");
-                                cond(ep)
+                                cond(store_id, ep)
                             }),
                         ))
                         .unwrap();
@@ -1006,7 +1009,7 @@ impl Suite {
         mut cond: impl FnMut(&Router) -> bool + Send + 'static + Clone,
         timeout: Duration,
     ) -> bool {
-        self.wait_with_timeout(move |ep| cond(&ep.range_router), timeout)
+        self.wait_with_timeout(move |_, ep| cond(&ep.range_router), timeout)
     }
 
     pub fn wait_for_flush(&self) {
