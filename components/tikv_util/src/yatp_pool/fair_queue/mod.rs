@@ -11,7 +11,7 @@
 //! The group's MLFQ at the chosen priority supplies the task.
 //! Selection and VT precharge share one scheduler lock so concurrent workers
 //! see each other's reservations. Poll completion replaces the reservation
-//! with weighted wall time; the separate CPU budget charges thread CPU time.
+//! with weighted wall time. The optional CPU budget charges thread CPU time.
 //!
 //! Live admission permits also cover tasks suspended on IO. Queue length,
 //! live requests and active dispatches therefore describe different states.
@@ -121,8 +121,9 @@ pub struct FairQueueConfig {
     /// Base CPU capacity in core-equivalents; one core supplies 1 CPU ns/wall
     /// ns.
     pub cpu_cores: f64,
-    /// Fraction of that capacity available to this pool, in (0, 1].
-    pub cpu_ratio: f64,
+    /// Fraction of that capacity available to this pool, in (0, 1]. None
+    /// disables the CPU gate while retaining per-poll CPU measurements.
+    pub cpu_ratio: Option<f64>,
     /// Minimum wall time between refills of the shared CPU budget.
     pub cpu_refill_interval: Duration,
     /// Wall time reserved in VT at selection, reconciled at poll completion.
@@ -155,8 +156,14 @@ struct Shared {
     provider: Arc<dyn GroupProvider>,
     config: FairQueueConfig,
     scheduler: Scheduler,
-    cpu_budget: CpuBudget,
+    cpu_budget: Option<CpuBudget>,
     metrics: super::metrics::FairQueueMetrics,
+}
+
+impl Shared {
+    fn cpu_retry_at(&self) -> Option<Instant> {
+        self.cpu_budget.as_ref().and_then(CpuBudget::retry_at)
+    }
 }
 
 pub struct FairQueue {
@@ -166,7 +173,10 @@ pub struct FairQueue {
 impl FairQueue {
     pub fn new(provider: Arc<dyn GroupProvider>, config: FairQueueConfig) -> Arc<Self> {
         assert!(config.cpu_cores.is_finite() && config.cpu_cores > 0.0);
-        assert!(config.cpu_ratio.is_finite() && config.cpu_ratio > 0.0 && config.cpu_ratio <= 1.0);
+        let cpu_budget = config.cpu_ratio.map(|ratio| {
+            assert!(ratio > 0.0 && ratio <= 1.0);
+            CpuBudget::new(config.cpu_cores * ratio, config.cpu_refill_interval)
+        });
         assert!(config.max_tasks > 0 && config.max_tasks_per_group > 0);
         let default_policy = provider.group("default");
         let scheduler = Scheduler::new(default_policy, config);
@@ -175,17 +185,15 @@ impl FairQueue {
                 provider,
                 config,
                 scheduler,
-                cpu_budget: CpuBudget::new(
-                    config.cpu_cores * config.cpu_ratio,
-                    config.cpu_refill_interval,
-                ),
+                cpu_budget,
                 metrics: super::metrics::FairQueueMetrics::default(),
             }),
         })
     }
 
-    pub fn cpu_budget_cores(&self) -> f64 {
-        self.shared.config.cpu_cores * self.shared.config.cpu_ratio
+    pub fn cpu_budget_cores(&self) -> Option<f64> {
+        let config = &self.shared.config;
+        config.cpu_ratio.map(|ratio| config.cpu_cores * ratio)
     }
 
     pub fn set_max_tasks(&self, limit: usize) {
@@ -298,7 +306,7 @@ impl TaskQueue<TaskCell> for FairQueue {
         // call the provider, history helpers, cancellation or task destructors,
         // even after the scheduler mutex has been released.
         loop {
-            let retry_at = self.shared.cpu_budget.retry_at();
+            let retry_at = self.shared.cpu_retry_at();
             let scheduled = match self
                 .shared
                 .scheduler

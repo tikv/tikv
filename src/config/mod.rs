@@ -2502,6 +2502,16 @@ impl Default for MetricConfig {
         }
     }
 }
+
+/// CPU control for the group-fair scheduler, selected at pool creation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReadPoolCpuControl {
+    #[default]
+    CpuBudget,
+    DynamicThreads,
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -2517,6 +2527,8 @@ pub struct UnifiedReadPoolConfig {
     /// global limit across all groups.
     #[online_config(skip)]
     pub max_tasks_per_resource_group: usize,
+    #[online_config(skip)]
+    pub cpu_control: ReadPoolCpuControl,
     /// Group-fair read-pool CPU budget as a fraction of the process CPU quota.
     #[online_config(skip)]
     pub read_cpu_ratio: f64,
@@ -2537,9 +2549,7 @@ pub struct UnifiedReadPoolConfig {
     /// Zero disables decay without changing the service lag limit.
     #[online_config(skip)]
     pub idle_service_lag_half_life: ReadableDuration,
-    /// Automatically adjust the worker count with the legacy scheduler or
-    /// without RC. Group-fair pools keep the configured worker count and
-    /// use a shared CPU gate.
+    /// Adjust worker count unless group-fair uses the shared CPU budget.
     pub auto_adjust_pool_size: bool,
     /// Maximum CPU usage percentage for the unified read pool (0.0-1.0).
     /// When set to 0, uses the busy thread scaling algorithm only.
@@ -2549,7 +2559,7 @@ pub struct UnifiedReadPoolConfig {
     /// - Prevents scale up when it would exceed threshold - 10% leeway Example:
     ///   0.8 means read pool should not use more than 80% of available CPU
     ///   cores.
-    /// Group-fair pools use read-cpu-ratio and keep max-thread-count workers.
+    /// Ignored by group-fair pools using the shared CPU budget.
     pub cpu_threshold: f64,
     // FIXME: Add more configs when they are effective in yatp
 }
@@ -2631,6 +2641,7 @@ impl Default for UnifiedReadPoolConfig {
             stack_size: ReadableSize::mb(DEFAULT_READPOOL_STACK_SIZE_MB),
             max_tasks_per_worker: DEFAULT_READPOOL_MAX_TASKS_PER_WORKER,
             max_tasks_per_resource_group: 65_536,
+            cpu_control: ReadPoolCpuControl::default(),
             read_cpu_ratio: 0.6,
             cpu_refill_interval: ReadableDuration(DEFAULT_CPU_REFILL_INTERVAL),
             slice_precharge: ReadableDuration::micros(500),
@@ -2645,6 +2656,22 @@ impl Default for UnifiedReadPoolConfig {
 #[cfg(test)]
 mod unified_read_pool_tests {
     use super::*;
+
+    #[test]
+    fn test_cpu_control() {
+        let default: UnifiedReadPoolConfig = toml::from_str("").unwrap();
+        assert_eq!(default.cpu_control, ReadPoolCpuControl::CpuBudget);
+        for (name, mode) in [
+            ("cpu-budget", ReadPoolCpuControl::CpuBudget),
+            ("dynamic-threads", ReadPoolCpuControl::DynamicThreads),
+        ] {
+            let cfg: UnifiedReadPoolConfig =
+                toml::from_str(&format!("cpu-control = '{name}'")).unwrap();
+            assert_eq!(cfg.cpu_control, mode);
+            cfg.validate().unwrap();
+        }
+        assert!(toml::from_str::<UnifiedReadPoolConfig>("cpu-control = 'unknown'").is_err());
+    }
 
     #[test]
     fn test_max_idle_service_lag() {
@@ -6197,6 +6224,10 @@ mod tests {
             (
                 "resource-control.read-scheduler".to_owned(),
                 "group-fair".to_owned(),
+            ),
+            (
+                "readpool.unified.cpu-control".to_owned(),
+                "dynamic-threads".to_owned(),
             ),
             (
                 "readpool.unified.cpu-refill-interval".to_owned(),

@@ -96,17 +96,16 @@ impl Dispatch {
         self.cpu_charged = elapsed;
         delta
     }
-    fn charge_cpu(&mut self) {
-        let delta = self.take_cpu_delta();
-        self.shared.cpu_budget.consume(delta);
-    }
     pub(super) fn settle(&mut self) {
         let Some(reservation) = self.reservation.take() else {
             return;
         };
         // Exclude shared CPU accounting from service charged to the group.
         let wall = self.wall_start.elapsed();
-        self.charge_cpu();
+        let delta = self.take_cpu_delta();
+        if let Some(budget) = &self.shared.cpu_budget {
+            budget.consume(delta);
+        }
         self.shared
             .metrics
             .record_worker_poll(wall, self.cpu_charged);
@@ -209,7 +208,11 @@ impl Drop for PollChargeGuard {
 }
 
 pub fn is_fair_cpu_dispatch_active() -> bool {
-    ACTIVE.with(|a| a.borrow().is_some())
+    ACTIVE.with(|a| {
+        a.borrow()
+            .as_ref()
+            .is_some_and(|d| d.borrow().shared.cpu_budget.is_some())
+    })
 }
 
 pub async fn yield_if_fair_cpu_exhausted(now: &mut LazyInstant) -> bool {
@@ -219,13 +222,18 @@ pub async fn yield_if_fair_cpu_exhausted(now: &mut LazyInstant) -> bool {
             return false;
         };
         let mut dispatch = dispatch.borrow_mut();
-        if now.now().saturating_duration_since(dispatch.wall_start) < CPU_CHECKPOINT_MIN_POLL_TIME {
+        if dispatch.shared.cpu_budget.is_none()
+            || now.now().saturating_duration_since(dispatch.wall_start)
+                < CPU_CHECKPOINT_MIN_POLL_TIME
+        {
             return false;
         }
         let delta = dispatch.take_cpu_delta();
         dispatch
             .shared
             .cpu_budget
+            .as_ref()
+            .unwrap()
             .consume_and_retry_at(delta)
             .is_some()
     });
@@ -251,6 +259,6 @@ pub(super) fn cpu_exhausted() -> bool {
         active
             .borrow()
             .as_ref()
-            .is_some_and(|d| d.borrow().shared.cpu_budget.retry_at().is_some())
+            .is_some_and(|d| d.borrow().shared.cpu_retry_at().is_some())
     })
 }

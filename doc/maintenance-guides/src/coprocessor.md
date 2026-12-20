@@ -62,8 +62,8 @@ It is a read-heavy hot path and directly impacts query latency.
   selected semaphore group and tracker, but without an execution deadline or
   background-limiter admission. Semaphore selection matches execution: fair
   pools bypass the legacy shared semaphore, while an explicitly configured
-  Analyze semaphore still applies. Fair-pool live-task limits and the global CPU
-  gate still apply. Completed work is not discarded merely because the
+  Analyze semaphore still applies. Fair-pool live-task limits and the configured
+  CPU control still apply. Completed work is not discarded merely because the
   execution budget expires while waiting for the pool, acquiring a permit,
   merging, or serializing. Every result was already admitted and charged when
   produced; the merge's own CPU is not charged to the group's limiter.
@@ -230,15 +230,15 @@ collection and finalization are in `src/coprocessor/batch.rs`.
 - `RangesScanner` checks its 1 ms time slice after the first operation of a new
   range and every 32 completed get/scan operations, including empty ranges.
   The clock starts at scanner creation and restarts when a scanner yield
-  resumes. The fair read pool checks and charges CPU at poll boundaries for
-  these scans.
+  resumes. The fair read pool measures CPU at poll boundaries for these scans.
 - The read-pool wrapper scopes its time-slice and CPU-budget guard to one
   synchronous poll. After a scan returns, executor work can continue past the
   time slice until the next checkpoint or the end of the poll.
 - Checkpoint changes must preserve streaming range accounting, row order and
   execution/storage statistics, including empty ranges and resumed scans.
-- The fair wrapper checks CPU debt before every inner poll, including inline
-  repolls that bypass queue pop. Exhaustion must use a true scheduler yield.
+- In cpu-budget mode the fair wrapper checks debt before every inner poll,
+  including inline repolls that bypass queue pop. Exhaustion must use a true
+  scheduler yield. Dynamic threads bypass this gate.
 - Fair-task cancellation owns the inner future through a per-task
   `FutureSlot`; cancel must not wait for a running poll or drop that future
   while holding the scheduler or task-slot lock.

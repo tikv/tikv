@@ -109,9 +109,8 @@ Hot contracts to review carefully:
   `compaction_score`, uses `cpu_score`/`io_score` for its own background-quota
   adjustment, and passes `cpu_score` to
   `ResourceGroupManager::online_adjust_resource_quota` so the same signal
-  drives historical foreground throttling in `resource_group.rs`. Legacy
-  read protection can use this signal. The group-fair read queue uses its
-  own CPU budget.
+  drives historical foreground throttling in `resource_group.rs` and the
+  read-pool autoscaler. A fixed CPU budget bypasses the autoscaler.
 - `score.rs` is the shared pressure-scoring module. `compute_resource_scores`
   turns raw CPU/IO/compaction measurements into three independent 0-100
   scores; `pressure_fraction` maps a score onto a `[0, 1]` pressure fraction
@@ -135,7 +134,7 @@ With resource control enabled, TiKV constructs one pool at startup according to
 | Mode | Scheduling and admission | Concurrency and CPU |
 | --- | --- | --- |
 | `legacy` (default) | The priority pool uses `ResourceController`. `enable-fair-scheduling` enables historical Phase 0/1 ordering. `enable-read-admission-control` enables foreground admission based on group debt. | The shared Cop semaphore and the configured read-pool autoscaler retain their existing behavior. |
-| `group-fair` | The queue selects a resource group by priority and weighted VT, then uses MLFQ within that group and priority. Foreground reads use queue admission and bypass historical debt. | The queue bounds live tasks, active dispatches and CPU usage. Ordinary Cop requests bypass the shared semaphore. |
+| `group-fair` | The queue selects a resource group by priority and weighted VT, then uses MLFQ within that group and priority. Foreground reads use queue admission and bypass historical debt. | The queue bounds live tasks and active dispatches. CPU control uses either a budget or worker scaling. Ordinary Cop requests bypass the shared semaphore. |
 
 Without resource control, the existing unified multilevel pool remains in use.
 Both RC modes honor `resource-control.enable-read-pool-remote-penalty`
@@ -148,7 +147,7 @@ The manager builds the group-fair queue with its `FairReadGroups` registry as
 the `GroupProvider`. It allocates this registry only in group-fair mode.
 The provider returns an `Arc<GroupPolicy>` containing canonical name, identity,
 configured priority, positive weight, and retirement state. The fair queue
-owns scheduling VT and the pool-wide CPU gate.
+owns scheduling VT and the optional pool-wide CPU gate.
 
 `Registry` owns the physical queues and `State` owns the service ledger.
 Both use the stable RG generation ID. A `GroupHandle` holds the policy, YATP
@@ -240,13 +239,20 @@ Group-fair read admission and accounting:
   group-fair penalties and reindexes queued groups. Legacy stops accepting
   new charges and retains previously accumulated VT. Write accounting,
   foreground base costs and admission limits are independent.
-- The global CPU gate and live-task limits belong to the unified read pool.
-  There is no Phase bit, historical read-pool CPU floor, pressure-driven
-  target, or recovery-to-core release signal. Group-fair pools keep their
-  configured `max-thread-count`: `auto-adjust-pool-size` and `cpu-threshold`
-  do not control that pool. `read-cpu-ratio` sets its CPU budget, and
-  `cpu-refill-interval` sets the minimum time between refills (10 ms by default).
-  Both are fixed at pool startup.
+- `readpool.unified.cpu-control` selects one control mechanism at startup.
+  The default `cpu-budget` fixes parallelism at `max-thread-count`, ignoring
+  automatic scaling and `cpu-threshold`. Even `read-cpu-ratio = 1.0` enforces
+  the process quota. The minimum refill interval defaults to 10 ms.
+- `dynamic-threads` builds no CPU bucket. Set `auto-adjust-pool-size = true`
+  to reuse the legacy utilization ladder, CPU threshold, pressure target,
+  quiet CPU floor and recovery checks. This works independently of
+  `enable-fair-scheduling`. Only the legacy priority pool changes phases or
+  releases scheduler backpressure. Disabling automatic adjustment restores
+  the configured worker count and leaves the budget disabled.
+- Both modes measure poll CPU and settle wall-time VT. Temporary scaling
+  changes the YATP worker target and the fair queue's dispatch limit together.
+  Live capacity follows configured workers, even if the per-worker limit
+  changes while the pool is scaled down.
 - YATP prestarts surplus physical workers for online growth, and its Custom
   queue can be popped before those workers park. The fair queue therefore
   claims a slot under the scheduling lock. The limit is
@@ -424,7 +430,7 @@ earlier verdict. The names reflect shared historical read/write usage.
 The fair read queue skips the client's whole-pool FIFO `busy_threshold`
 estimate even when no group is classified as noisy: another group's backlog
 does not predict this request's position under weighted RG scheduling and
-MLFQ. Hard live-task caps, background admission, and the global CPU gate still
+MLFQ. Live-task caps, background admission and the chosen CPU control still
 apply. Legacy mode uses the estimate unless read protection is active and the
 manager has identified a noisy group. Non-RC pools retain the estimate-based
 rejection. The aggregate wait gauge describes whole-pool backlog.
@@ -596,8 +602,8 @@ Signals:
   Workers buffer poll CPU, wall time, duration and CPU-gate counts locally,
   flushing on the runner's one-second activity tick, before parking, and at thread exit.
   Budget debits and VT settlement remain immediate.
-- `READ_POOL_CPU_VEC` publishes measured CPU and the configured CPU-budget
-  target for group-fair pools even when their worker count is fixed.
+- `READ_POOL_CPU_VEC` publishes measured CPU and the active controller's
+  target. Dynamic scaling also records historical and baseline CPU.
 
 Start triage with:
 

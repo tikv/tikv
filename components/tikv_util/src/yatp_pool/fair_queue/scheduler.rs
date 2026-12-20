@@ -1079,6 +1079,28 @@ mod tests {
         max_idle_service_lag: Duration,
         idle_service_lag_half_life: Duration,
     ) -> Arc<FairQueue> {
+        queue_with_config(
+            weights,
+            FairQueueConfig {
+                max_idle_service_lag,
+                idle_service_lag_half_life,
+                ..queue_config()
+            },
+        )
+    }
+    fn queue_config() -> FairQueueConfig {
+        FairQueueConfig {
+            max_tasks: 100_000,
+            max_tasks_per_group: 100_000,
+            cpu_cores: 128.0,
+            cpu_ratio: Some(1.0),
+            cpu_refill_interval: DEFAULT_CPU_REFILL_INTERVAL,
+            slice_precharge: Duration::from_micros(500),
+            max_idle_service_lag: DEFAULT_MAX_IDLE_SERVICE_LAG,
+            idle_service_lag_half_life: DEFAULT_IDLE_SERVICE_LAG_HALF_LIFE,
+        }
+    }
+    fn queue_with_config(weights: &[u64], config: FairQueueConfig) -> Arc<FairQueue> {
         let provider = Provider(
             weights
                 .iter()
@@ -1088,19 +1110,10 @@ mod tests {
                 })
                 .collect(),
         );
-        FairQueue::new(
-            Arc::new(provider),
-            FairQueueConfig {
-                max_tasks: 100_000,
-                max_tasks_per_group: 100_000,
-                cpu_cores: 128.0,
-                cpu_ratio: 1.0,
-                cpu_refill_interval: DEFAULT_CPU_REFILL_INTERVAL,
-                slice_precharge: Duration::from_micros(500),
-                max_idle_service_lag,
-                idle_service_lag_half_life,
-            },
-        )
+        FairQueue::new(Arc::new(provider), config)
+    }
+    fn cpu_budget(q: &FairQueue) -> &CpuBudget {
+        q.shared.cpu_budget.as_ref().unwrap()
     }
     fn task(
         queue: &Arc<FairQueue>,
@@ -1769,7 +1782,7 @@ mod tests {
         assert_eq!(q.snapshot().evicted_tasks, 1);
         assert_eq!(q.snapshot().live_tasks, 1);
         q.push(high);
-        q.shared.cpu_budget.set_balance_ns(-1e15);
+        cpu_budget(&q).set_balance_ns(-1e15);
         assert!(matches!(q.pop(), PopResult::Pending { .. }));
         assert!(q.has_ready_task());
         cancel.cancel();
@@ -1878,12 +1891,7 @@ mod tests {
             FairQueueConfig {
                 max_tasks: 100,
                 max_tasks_per_group: 100,
-                cpu_cores: 128.0,
-                cpu_ratio: 1.0,
-                cpu_refill_interval: DEFAULT_CPU_REFILL_INTERVAL,
-                slice_precharge: Duration::from_micros(500),
-                max_idle_service_lag: DEFAULT_MAX_IDLE_SERVICE_LAG,
-                idle_service_lag_half_life: DEFAULT_IDLE_SERVICE_LAG_HALF_LIFE,
+                ..queue_config()
             },
         );
         let ctx = ResourceControlContext {
@@ -2078,7 +2086,7 @@ mod tests {
         ));
         started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         // Keep the sender tasks queued until their group has been retired.
-        q.shared.cpu_budget.set_balance_ns(-1e15);
+        cpu_budget(&q).set_balance_ns(-1e15);
         let metadata = TaskMetadata::from_ctx(&ResourceControlContext {
             resource_group_name: "g1".into(),
             ..Default::default()
@@ -2101,7 +2109,7 @@ mod tests {
                 thread::yield_now();
             }
         });
-        q.shared.cpu_budget.set_balance_ns(1e10);
+        cpu_budget(&q).set_balance_ns(1e10);
         done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         cancelling.join().unwrap();
         pool.shutdown();
@@ -2371,10 +2379,64 @@ mod tests {
     }
 
     #[test]
+    fn polls_without_cpu_budget_still_record_cpu_and_settle_wall_time() {
+        use cpu_time::ThreadTime;
+        use prometheus::IntCounter;
+
+        use crate::yatp_pool::{DefaultTicker, YatpPoolBuilder};
+
+        // A power-of-two weight makes summed VT exact across both polls.
+        let mut q = queue_with_config(
+            &[1024],
+            FairQueueConfig {
+                cpu_ratio: None,
+                ..queue_config()
+            },
+        );
+        assert_eq!(q.cpu_budget_cores(), None);
+        assert!(q.shared.cpu_budget.is_none());
+        // Isolate this worker's measurements from concurrently running pools.
+        let shared = Arc::get_mut(&mut Arc::get_mut(&mut q).unwrap().shared).unwrap();
+        shared.metrics.cpu_nanos = IntCounter::new("cpu", "cpu").unwrap();
+        shared.metrics.wall_nanos = IntCounter::new("wall", "wall").unwrap();
+        let pool = YatpPoolBuilder::new(DefaultTicker::default())
+            .thread_count(1, 1, 1)
+            .build_fair_pool(q.clone());
+        let permit = q.try_acquire(&TaskMetadata::default()).unwrap();
+        let mut extras = Extras::multilevel_default();
+        extras.set_metadata(permit.metadata(vec![]));
+        let (tx, rx) = std::sync::mpsc::channel();
+        pool.spawn(TaskCell::new(
+            permit.wrap(async move {
+                for i in 0..2 {
+                    if i == 1 {
+                        yatp::task::future::reschedule().await;
+                    }
+                    assert!(crate::cooperative_safe_points_active());
+                    let start = ThreadTime::now();
+                    while start.elapsed() < Duration::from_micros(100) {
+                        std::hint::spin_loop();
+                    }
+                }
+                tx.send(()).unwrap();
+            }),
+            extras,
+        ));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        pool.shutdown();
+        assert!(q.shared.metrics.cpu_nanos.get() >= 200_000);
+        let wall = Duration::from_nanos(q.shared.metrics.wall_nanos.get());
+        assert!(wall > Duration::ZERO);
+        assert_eq!(committed(&q, 0), weighted_vt(wall, 1024));
+        assert_eq!(q.snapshot().reserved_vt, 0);
+    }
+
+    #[test]
     fn real_pool_requeue_cancel_and_cpu_tail() {
         use crate::yatp_pool::{DefaultTicker, YatpPoolBuilder};
         let q = queue(&[10_000, 10_000]);
-        let initial_balance = q.shared.cpu_budget.balance_ns();
+        assert_eq!(q.cpu_budget_cores(), Some(128.0));
+        let initial_balance = cpu_budget(&q).balance_ns();
         let pool = YatpPoolBuilder::new(DefaultTicker::default())
             .thread_count(2, 2, 2)
             .build_fair_pool(q.clone());
@@ -2410,7 +2472,7 @@ mod tests {
         assert_eq!(q.snapshot().live_tasks, 0);
         // Every slice is shorter than the checkpoint interval: tail accounting
         // must still consume tokens (no refill during this short workload).
-        assert!(q.shared.cpu_budget.balance_ns() < initial_balance);
+        assert!(cpu_budget(&q).balance_ns() < initial_balance);
     }
 
     #[test]
@@ -2432,7 +2494,7 @@ mod tests {
             permit.wrap(async move {
                 // A scanner yield with no competing work should repoll inline.
                 reschedule().await;
-                task_queue.shared.cpu_budget.set_balance_ns(-1e15);
+                cpu_budget(&task_queue).set_balance_ns(-1e15);
                 tx.send(()).unwrap();
                 reschedule().await;
                 tx.send(()).unwrap();
@@ -2460,7 +2522,7 @@ mod tests {
                 .issued(8),
             2
         );
-        q.shared.cpu_budget.set_balance_ns(1e9);
+        cpu_budget(&q).set_balance_ns(1e9);
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         pool.shutdown();
         assert_eq!(q.snapshot().live_tasks, 0);
@@ -2586,7 +2648,7 @@ mod tests {
             .build_fair_pool(q.clone());
         let (cancel, io_tx, dropped_rx) = spawn_external_io_waiter(&q, &pool);
         // Cleanup must not require normal CPU-budget admission.
-        q.shared.cpu_budget.set_balance_ns(-1e15);
+        cpu_budget(&q).set_balance_ns(-1e15);
         cancel.cancel();
         dropped_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(q.snapshot().live_tasks, 0);
@@ -2860,11 +2922,11 @@ mod tests {
         assert!(!q.has_ready_task());
         q.push(high);
         assert!(q.has_ready_task());
-        q.shared.cpu_budget.set_balance_ns(-1e15);
+        cpu_budget(&q).set_balance_ns(-1e15);
         // The preemption hint stays true, but dispatch still needs credit.
         assert!(q.has_ready_task());
         assert!(matches!(q.pop(), PopResult::Pending { .. }));
-        q.shared.cpu_budget.set_balance_ns(1e10);
+        cpu_budget(&q).set_balance_ns(1e10);
         assert!(q.has_ready_task());
         cancel.cancel();
         assert!(!q.shared.scheduler.has_queued_task());
@@ -2891,7 +2953,7 @@ mod tests {
     fn stale_empty_hint_cannot_hide_throttled_work() {
         let q = queue(&[10_000]);
         q.push(task(&q, 0, 1, None).0);
-        q.shared.cpu_budget.set_balance_ns(-1e15);
+        cpu_budget(&q).set_balance_ns(-1e15);
         // Simulate a worker missing the nonempty publication. Returning Empty
         // here would allow an indefinite park with a queued task.
         q.shared

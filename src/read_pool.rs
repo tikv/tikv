@@ -48,7 +48,7 @@ use yatp::{
 
 use self::metrics::*;
 use crate::{
-    config::{UNIFIED_READPOOL_MIN_CONCURRENCY, UnifiedReadPoolConfig},
+    config::{ReadPoolCpuControl, UNIFIED_READPOOL_MIN_CONCURRENCY, UnifiedReadPoolConfig},
     storage::kv::{Engine, FlowStatsReporter, destroy_tls_engine, set_tls_engine},
 };
 
@@ -586,19 +586,22 @@ impl ReadPoolHandle {
     }
 
     pub fn set_max_tasks_per_worker(&mut self, tasks_per_thread: usize) {
+        self.set_max_tasks(tasks_per_thread.saturating_mul(self.get_normal_pool_size()));
+    }
+
+    fn set_max_tasks(&mut self, limit: usize) {
         match self {
             ReadPoolHandle::FuturePools { .. } => {
                 unreachable!()
             }
             ReadPoolHandle::Yatp {
                 max_tasks,
-                pool_size,
                 scheduler,
                 ..
             } => {
-                *max_tasks = tasks_per_thread.saturating_mul(*pool_size);
+                *max_tasks = limit;
                 if let Some(queue) = scheduler.fair_queue() {
-                    queue.set_max_tasks(*max_tasks);
+                    queue.set_max_tasks(limit);
                 }
             }
         }
@@ -644,6 +647,10 @@ impl ReadPoolHandle {
 
     pub(crate) fn uses_group_fair_queue(&self) -> bool {
         self.group_fair_queue().is_some()
+    }
+
+    fn cpu_budget_cores(&self) -> Option<f64> {
+        self.group_fair_queue()?.cpu_budget_cores()
     }
 
     /// Bytes, not `&str`: most requests never need the name, so skip UTF-8.
@@ -868,15 +875,16 @@ pub fn build_yatp_read_pool_with_name<E: Engine, R: FlowStatsReporter>(
             max_tasks,
             max_tasks_per_group: config.max_tasks_per_resource_group,
             cpu_cores: SysQuota::cpu_cores_quota(),
-            cpu_ratio: config.read_cpu_ratio,
+            cpu_ratio: (config.cpu_control == ReadPoolCpuControl::CpuBudget)
+                .then_some(config.read_cpu_ratio),
             cpu_refill_interval: config.cpu_refill_interval.0,
             slice_precharge: config.slice_precharge.0,
             max_idle_service_lag: config.max_idle_service_lag.0,
             idle_service_lag_half_life: config.idle_service_lag_half_life.0,
         }) {
-            if config.cpu_threshold != 0.0 {
+            if config.cpu_threshold != 0.0 && queue.cpu_budget_cores().is_some() {
                 warn!(
-                    "readpool.unified.cpu-threshold is ignored with group-fair scheduling; use read-cpu-ratio"
+                    "readpool.unified.cpu-threshold is ignored in cpu-budget mode, use read-cpu-ratio"
                 );
             }
             // Reserve workers may pop from a custom queue before parking.
@@ -1085,6 +1093,7 @@ impl Runnable for ReadPoolConfigRunner {
                     // Explicit configuration changes update shared capacity;
                     // transient worker scaling does not shrink the RC limit.
                     if let Some(tasks_per_worker) = fair_tasks_per_worker {
+                        self.max_thread_count = s;
                         self.handle.set_max_tasks_per_worker(tasks_per_worker);
                     }
                     self.core_thread_count = s;
@@ -1096,13 +1105,19 @@ impl Runnable for ReadPoolConfigRunner {
                 self.auto_adjust = s;
             }
             Task::MaxTasksPerWorker(s) => {
-                self.handle.set_max_tasks_per_worker(s);
+                if self.handle.uses_group_fair_queue() {
+                    // Capacity follows the configured size even during scale-in.
+                    self.handle
+                        .set_max_tasks(s.saturating_mul(self.core_thread_count));
+                } else {
+                    self.handle.set_max_tasks_per_worker(s);
+                }
             }
             Task::CpuThreshold(s) => {
                 self.cpu_threshold = s;
-                if self.handle.uses_group_fair_queue() {
+                if s != 0.0 && self.handle.cpu_budget_cores().is_some() {
                     warn!(
-                        "readpool.unified.cpu-threshold is ignored with group-fair scheduling; use read-cpu-ratio"
+                        "readpool.unified.cpu-threshold is ignored in cpu-budget mode, use read-cpu-ratio"
                     );
                 }
             }
@@ -1147,33 +1162,36 @@ impl ReadPoolConfigRunner {
         }
     }
 
-    // Adjust pool size using based on thread utilization or cpu utilization.
+    // Adjust pool size based on thread utilization or CPU pressure.
     fn adjust_pool_size(&mut self) {
         let read_pool_cpu = self.cpu_time_tracker.get_unified_read_pool_cpu();
         READ_POOL_CPU_VEC
             .with_label_values(&["current"])
             .set(read_pool_cpu * 100.0);
-        let manager = match &self.handle {
-            ReadPoolHandle::Yatp {
-                scheduler: UnifiedReadScheduler::GroupFair { queue, .. },
-                ..
-            } => {
-                // Gate-induced idle time must not shrink the pool below its CPU budget.
-                READ_POOL_CPU_VEC
-                    .with_label_values(&["target"])
-                    .set(queue.cpu_budget_cores() * 100.0);
-                self.reset_thread_count();
-                return;
-            }
-            ReadPoolHandle::Yatp { scheduler, .. } => scheduler.manager().cloned(),
+        if let Some(cores) = self.handle.cpu_budget_cores() {
+            // Gate-induced idle time must not shrink the pool below its CPU budget.
+            READ_POOL_CPU_VEC
+                .with_label_values(&["target"])
+                .set(cores * 100.0);
+            self.reset_thread_count();
+            return;
+        }
+        let scheduler = match &self.handle {
+            ReadPoolHandle::Yatp { scheduler, .. } => scheduler,
             _ => unreachable!(),
+        };
+        // Pressure controls the whole pool. Only the legacy priority queue
+        // may change per-group phases or release scheduler backpressure.
+        let legacy = match scheduler {
+            UnifiedReadScheduler::Priority { manager, .. } => Some(manager.clone()),
+            _ => None,
         };
         let configured_cpu = if self.cpu_threshold > 0.0 {
             self.cpu_threshold * SysQuota::cpu_cores_quota()
         } else {
             SysQuota::cpu_cores_quota()
         };
-        let (target_cpu_cores, scale_out_allowed) = match &manager {
+        let (target_cpu_cores, scale_out_allowed) = match scheduler.manager() {
             Some(manager) if self.auto_adjust => (
                 configured_cpu.min(
                     manager
@@ -1188,7 +1206,7 @@ impl ReadPoolConfigRunner {
             .set(target_cpu_cores * 100.0);
         if !self.auto_adjust {
             self.reset_thread_count();
-            if let Some(manager) = manager {
+            if let Some(manager) = legacy {
                 manager.reset_group_priorities();
             }
             return;
@@ -1231,6 +1249,9 @@ impl ReadPoolConfigRunner {
                 ),
                 1, // minimum 1 running thread
             )
+            // A sample spanning a resize can still include retired workers.
+            // Never grow the pool in response to CPU pressure.
+            .min(self.cur_thread_count)
         } else if busy_cpu_scale_out {
             self.cur_thread_count + 1
         } else if busy_thread_scale_in {
@@ -1242,7 +1263,7 @@ impl ReadPoolConfigRunner {
         };
 
         self.set_thread_count(new_thread_count);
-        if let Some(manager) = manager {
+        if let Some(manager) = legacy {
             if busy_cpu_scale_in {
                 manager.deprioritize_over_quota_groups();
             } else if self.cur_thread_count == self.core_thread_count {
@@ -1967,11 +1988,13 @@ mod tests {
     fn test_runner(
         auto_adjust: bool,
         resource_manager: Option<Arc<ResourceGroupManager>>,
-    ) -> (ReadPoolConfigRunner, tikv_util::worker::Worker) {
+        cpu_control: ReadPoolCpuControl,
+    ) -> (ReadPoolConfigRunner, ReadPool) {
         let config = UnifiedReadPoolConfig {
             min_thread_count: 1,
             max_thread_count: 8,
             max_tasks_per_worker: 4,
+            cpu_control,
             auto_adjust_pool_size: auto_adjust,
             ..Default::default()
         };
@@ -1985,7 +2008,6 @@ mod tests {
             false,
         );
         let handle = pool.handle();
-        let worker = Worker::new("test-worker");
         let runner = ReadPoolConfigRunner {
             interval: Duration::from_secs(10),
             sender: std::sync::mpsc::sync_channel(10).0,
@@ -1999,7 +2021,7 @@ mod tests {
             auto_adjust,
             cpu_threshold: config.cpu_threshold,
         };
-        (runner, worker)
+        (runner, pool)
     }
 
     #[test]
@@ -2007,7 +2029,7 @@ mod tests {
         // Auto-adjust on with no resource manager still runs the original
         // thread-utilization ladder; with it off the pool must not move. Same
         // conditions either way, so the only variable is the gate itself.
-        let (mut runner, worker) = test_runner(true, None);
+        let (mut runner, _pool) = test_runner(true, None, ReadPoolCpuControl::CpuBudget);
         let before = runner.cur_thread_count;
         runner.adjust_pool_size();
         assert_eq!(
@@ -2015,16 +2037,14 @@ mod tests {
             before - 1,
             "an idle pool should scale in by one step"
         );
-        worker.stop();
 
-        let (mut runner, worker) = test_runner(false, None);
+        let (mut runner, _pool) = test_runner(false, None, ReadPoolCpuControl::CpuBudget);
         let before = runner.cur_thread_count;
         runner.adjust_pool_size();
         assert_eq!(
             runner.cur_thread_count, before,
             "auto-adjust off must leave the pool at its configured size"
         );
-        worker.stop();
     }
 
     #[test]
@@ -2091,7 +2111,8 @@ mod tests {
             enable_fair_scheduling: true,
             ..Default::default()
         }));
-        let (mut runner, worker) = test_runner(true, Some(manager.clone()));
+        let (mut runner, _pool) =
+            test_runner(true, Some(manager.clone()), ReadPoolCpuControl::CpuBudget);
         let controller = match &runner.handle {
             ReadPoolHandle::Yatp {
                 scheduler: UnifiedReadScheduler::Priority { controller, .. },
@@ -2116,13 +2137,12 @@ mod tests {
         runner.adjust_pool_size();
         assert_eq!(runner.cur_thread_count, runner.core_thread_count);
         assert!(controller.get_priority(group.as_bytes(), CommandPri::Normal) < phase_one);
-        worker.stop();
     }
 
     #[test]
     fn test_fair_pool_keeps_configured_workers() {
         let manager = fair_group_manager();
-        let (mut runner, worker) = test_runner(true, Some(manager));
+        let (mut runner, _pool) = test_runner(true, Some(manager), ReadPoolCpuControl::CpuBudget);
         runner.cpu_threshold = 0.01;
         runner.cpu_time_tracker.set_test_cpu_utilization(100.0);
         // Neither a low legacy CPU threshold nor apparent idle time caused by
@@ -2131,7 +2151,60 @@ mod tests {
             runner.adjust_pool_size();
             assert_eq!(runner.cur_thread_count, runner.core_thread_count);
         }
-        worker.stop();
+    }
+
+    #[test]
+    fn test_fair_dynamic_threads_follow_pressure_without_legacy_protections() {
+        let manager = fair_group_manager();
+        let (mut runner, _pool) = test_runner(
+            true,
+            Some(manager.clone()),
+            ReadPoolCpuControl::DynamicThreads,
+        );
+        let queue = runner.handle.group_fair_queue().unwrap().clone();
+        assert_eq!(queue.cpu_budget_cores(), None);
+        assert!(!manager.protects_reads());
+
+        manager.set_bg_cpu_at_floor(true);
+        manager.online_adjust_resource_quota(90.0);
+        runner.cpu_time_tracker.set_test_cpu_utilization(4.0);
+        for _ in 0..8 {
+            runner.adjust_pool_size();
+        }
+        let reduced = runner.cur_thread_count;
+        assert!(reduced < 8);
+        assert!(!manager.read_pool_scale_up_allowed());
+
+        // Changing the per-worker limit under pressure must still allow
+        // three live requests per configured worker, including IO waiters.
+        runner.run(Task::MaxTasksPerWorker(3));
+        let permits: Vec<_> = (0..24)
+            .map(|_| queue.try_acquire(&TaskMetadata::default()).unwrap())
+            .collect();
+        assert!(queue.try_acquire(&TaskMetadata::default()).is_none());
+        drop(permits);
+
+        manager.online_adjust_resource_quota(10.0);
+        runner.cpu_time_tracker.set_test_cpu_utilization(0.1);
+        runner.adjust_pool_size();
+        assert_eq!(runner.cur_thread_count, reduced + 1);
+        runner.run(Task::AutoAdjust(false));
+        runner.adjust_pool_size();
+        assert_eq!(runner.cur_thread_count, 8);
+        assert_eq!(queue.cpu_budget_cores(), None);
+
+        // The next load sample may include workers from before the resize.
+        runner.run(Task::PoolSize(2));
+        runner.run(Task::AutoAdjust(true));
+        manager.online_adjust_resource_quota(90.0);
+        runner.cpu_time_tracker.set_test_cpu_utilization(7.0);
+        runner.adjust_pool_size();
+        assert!(runner.cur_thread_count <= 2);
+        assert_eq!(runner.max_thread_count, 2);
+        let _permits: Vec<_> = (0..6)
+            .map(|_| queue.try_acquire(&TaskMetadata::default()).unwrap())
+            .collect();
+        assert!(queue.try_acquire(&TaskMetadata::default()).is_none());
     }
 
     #[test]

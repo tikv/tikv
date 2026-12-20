@@ -1231,9 +1231,9 @@ impl ResourceGroupManager {
         }
 
         self.adjust_group_throttling(cpu_score, under_pressure);
-        if !self.uses_group_fair_scheduler() {
-            self.adjust_group_scheduling_at(cpu_score, under_pressure, now);
-        }
+        // Publish the same pressure signal for both schedulers. Only the
+        // thread autoscaler consumes it, independently of group attribution.
+        self.adjust_group_scheduling_at(cpu_score, under_pressure, now);
     }
 
     /// Brings every tracker up to `now`. Must precede detection.
@@ -1499,6 +1499,13 @@ impl ResourceGroupManager {
         }
     }
 
+    // Group-fair opts into pressure feedback by selecting dynamic threads.
+    // The legacy switch only couples that feedback to two-phase scheduling
+    // for priority pools.
+    fn uses_read_pool_pressure(&self) -> bool {
+        self.uses_group_fair_scheduler() || self.config.value().enable_fair_scheduling
+    }
+
     /// The read pool's target CPU in cores, or INFINITY once pressure clears.
     pub fn compute_read_pool_target_cpu(&self, read_pool_cpu: f64, interval_secs: f64) -> f64 {
         self.compute_read_pool_target_cpu_at(read_pool_cpu, interval_secs, RuTracker::now_secs())
@@ -1528,7 +1535,7 @@ impl ResourceGroupManager {
         // The floor and metrics above are kept current either way, so
         // re-enabling fair scheduling doesn't start from a stale floor; only
         // the ceiling itself is gated.
-        if self.config.value().enable_fair_scheduling && self.read_pool_cpu_pressure() > 0.0 {
+        if self.uses_read_pool_pressure() && self.read_pool_cpu_pressure() > 0.0 {
             (read_pool_cpu * THROTTLE_DECREASE_FACTOR).max(floor_cpu)
         } else {
             f64::INFINITY
@@ -1539,9 +1546,7 @@ impl ResourceGroupManager {
     /// leeway threshold) on the last `adjust_group_scheduling` tick, i.e. the
     /// unified read pool may scale its thread count up toward its max.
     pub fn read_pool_scale_up_allowed(&self) -> bool {
-        // Without fair scheduling there is nothing holding the pool back.
-        !self.config.value().enable_fair_scheduling
-            || self.read_pool_scale_up_allowed.load(Ordering::Relaxed)
+        !self.uses_read_pool_pressure() || self.read_pool_scale_up_allowed.load(Ordering::Relaxed)
     }
 
     /// The token-bucket debt delay for `group`, or `None` if not throttled.
@@ -2510,7 +2515,7 @@ pub(crate) mod tests {
                     max_tasks: 8,
                     max_tasks_per_group: 8,
                     cpu_cores: 1.0,
-                    cpu_ratio: 1.0,
+                    cpu_ratio: Some(1.0),
                     cpu_refill_interval: Duration::from_millis(1),
                     slice_precharge: Duration::from_micros(50),
                     max_idle_service_lag: Duration::from_secs(1),

@@ -13,8 +13,8 @@
 //! fraction via [`pressure_fraction`], over its own
 //! `(bg_cpu_throttle_threshold, fg_cpu_throttle_threshold)` range.
 //! Foreground throttling adjusts historical CPU rates with
-//! `resource_group.rs::adjust_group_throttling`. Legacy read pools also use
-//! the score for their thread-count target; group-fair pools use a CPU budget.
+//! `resource_group.rs::adjust_group_throttling`. The read-pool autoscaler
+//! also uses the score in legacy and group-fair dynamic-threads mode.
 
 use std::time::Duration;
 
