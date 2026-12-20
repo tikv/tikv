@@ -958,6 +958,48 @@ async fn test_abort_unlocking() {
 }
 
 #[tokio::test]
+async fn test_invalid_entry_size_releases_cache_before_load() {
+    use tokio::time::{Duration, timeout};
+
+    let st = TmpStorage::create();
+    let files = [41, 42].map(|ts| {
+        [LogFileBuilder::from_iter(
+            KvGen::new([(1, 1, ts)].into_iter(), |_| vec![42]),
+            |_| {},
+        )]
+    });
+    let mut meta = crate::test_util::save_many_logs_files("data", files, st.storage().as_ref())
+        .await
+        .unwrap();
+    // A single entry needs at least eight bytes for its two length fields.
+    meta.file_groups[0].data_files_info[0].length = 7;
+    let bytes = meta.write_to_bytes().unwrap();
+    st.storage()
+        .write(
+            "v1/backupmeta/data.meta",
+            futures::io::Cursor::new(&bytes).into(),
+            bytes.len() as u64,
+        )
+        .await
+        .unwrap();
+
+    // The collector must wait for the first worker to release its reservation
+    // before it can yield the second file and the executor can drain the joins.
+    let mut exec = create_compaction(st.backend());
+    exec.max_concurrent_subcompaction = 3;
+    exec.cfg.physical_file_cache_capacity =
+        meta.file_groups[0].length.max(meta.file_groups[1].length);
+    let err = timeout(
+        Duration::from_secs(5),
+        exec.run_with_storage_async(st.storage().clone(), SaveMeta::default()),
+    )
+    .await
+    .expect("collector stalled waiting for cache capacity")
+    .unwrap_err();
+    assert!(err.to_string().contains("invalid entry size"), "{err}");
+}
+
+#[tokio::test]
 async fn test_drain_reports_failure_before_slow_compaction() {
     use tokio::time::{Duration, timeout};
 

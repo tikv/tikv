@@ -2972,6 +2972,9 @@ impl BackupStreamConfig {
             )
             .into());
         }
+        if self.file_size_limit.0 == 0 {
+            return Err("log-backup.file-size-limit must be greater than zero".into());
+        }
         if self.initial_scan_concurrency == 0 {
             return Err("the `initial_scan_concurrency` shouldn't be zero".into());
         }
@@ -5526,6 +5529,11 @@ mod tests {
         backup_stream_cfg.initial_scan_rate_limit.0 = 1024;
         backup_stream_cfg.validate().unwrap();
         backup_stream_cfg.initial_scan_rate_limit.0 = 2048;
+        backup_stream_cfg.validate().unwrap();
+
+        backup_stream_cfg.file_size_limit = ReadableSize(0);
+        backup_stream_cfg.validate().unwrap_err();
+        backup_stream_cfg.file_size_limit = ReadableSize(1);
         backup_stream_cfg.validate().unwrap();
     }
 

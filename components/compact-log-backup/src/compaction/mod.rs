@@ -25,10 +25,19 @@ pub struct Input {
 }
 
 impl Input {
-    fn key_value_size(&self) -> u64 {
+    fn key_value_size(&self) -> crate::Result<u64> {
         // Each encoded entry includes two u32 lengths for its key and value.
         const HEADER_SIZE_PER_ENTRY: u64 = std::mem::size_of::<u32>() as u64 * 2;
-        self.file_real_size - HEADER_SIZE_PER_ENTRY * self.num_of_entries
+        HEADER_SIZE_PER_ENTRY
+            .checked_mul(self.num_of_entries)
+            .and_then(|headers| self.file_real_size.checked_sub(headers))
+            .ok_or_else(|| {
+                crate::ErrorKind::Other(format!(
+                    "invalid entry size for {:?}: {} bytes cannot hold {} entry headers",
+                    self.id, self.file_real_size, self.num_of_entries
+                ))
+                .into()
+            })
     }
 }
 

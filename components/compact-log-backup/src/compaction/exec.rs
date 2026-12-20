@@ -299,7 +299,6 @@ where
     ) -> Result<impl Iterator<Item = Vec<Record>>> {
         let mut eext = ExecuteAllExt::default();
         eext.max_concurrency = ext.max_load_concurrency;
-        let _cache_refs = self.source.cache_input_refs(&c.inputs);
 
         let items = super::util::execute_all_ext(
             c.inputs
@@ -451,16 +450,19 @@ where
     ) -> Result<SubcompactionResult> {
         let mut result = SubcompactionResult::of(c);
         let c = &result.origin;
+        // The collector has already reserved these files, even if validation fails.
+        let cache_refs = self.source.cache_input_refs(&c.inputs);
         for input in &c.inputs {
             if let Some(v) = result.expected_crc64.as_mut() {
                 *v ^= input.crc64xor;
             }
+            result.expected_size += input.key_value_size()?;
             result.expected_keys += input.num_of_entries;
-            result.expected_size += input.key_value_size();
         }
 
         let begin = Instant::now();
         let items = self.load(c, &mut ext).await?;
+        drop(cache_refs);
         self.compact_stat.load_duration += begin.saturating_elapsed();
 
         let begin = Instant::now();
