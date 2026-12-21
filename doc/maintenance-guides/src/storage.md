@@ -117,7 +117,9 @@ High-risk contracts:
   holds the pessimistic lock. A missing lock requires comparison during amendment.
 - Keep the value and its commit timestamp together through lock waits. The
   `return_value_commit_ts` flag controls response encoding and the estimated
-  network bytes in `AcquirePessimisticLock`, independently of version checks.
+  network bytes independently of version checks. A waiting key contributes
+  no response bytes until it finishes. Resumed Force Lock batches use each
+  original request's flag when estimating the response size.
 
 ### Raw KV
 
@@ -214,6 +216,14 @@ High-risk contracts:
 
 - scheduler latency, latch wait, and pending-write signals
 - MVCC conflict, read, and GC-related metrics
+  - `tikv_storage_mvcc_conflict_counter{type="expected_commit_ts_mismatch"}`
+    counts rejected comparisons, including attempts that TiDB later retries.
+  - `tikv_storage_mvcc_row_version_check_total` counts each comparison by
+    `type` (`acquire_pessimistic_lock`, `prewrite` including Flush, or
+    `amend_pessimistic_lock`). `skip_locked` counts prewrites that reuse a
+    held lock. An amendment is counted once, even when the request allowed
+    skipping. Scheduler workers flush these local counters on their metrics
+    tick. A single row can contribute at both lock acquisition and prewrite.
 - flow-control and memory-quota behavior
   - `tikv_scheduler_memtable` is refreshed during active `memtable_init` tick
     recovery checks and `tikv_scheduler_l0` is refreshed during L0 recovery

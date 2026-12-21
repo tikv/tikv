@@ -41,7 +41,8 @@ fn make_waiter(
         key: key.clone(),
         lock_hash: key.gen_hash(),
         parameters: PessimisticLockParameters {
-            expected: None,
+            expected_commit_ts: None,
+            return_value_commit_ts: false,
             pb_ctx: Default::default(),
             primary: b"cancel-requeue".to_vec(),
             start_ts: start_ts.into(),

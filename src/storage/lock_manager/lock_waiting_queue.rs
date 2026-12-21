@@ -787,7 +787,8 @@ mod tests {
             );
 
             let parameters = PessimisticLockParameters {
-                expected: None,
+                expected_commit_ts: None,
+                return_value_commit_ts: false,
                 pb_ctx: Default::default(),
                 primary: key.to_owned(),
                 start_ts,

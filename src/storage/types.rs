@@ -156,7 +156,10 @@ pub struct PrewriteResult {
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(test, derive(Default))]
 pub struct PessimisticLockParameters {
-    pub expected: Option<TimeStamp>,
+    /// None skips validation. Some(0) requires an absent row.
+    pub expected_commit_ts: Option<TimeStamp>,
+    /// A resumed batch may contain keys from requests with different options.
+    pub return_value_commit_ts: bool,
     pub pb_ctx: kvrpcpb::Context,
     pub primary: Vec<u8>,
     pub start_ts: TimeStamp,
@@ -187,7 +190,7 @@ pub enum PessimisticLockKeyResult {
     /// The lock is acquired successfully, returning no additional information.
     Empty,
     /// The lock is acquired successfully, and the previous value is read and
-    /// returned.
+    /// returned with its commit timestamp (zero for an absent key).
     Value(Option<Value>, TimeStamp),
     /// The lock is acquired successfully, and also checked if the key exists
     /// previously.
@@ -200,6 +203,8 @@ pub enum PessimisticLockKeyResult {
         /// The `commit_ts` of the latest Write record found on this key. This
         /// is also the actual `for_update_ts` written to the lock.
         conflict_ts: TimeStamp,
+        /// Commit timestamp of the returned Put, or zero for absence.
+        /// The conflicting Write above may itself be a Lock or Rollback.
         value_commit_ts: TimeStamp,
     },
     /// The key is already locked and lock-waiting is needed.
@@ -209,6 +214,21 @@ pub enum PessimisticLockKeyResult {
 }
 
 impl PessimisticLockKeyResult {
+    pub(crate) fn estimate_resp_size(&self, return_value_commit_ts: bool) -> u64 {
+        let version_bytes = if return_value_commit_ts { 8 } else { 0 };
+        match self {
+            // No response is sent until the waiter finishes.
+            Self::Waiting => 0,
+            Self::Empty | Self::Failed(_) => 1, // type only, excluding error text
+            Self::Existence(_) => 2,
+            Self::Value(value, _) => version_bytes + value.as_ref().map_or(0, |v| v.len() as u64),
+            Self::LockedWithConflict { value, .. } => {
+                // Type, existence, conflict timestamp, optional value timestamp and value.
+                10 + version_bytes + value.as_ref().map_or(0, |v| v.len() as u64)
+            }
+        }
+    }
+
     pub fn new_success(
         need_value: bool,
         need_check_existence: bool,
@@ -439,31 +459,10 @@ impl PessimisticLockResults {
     }
 
     pub fn estimate_resp_size(&self, return_value_commit_ts: bool) -> u64 {
-        let version_bytes = if return_value_commit_ts { 8 } else { 0 };
-        AsRef::<Vec<PessimisticLockKeyResult>>::as_ref(&self.0)
+        self.0
             .iter()
-            .map(|res| {
-                match res {
-                    PessimisticLockKeyResult::Empty => 1,
-                    PessimisticLockKeyResult::Value(v, _) => {
-                        version_bytes + v.as_ref().map_or(0, |v| v.len() as u64)
-                    }
-                    PessimisticLockKeyResult::Existence(_) => {
-                        2 // type + bool
-                    }
-                    PessimisticLockKeyResult::LockedWithConflict { value, .. } => {
-                        // Type, existence, conflict timestamp, optional value timestamp and value.
-                        10 + version_bytes + value.as_ref().map_or(0, |v| v.len() as u64)
-                    }
-                    PessimisticLockKeyResult::Waiting => {
-                        1 // for test only 
-                    }
-                    PessimisticLockKeyResult::Failed(_) => {
-                        1 // type, ignoring error message
-                    }
-                }
-            })
-            .sum::<u64>()
+            .map(|res| res.estimate_resp_size(return_value_commit_ts))
+            .sum()
     }
 }
 
@@ -547,7 +546,10 @@ mod tests {
                 value_commit_ts: 110.into(),
             },
         ]);
+        let waiting = PessimisticLockResults(vec![PessimisticLockKeyResult::Waiting]);
         for enabled in [false, true] {
+            // Waiting defers the response until the key is resumed.
+            assert_eq!(waiting.estimate_resp_size(enabled), 0);
             let (values, missing, versions) = normal.clone().into_legacy_values(enabled);
             assert_eq!(values, vec![vec![1], vec![]]);
             assert_eq!(missing, vec![false, true]);

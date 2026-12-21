@@ -95,6 +95,8 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
             .get_write_with_commit_ts(key, ts, Some(self.start_ts))
     }
 
+    /// Resolve an already loaded Write CF head to its visible Put, skipping
+    /// Lock and Rollback records. Pass None only when the seek found no write.
     pub fn data_write_from(
         &mut self,
         key: &Key,

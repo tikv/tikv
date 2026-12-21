@@ -7,6 +7,7 @@ use std::{
 
 // #[PerformanceCriticalPath]
 use kvproto::kvrpcpb::ExtraOp;
+use resource_metering::record_network_out_bytes;
 use txn_types::{Key, OldValues, TimeStamp, insert_old_value_if_resolved};
 
 use crate::storage::{
@@ -98,6 +99,7 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLockR
 
         let total_keys = self.items.len();
         let mut res = PessimisticLockResults::with_capacity(total_keys);
+        let mut response_bytes = 0;
         let mut encountered_locks = vec![];
         let need_old_value = context.extra_op == ExtraOp::ReadOldValue;
         let mut old_values = OldValues::default();
@@ -139,7 +141,8 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLockR
             let txn = txn.as_mut().unwrap();
             let reader = reader.as_mut().unwrap();
 
-            match acquire_pessimistic_lock(
+            let return_value_commit_ts = params.return_value_commit_ts;
+            let result = match acquire_pessimistic_lock(
                 txn,
                 reader,
                 key.clone(),
@@ -154,10 +157,9 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLockR
                 params.lock_only_if_exists,
                 true,
                 false,
-                params.expected,
+                params.expected_commit_ts,
             ) {
                 Ok((key_res, old_value)) => {
-                    res.push(key_res);
                     new_locked_keys.push((params.start_ts, key.clone()));
 
                     insert_old_value_if_resolved(
@@ -167,14 +169,15 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLockR
                         old_value,
                         None,
                     );
+                    key_res
                 }
                 Err(MvccError(box MvccErrorInner::KeyIsLocked(lock_info))) => {
                     let mut lock_info =
                         WriteResultLockInfo::new(lock_info, params, key, should_not_exist, false);
                     lock_info.lock_wait_token = lock_wait_token;
                     lock_info.req_states = Some(req_states);
-                    res.push(PessimisticLockKeyResult::Waiting);
                     encountered_locks.push(lock_info);
+                    PessimisticLockKeyResult::Waiting
                 }
                 Err(MvccError(box MvccErrorInner::NotInShrinkMode(shared_locks))) => {
                     // TODO(slock): Currently we just let the resumed item wait without setting the
@@ -189,8 +192,8 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLockR
                     );
                     lock_info.lock_wait_token = lock_wait_token;
                     lock_info.req_states = Some(req_states);
-                    res.push(PessimisticLockKeyResult::Waiting);
                     encountered_locks.push(lock_info);
+                    PessimisticLockKeyResult::Waiting
                 }
                 Err(e) => {
                     // Failed without acquiring the lock, so no release will wake up the
@@ -209,12 +212,13 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLockR
                         key,
                         true,
                     )));
-                    res.push(PessimisticLockKeyResult::Failed(
-                        StorageError::from(Error::from(e)).into(),
-                    ));
+                    PessimisticLockKeyResult::Failed(StorageError::from(Error::from(e)).into())
                 }
             };
+            response_bytes += result.estimate_resp_size(return_value_commit_ts);
+            res.push(result);
         }
+        record_network_out_bytes(response_bytes);
 
         if let Some(mut txn) = txn {
             if !txn.is_empty() {
@@ -371,7 +375,8 @@ mod tests {
         let for_update_ts = for_update_ts.into();
         assert!(for_update_ts >= start_ts);
         let parameters = PessimisticLockParameters {
-            expected: None,
+            expected_commit_ts: None,
+            return_value_commit_ts: false,
             pb_ctx: Context::default(),
             primary: key.to_vec(),
             start_ts,
@@ -442,11 +447,14 @@ mod tests {
         must_prewrite_put(&mut engine, b"k2", b"v2", b"k1", 30);
         must_prewrite_put(&mut engine, b"k3", b"v3", b"k3", 28);
         must_commit(&mut engine, b"k3", 28, 29);
+        // Only k2 requests a version. It must retain that flag when it waits again.
+        let mut waiting = make_lock_waiting(b"k2", 32, 32, true, false);
+        waiting.parameters.return_value_commit_ts = true;
         let res = must_success(
             &mut engine,
             vec![
                 make_lock_waiting(b"k1", 31, 31, false, false),
-                make_lock_waiting(b"k2", 32, 32, false, false),
+                waiting,
                 make_lock_waiting(b"k3", 33, 33, true, false),
                 make_lock_waiting(b"k4", 34, 34, false, true),
                 make_lock_waiting(b"k5", 35, 35, false, false),

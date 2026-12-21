@@ -1,28 +1,37 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
+use kvproto::kvrpcpb::WriteConflictReason;
 use tikv_kv::Snapshot;
 use txn_types::{Key, LastChange, OldValue, TimeStamp, Write, WriteType};
 
-use crate::storage::mvcc::{MvccTxn, Result, SnapshotReader, TxnCommitRecord};
+use crate::storage::mvcc::{
+    ErrorInner, MvccTxn, Result, SnapshotReader, TxnCommitRecord,
+    metrics::{MVCC_CONFLICT_COUNTER, RowVersionCheckKind, TLS_ROW_VERSION_CHECKS},
+};
 
+/// Compare the latest visible Put with the client's input. A deleted or
+/// missing row has version zero, even if a Delete record is still present.
 pub(super) fn check_row_version(
+    kind: RowVersionCheckKind,
     start_ts: TimeStamp,
     key: &Key,
     primary: &[u8],
     expected: TimeStamp,
     current: Option<&(Write, TimeStamp)>,
 ) -> Result<()> {
+    TLS_ROW_VERSION_CHECKS.with(|checks| checks.get(kind).inc());
     let actual = current.map_or(TimeStamp::zero(), |(_, ts)| *ts);
     if actual == expected {
         return Ok(());
     }
-    Err(crate::storage::mvcc::ErrorInner::WriteConflict {
+    MVCC_CONFLICT_COUNTER.expected_commit_ts_mismatch.inc();
+    Err(ErrorInner::WriteConflict {
         start_ts,
         conflict_start_ts: current.map_or(TimeStamp::zero(), |(w, _)| w.start_ts),
         conflict_commit_ts: actual,
         key: key.to_raw()?,
         primary: primary.to_vec(),
-        reason: kvproto::kvrpcpb::WriteConflictReason::ExpectedCommitTsMismatch,
+        reason: WriteConflictReason::ExpectedCommitTsMismatch,
     }
     .into())
 }

@@ -325,28 +325,34 @@ pub enum MutationType {
     Other,
 }
 
+/// The committed table row the client used to build a mutation.
+#[derive(Clone, Copy, Debug)]
+pub struct ExpectedRowVersion {
+    /// Zero means the client observed that the row was absent.
+    pub commit_ts: TimeStamp,
+    /// Prewrite may reuse the lock result only while this transaction still
+    /// holds the pessimistic lock. Amending a missing lock always rechecks.
+    pub skip_if_locked: bool,
+}
+
+/// Existence assertions and row version checks are independent.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MutationChecks {
     pub assertion: Assertion,
-    pub expected: Option<(TimeStamp, bool)>,
+    /// None means the client supplied no version to check.
+    pub expected_row_version: Option<ExpectedRowVersion>,
 }
 
 impl From<Assertion> for MutationChecks {
     fn from(assertion: Assertion) -> Self {
         Self {
             assertion,
-            expected: None,
+            expected_row_version: None,
         }
     }
 }
 
-/// A row mutation.
-///
-/// It may also carry an `Assertion` field, which means it has such an
-/// *assertion* to the data (the key already exist or not exist). The assertion
-/// should pass if the mutation (in a prewrite request) is going to be finished
-/// successfully, otherwise it indicates there should be some bug causing the
-/// attempt to write wrong data.
+/// A row mutation with optional checks against the prior committed state.
 #[derive(Clone)]
 pub enum Mutation {
     /// Put `Value` into `Key`, overwriting any existing value.
@@ -393,40 +399,36 @@ impl Display for Mutation {
         match self {
             // TODO: find a proper way to print values, debug printing them in the log
             //       may result in large files.
-            Mutation::Put((key, _), assertion) => write!(
+            Mutation::Put((key, _), checks) => write!(
                 f,
                 "Put key:{:?} value:skipped assertion:{:?}",
-                key, assertion.assertion
+                key, checks.assertion
             ),
-            Mutation::Delete(key, assertion) => {
-                write!(
-                    f,
-                    "Delete key:{:?} assertion:{:?}",
-                    key, assertion.assertion
-                )
+            Mutation::Delete(key, checks) => {
+                write!(f, "Delete key:{:?} assertion:{:?}", key, checks.assertion)
             }
-            Mutation::Lock(key, assertion) => {
-                write!(f, "Lock key:{:?} assertion:{:?}", key, assertion.assertion)
+            Mutation::Lock(key, checks) => {
+                write!(f, "Lock key:{:?} assertion:{:?}", key, checks.assertion)
             }
-            Mutation::SharedLock(key, assertion) => {
+            Mutation::SharedLock(key, checks) => {
                 write!(
                     f,
                     "SharedLock key:{:?} assertion:{:?}",
-                    key, assertion.assertion
+                    key, checks.assertion
                 )
             }
             // TODO: find a proper way to print values, debug printing them in the log
             //       may result in large files.
-            Mutation::Insert((key, _), assertion) => write!(
+            Mutation::Insert((key, _), checks) => write!(
                 f,
                 "Put key:{:?} value:skipped assertion:{:?}",
-                key, assertion.assertion
+                key, checks.assertion
             ),
-            Mutation::CheckNotExists(key, assertion) => {
+            Mutation::CheckNotExists(key, checks) => {
                 write!(
                     f,
                     "CheckNotExists key:{:?} assertion:{:?}",
-                    key, assertion.assertion
+                    key, checks.assertion
                 )
             }
         }
@@ -480,25 +482,24 @@ impl Mutation {
 
     pub fn checks(&self) -> &MutationChecks {
         match self {
-            Mutation::Put(_, assertion) => assertion,
-            Mutation::Delete(_, assertion) => assertion,
-            Mutation::Lock(_, assertion) => assertion,
-            Mutation::SharedLock(_, assertion) => assertion,
-            Mutation::Insert(_, assertion) => assertion,
-            Mutation::CheckNotExists(_, assertion) => assertion,
+            Mutation::Put(_, checks)
+            | Mutation::Delete(_, checks)
+            | Mutation::Lock(_, checks)
+            | Mutation::SharedLock(_, checks)
+            | Mutation::Insert(_, checks)
+            | Mutation::CheckNotExists(_, checks) => checks,
         }
     }
 
     pub fn set_assertion(&mut self, assertion: Assertion) {
         match self {
-            Mutation::Put(_, ref mut assertion) => assertion,
-            Mutation::Delete(_, ref mut assertion) => assertion,
-            Mutation::Lock(_, ref mut assertion) => assertion,
-            Mutation::SharedLock(_, ref mut assertion) => assertion,
-            Mutation::Insert(_, ref mut assertion) => assertion,
-            Mutation::CheckNotExists(_, ref mut assertion) => assertion,
+            Mutation::Put(_, checks)
+            | Mutation::Delete(_, checks)
+            | Mutation::Lock(_, checks)
+            | Mutation::SharedLock(_, checks)
+            | Mutation::Insert(_, checks)
+            | Mutation::CheckNotExists(_, checks) => checks.assertion = assertion,
         }
-        .assertion = assertion;
     }
 
     /// Creates a Put mutation with none assertion.
@@ -536,12 +537,12 @@ impl From<kvrpcpb::Mutation> for Mutation {
     fn from(mut m: kvrpcpb::Mutation) -> Mutation {
         let checks = MutationChecks {
             assertion: m.get_assertion(),
-            expected: m.has_expected_row_version().then(|| {
+            expected_row_version: m.has_expected_row_version().then(|| {
                 let expected = m.get_expected_row_version();
-                (
-                    expected.get_commit_ts().into(),
-                    expected.get_skip_if_locked(),
-                )
+                ExpectedRowVersion {
+                    commit_ts: expected.get_commit_ts().into(),
+                    skip_if_locked: expected.get_skip_if_locked(),
+                }
             }),
         };
         match m.get_op() {

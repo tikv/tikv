@@ -11,8 +11,8 @@ use kvproto::kvrpcpb::{
 };
 use tikv_util::Either;
 use txn_types::{
-    Key, LastChange, Mutation, MutationType, OldValue, SharedLocks, TimeStamp, Value, Write,
-    WriteType, is_short_value,
+    ExpectedRowVersion, Key, LastChange, Mutation, MutationType, OldValue, SharedLocks, TimeStamp,
+    Value, Write, WriteType, is_short_value,
 };
 
 use crate::storage::{
@@ -22,12 +22,15 @@ use crate::storage::{
         SnapshotReader,
         metrics::{
             MVCC_CONFLICT_COUNTER, MVCC_DUPLICATE_CMD_COUNTER_VEC,
-            MVCC_PREWRITE_ASSERTION_PERF_COUNTER_VEC,
+            MVCC_PREWRITE_ASSERTION_PERF_COUNTER_VEC, RowVersionCheckKind, TLS_ROW_VERSION_CHECKS,
         },
     },
     txn::{
         LockInfo,
-        actions::{check_data_constraint::check_data_constraint, common::next_last_change_info},
+        actions::{
+            check_data_constraint::check_data_constraint,
+            common::{check_row_version, next_last_change_info},
+        },
         sched_pool::tls_can_enable,
         scheduler::LAST_CHANGE_TS,
     },
@@ -195,32 +198,15 @@ pub fn prewrite_with_generation<S: Snapshot>(
         (None, false)
     };
 
-    // Check assertion if necessary. There are couple of different cases:
-    // * If the write is already loaded, then assertion can be checked without
-    //   introducing too much performance overhead. So do assertion in this case.
-    // * If `amend_pessimistic_lock` has happened, assertion can be done during
-    //   amending. Skip it.
-    // * If constraint check is skipped thus `prev_write` is not loaded, doing
-    //   assertion here introduces too much overhead. However, we'll do it anyway if
-    //   `assertion_level` is set to `Strict` level.
-    // Assertion level will be checked within the `check_assertion` function.
-    //
-    // By design, each key can be asserted only once in a transaction. For
-    // pipelined-DML, a key may be flushed multiple times. Once a mutation with an
-    // assertion is flushed and dropped from client buffer, the following execution
-    // can set a different assertion for the same key. We only check the first
-    // assertion here, ignoring the rest.
-    let is_subsequent_flush = generation > 0 && matches!(lock_status, LockStatus::Locked(_));
-    if let Some((expected, _)) = mutation.expected.filter(|(_, skip_if_locked)| {
-        !lock_amended && !(*skip_if_locked && lock_status.has_pessimistic_lock())
-    }) {
+    if let Some(expected) = mutation.row_version_to_check(lock_status, lock_amended) {
         prev_write = if prev_write_loaded {
             reader.data_write_from(&mutation.key, prev_write)?
         } else {
             reader.get_write_with_commit_ts(&mutation.key, TimeStamp::max())?
         };
         prev_write_loaded = true;
-        super::common::check_row_version(
+        check_row_version(
+            RowVersionCheckKind::prewrite,
             reader.start_ts,
             &mutation.key,
             txn_props.primary,
@@ -228,6 +214,13 @@ pub fn prewrite_with_generation<S: Snapshot>(
             prev_write.as_ref(),
         )?;
     }
+
+    // Amendment already checked the assertion. For pipelined DML only the
+    // first flush can assert the original state, since later buffers may
+    // contain different assertions for the same key. A supplied row version
+    // still applies on each flush. check_assertion uses the assertion level
+    // to decide whether to load a write that was not needed above.
+    let is_subsequent_flush = generation > 0 && matches!(lock_status, LockStatus::Locked(_));
     if !lock_amended && !is_subsequent_flush {
         let (reloaded_prev_write, reloaded) =
             mutation.check_assertion(reader, &prev_write, prev_write_loaded)?;
@@ -391,7 +384,7 @@ struct PrewriteMutation<'a> {
     should_not_exist: bool,
     should_not_write: bool,
     assertion: Assertion,
-    expected: Option<(TimeStamp, bool)>,
+    expected_row_version: Option<ExpectedRowVersion>,
     txn_props: &'a TransactionProperties<'a>,
 }
 
@@ -414,8 +407,7 @@ impl<'a> PrewriteMutation<'a> {
         let is_shared_lock = matches!(mutation, Mutation::SharedLock(..));
         let mutation_type = mutation.mutation_type();
         let lock_type = LockType::from_mutation(&mutation);
-        let assertion = mutation.checks().assertion;
-        let expected = mutation.checks().expected;
+        let checks = *mutation.checks();
         let (key, value) = mutation.into_key_value();
         Ok(PrewriteMutation {
             key,
@@ -432,8 +424,8 @@ impl<'a> PrewriteMutation<'a> {
 
             should_not_exist,
             should_not_write,
-            assertion,
-            expected,
+            assertion: checks.assertion,
+            expected_row_version: checks.expected_row_version,
             txn_props,
         })
     }
@@ -449,6 +441,26 @@ impl<'a> PrewriteMutation<'a> {
             info.set_lock_ttl(0);
         }
         Ok(info)
+    }
+
+    /// Return the version that still needs to be checked during prewrite.
+    fn row_version_to_check(
+        &self,
+        lock_status: LockStatus,
+        lock_amended: bool,
+    ) -> Option<TimeStamp> {
+        let expected = self.expected_row_version?;
+        if lock_amended {
+            // Amendment already checked the version using the write it loaded.
+            return None;
+        }
+        // The client rules out ambiguous lock retries. We must also confirm
+        // that this transaction still holds the pessimistic lock.
+        if expected.skip_if_locked && lock_status.has_pessimistic_lock() {
+            TLS_ROW_VERSION_CHECKS.with(|checks| checks.skip_locked.inc());
+            return None;
+        }
+        Some(expected.commit_ts)
     }
 
     /// Check whether the current key is locked at any timestamp.
@@ -1041,18 +1053,17 @@ fn amend_pessimistic_lock<S: Snapshot>(
     } else {
         mutation.last_change = LastChange::NotExist;
     }
-    // Used pipelined pessimistic lock acquiring in this txn but failed
-    // Luckily no other txn modified this lock, amend it by treat it as optimistic
-    // txn.
-    // Check assertion after amending.
+    // A missing lock invalidates skip_if_locked. Reuse the latest write to
+    // check the row version and assertion before accepting the amendment.
     let mut prev = write.map(|(ts, w)| (w, ts));
-    if let Some((expected, _)) = mutation.expected {
+    if let Some(expected) = mutation.expected_row_version {
         prev = reader.data_write_from(&mutation.key, prev)?;
-        super::common::check_row_version(
+        check_row_version(
+            RowVersionCheckKind::amend_pessimistic_lock,
             reader.start_ts,
             &mutation.key,
             mutation.txn_props.primary,
-            expected,
+            expected.commit_ts,
             prev.as_ref(),
         )?;
     }
@@ -2889,7 +2900,10 @@ pub mod tests {
                 (Key::from_raw(key), b"updated".to_vec()),
                 txn_types::MutationChecks {
                     assertion: Assertion::None,
-                    expected: Some((expected.into(), skip)),
+                    expected_row_version: Some(ExpectedRowVersion {
+                        commit_ts: expected.into(),
+                        skip_if_locked: skip,
+                    }),
                 },
             );
             let res = prewrite(
@@ -2953,6 +2967,12 @@ pub mod tests {
         must_acquire_pessimistic_lock(&mut engine, key, key, 120, 120);
         check(&mut engine, 110, true, true, 0);
         check(&mut engine, 90, false, false, 1);
+        TLS_ROW_VERSION_CHECKS.with(|checks| {
+            assert_eq!(checks.acquire_pessimistic_lock.get(), 1);
+            assert_eq!(checks.amend_pessimistic_lock.get(), 1);
+            assert_eq!(checks.skip_locked.get(), 1);
+            assert_eq!(checks.prewrite.get(), 1);
+        });
     }
 
     #[test]

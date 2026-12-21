@@ -12,10 +12,13 @@ use crate::storage::{
     Snapshot,
     mvcc::{
         Error as MvccError, ErrorInner, MvccTxn, Result as MvccResult, SnapshotReader,
-        metrics::{MVCC_CONFLICT_COUNTER, MVCC_DUPLICATE_CMD_COUNTER_VEC},
+        metrics::{MVCC_CONFLICT_COUNTER, MVCC_DUPLICATE_CMD_COUNTER_VEC, RowVersionCheckKind},
     },
     txn::{
-        actions::{check_data_constraint::check_data_constraint, common::next_last_change_info},
+        actions::{
+            check_data_constraint::check_data_constraint,
+            common::{check_row_version, next_last_change_info},
+        },
         sched_pool::tls_can_enable,
         scheduler::LAST_CHANGE_TS,
     },
@@ -39,7 +42,10 @@ use crate::storage::{
 /// the actually-written lock will be equal to the `commit_ts` of the latest
 /// Write record found on the key.
 ///
-/// The second return value will also contains the previous value of the key if
+/// When the client supplies `expected_commit_ts`, compare it with the latest
+/// committed row, even if a repeated request reads an older snapshot.
+///
+/// The second return value contains the previous value of the key if
 /// `need_old_value` is set, or `OldValue::Unspecified` otherwise.
 pub fn acquire_pessimistic_lock<S: Snapshot>(
     txn: &mut MvccTxn,
@@ -56,7 +62,7 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
     lock_only_if_exists: bool,
     allow_lock_with_conflict: bool,
     is_shared_lock_req: bool,
-    expected: Option<TimeStamp>,
+    expected_commit_ts: Option<TimeStamp>,
 ) -> MvccResult<(PessimisticLockKeyResult, OldValue)> {
     fail_point!("acquire_pessimistic_lock", |err| Err(
         crate::storage::mvcc::txn::make_txn_error(err, &key, reader.start_ts).into()
@@ -73,10 +79,9 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
         }
         .into());
     }
-    // If any of `should_not_exist`, `need_value`, `need_check_existence` is set,
-    // it infers a read to the value, in which case max_ts need to be updated to
-    // guarantee the linearizability and snapshot isolation.
-    if should_not_exist || need_value || need_check_existence || expected.is_some() {
+    // Checking a row version also reads committed state, even if the client
+    // did not request a value. Advance max_ts for all these reads.
+    if should_not_exist || need_value || need_check_existence || expected_commit_ts.is_some() {
         txn.concurrency_manager.update_max_ts(for_update_ts, || {
             format!("pessimistic_lock-{}-{}", reader.start_ts, for_update_ts)
         })?;
@@ -111,7 +116,7 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
                         need_old_value,
                         allow_lock_with_conflict,
                         lock,
-                        expected,
+                        expected_commit_ts,
                     );
                 } else {
                     // Shared lock request blocked by exclusive lock
@@ -143,7 +148,7 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
                             need_old_value,
                             allow_lock_with_conflict,
                             shared_locks,
-                            expected,
+                            expected_commit_ts,
                         );
                     }
                     if shared_locks.is_shrink_only() {
@@ -168,10 +173,9 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
             prev_write = Some(write.clone());
         }
 
-        // The isolation level of pessimistic transactions is RC. `for_update_ts` is
-        // the commit_ts of the data this transaction read. If exists a commit version
-        // whose commit timestamp is larger than current `for_update_ts`, the
-        // transaction should retry to get the latest data.
+        // A write newer than the locking read's snapshot requires a retry
+        // or Force Lock. Even a write at or before for_update_ts can differ
+        // from the row the client used, so check expected_commit_ts below.
         if commit_ts > for_update_ts {
             MVCC_CONFLICT_COUNTER
                 .acquire_pessimistic_lock_conflict
@@ -249,13 +253,17 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
 
         last_change = next_last_change_info(&key, &write, txn.start_ts, reader, commit_ts)?;
 
-        // Load value if locked_with_conflict, so that when the client (TiDB) need to
-        // read the value during statement retry, it will be possible to read the value
-        // from cache instead of RPC.
-        if need_value || need_check_existence || conflict_info.is_some() || expected.is_some() {
+        // Reuse the Write CF head for both validation and the returned value.
+        // Force Lock also returns the value for a statement retry.
+        if need_value
+            || need_check_existence
+            || conflict_info.is_some()
+            || expected_commit_ts.is_some()
+        {
             let current = reader.data_write_from(&key, Some((write, commit_ts)))?;
-            if let Some(expected) = expected {
-                super::common::check_row_version(
+            if let Some(expected) = expected_commit_ts {
+                check_row_version(
+                    RowVersionCheckKind::acquire_pessimistic_lock,
                     reader.start_ts,
                     &key,
                     primary,
@@ -273,8 +281,15 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
             }
         }
     } else {
-        if let Some(expected) = expected {
-            super::common::check_row_version(reader.start_ts, &key, primary, expected, None)?;
+        if let Some(expected) = expected_commit_ts {
+            check_row_version(
+                RowVersionCheckKind::acquire_pessimistic_lock,
+                reader.start_ts,
+                &key,
+                primary,
+                expected,
+                None,
+            )?;
         }
         last_change = LastChange::NotExist;
     }
@@ -373,7 +388,7 @@ fn handle_existing_exclusive_lock<S: Snapshot>(
     need_old_value: bool,
     allow_lock_with_conflict: bool,
     lock: Lock,
-    expected: Option<TimeStamp>,
+    expected_commit_ts: Option<TimeStamp>,
 ) -> MvccResult<(PessimisticLockKeyResult, OldValue)> {
     if lock.ts != reader.start_ts {
         return Err(ErrorInner::KeyIsLocked(lock.into_lock_info(key.into_raw()?)).into());
@@ -405,7 +420,7 @@ fn handle_existing_exclusive_lock<S: Snapshot>(
         reader,
         &key,
         primary,
-        expected,
+        expected_commit_ts,
         lock.for_update_ts,
         for_update_ts,
         need_load_value || need_check_existence || should_not_exist,
@@ -474,20 +489,22 @@ fn handle_existing_exclusive_lock<S: Snapshot>(
     ))
 }
 
-// An owned lock excludes later committed row changes. A duplicate that asks
-// for an older snapshot can still require two different row images.
+// The held lock excludes newer committed changes. A retry with an older
+// read_ts still needs the latest row for validation and the older row for
+// its response.
 fn read_locked_row<S: Snapshot>(
     reader: &mut SnapshotReader<S>,
     key: &Key,
     primary: &[u8],
-    expected: Option<TimeStamp>,
+    expected_commit_ts: Option<TimeStamp>,
     held_for_update_ts: TimeStamp,
     read_ts: TimeStamp,
     need_row: bool,
 ) -> MvccResult<Option<(Write, TimeStamp)>> {
-    if let Some(expected) = expected {
+    if let Some(expected) = expected_commit_ts {
         let current = reader.get_write_with_commit_ts(key, TimeStamp::max())?;
-        super::common::check_row_version(
+        check_row_version(
+            RowVersionCheckKind::acquire_pessimistic_lock,
             reader.start_ts,
             key,
             primary,
@@ -518,7 +535,7 @@ fn handle_existing_shared_lock<S: Snapshot>(
     need_old_value: bool,
     allow_lock_with_conflict: bool,
     mut shared_locks: SharedLocks,
-    expected: Option<TimeStamp>,
+    expected_commit_ts: Option<TimeStamp>,
 ) -> MvccResult<(PessimisticLockKeyResult, OldValue)> {
     debug_assert!(!allow_lock_with_conflict);
 
@@ -539,7 +556,7 @@ fn handle_existing_shared_lock<S: Snapshot>(
         reader,
         &key,
         primary,
-        expected,
+        expected_commit_ts,
         existing_for_update_ts,
         for_update_ts,
         need_load_value || need_check_existence,

@@ -107,7 +107,7 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock 
         let mut old_values = OldValues::default();
         let mut expected_versions = self.expected_versions.into_iter().peekable();
         for (i, (k, should_not_exist, is_shared_lock)) in keys.into_iter().enumerate() {
-            let expected = expected_versions
+            let expected_commit_ts = expected_versions
                 .next_if(|(idx, _)| *idx == i)
                 .map(|(_, ts)| ts);
             match acquire_pessimistic_lock(
@@ -125,7 +125,7 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock 
                 self.lock_only_if_exists,
                 self.allow_lock_with_conflict,
                 is_shared_lock,
-                expected,
+                expected_commit_ts,
             ) {
                 Ok((key_res, old_value)) => {
                     res.push(key_res);
@@ -134,7 +134,8 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock 
                 }
                 Err(MvccError(box MvccErrorInner::KeyIsLocked(lock_info))) => {
                     let request_parameters = PessimisticLockParameters {
-                        expected,
+                        expected_commit_ts,
+                        return_value_commit_ts: self.return_value_commit_ts,
                         pb_ctx: ctx.clone(),
                         primary: self.primary.clone(),
                         start_ts,
