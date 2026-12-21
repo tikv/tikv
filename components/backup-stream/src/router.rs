@@ -773,7 +773,7 @@ impl RouterInner {
 
     // A task can be removed and registered again under the same name while
     // a resolve, upload or completion is in flight.
-    pub(crate) fn current_handler(
+    pub(crate) fn handler_if_registered(
         &self,
         instance_id: &TaskInstanceId,
     ) -> Option<Arc<StreamTaskHandler>> {

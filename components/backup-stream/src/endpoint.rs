@@ -1037,7 +1037,7 @@ where
         resolved: ResolvedRegions,
         flush_ts: TimeStamp,
     ) {
-        let Some(handler) = self.range_router.current_handler(&instance_id) else {
+        let Some(handler) = self.range_router.handler_if_registered(&instance_id) else {
             // The task was unloaded while resolving, so no completion will follow.
             self.flush_done_subscribers
                 .retain(|_, (waiting, _)| *waiting != instance_id);
@@ -1177,7 +1177,7 @@ where
             Task::WatchTask(op) => self.handle_watch_task(op),
             Task::BatchEvent(events) => self.do_backup(events),
             Task::Flush(instance_id) => {
-                if let Some(handler) = self.range_router.current_handler(&instance_id) {
+                if let Some(handler) = self.range_router.handler_if_registered(&instance_id) {
                     self.start_flush(handler);
                 }
             }
@@ -1228,7 +1228,7 @@ where
         result: FlushResult,
         checkpoints: Option<RegionCheckpoints>,
     ) {
-        if let Some(handler) = self.range_router.current_handler(&instance_id) {
+        if let Some(handler) = self.range_router.handler_if_registered(&instance_id) {
             if let Some(checkpoints) = checkpoints {
                 self.checkpoint_mgr.flush_and_notify(checkpoints);
             } else if let Some(error) = &result.error {
