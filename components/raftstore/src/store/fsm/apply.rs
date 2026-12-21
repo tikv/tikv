@@ -29,9 +29,9 @@ use collections::{HashMap, HashMapEntry, HashSet};
 use crossbeam::channel::{TryRecvError, TrySendError};
 use derivative::Derivative;
 use engine_traits::{
-    ALL_CFS, CF_DEFAULT, CF_LOCK, CF_RAFT, CF_WRITE, DeleteStrategy, KvEngine, Mutable,
-    PerfContext, PerfContextKind, RaftEngine, RaftEngineReadOnly, Range as EngineRange, Snapshot,
-    SstMetaInfo, WriteBatch, WriteOptions, util::SequenceNumber,
+    ALL_CFS, CF_DEFAULT, CF_LOCK, CF_RAFT, DeleteStrategy, KvEngine, Mutable, PerfContext,
+    PerfContextKind, RaftEngine, RaftEngineReadOnly, Range as EngineRange, Snapshot, SstMetaInfo,
+    WriteBatch, WriteOptions, util::SequenceNumber,
 };
 use fail::fail_point;
 use health_controller::types::LatencyInspector;
@@ -3483,7 +3483,7 @@ pub fn check_sst_for_ingestion(sst: &SstMeta, region: &Region) -> Result<()> {
     }
 
     let cf_name = sst.get_cf_name();
-    if cf_name != CF_DEFAULT && cf_name != CF_WRITE {
+    if sst_importer::sst_cf_for_ingestion(cf_name).is_none() {
         return Err(box_err!("invalid cf name {}", cf_name));
     }
 
@@ -5193,7 +5193,7 @@ mod tests {
     use bytes::Bytes;
     use engine_panic::PanicEngine;
     use engine_test::kv::{KvTestEngine, KvTestSnapshot, new_engine};
-    use engine_traits::{Peekable as PeekableTrait, SyncMutable, WriteBatchExt};
+    use engine_traits::{CF_WRITE, Peekable as PeekableTrait, SyncMutable, WriteBatchExt};
     use kvproto::{
         kvrpcpb::ApiVersion,
         metapb::{self, RegionEpoch},
@@ -7551,8 +7551,10 @@ mod tests {
         sst.set_uuid(Uuid::new_v4().as_bytes().to_vec());
         sst.set_cf_name(CF_DEFAULT.to_owned());
         check_sst_for_ingestion(&sst, &region).unwrap();
-        sst.set_cf_name("test".to_owned());
-        check_sst_for_ingestion(&sst, &region).unwrap_err();
+        for cf in ["", CF_LOCK, CF_RAFT, "test"] {
+            sst.set_cf_name(cf.to_owned());
+            check_sst_for_ingestion(&sst, &region).unwrap_err();
+        }
         sst.set_cf_name(CF_WRITE.to_owned());
         check_sst_for_ingestion(&sst, &region).unwrap();
 

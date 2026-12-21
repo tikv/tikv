@@ -1,9 +1,11 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{borrow::ToOwned, str, string::ToString, sync::LazyLock};
+use std::{borrow::ToOwned, num::NonZeroU64, str, string::ToString, sync::LazyLock};
 
 use clap::{AppSettings, crate_authors};
-use engine_traits::CF_DEFAULT;
+use compact_log_backup::ShardConfig;
+use engine_traits::{CF_DEFAULT, SstCompressionType};
+use raft_engine::ReadableSize;
 use structopt::StructOpt;
 
 const RAW_KEY_HINT: &str = "Raw key (generally starts with \"z\") in escaped form";
@@ -29,6 +31,9 @@ pub struct Opt {
     #[structopt(long, default_value = "warn")]
     /// Set the log level
     pub log_level: String,
+
+    #[structopt(long, default_value = "text")]
+    pub log_format: String,
 
     #[structopt(long)]
     /// Set the remote host
@@ -627,6 +632,134 @@ pub enum Cmd {
         /// hex end key
         end: String,
     },
+    CompactLogBackup {
+        #[structopt(
+            short,
+            long,
+            default_value = "compaction",
+            help("compaction name as a relative path, e.g. team/daily or 123/")
+        )]
+        name: String,
+        #[structopt(
+            long,
+            value_name = "INDEX/TOTAL",
+            help(
+                "shard the compaction work by backup-stream store id. The store id is parsed \
+                from the metadata filename, for example \
+                `v1/backupmeta/{flush_ts}{store_id}-d{min_begin_ts}l{min_ts}u{max_ts}p{flags}.meta`. \
+                The p tag is optional. Tags may appear in any order and extra tags are allowed. \
+                Sharding fails if a filename needed for shard selection cannot be parsed. \
+                Files marked empty or assigned to other shards are skipped before reading. \
+                For each metadata file read, a positive `Metadata.store_id` must match the \
+                store id in the filename. \
+                Format: INDEX/TOTAL, where INDEX is 1-based (e.g. 1/3)."
+            )
+        )]
+        shard: Option<ShardConfig>,
+        #[structopt(
+            long = "from",
+            help(
+                "inclusive lower timestamp bound. Select files whose timestamp range overlaps \
+                [--from, --until]. The default CF lower bound can be extended by --cal-shift-ts."
+            )
+        )]
+        from_ts: u64,
+        #[structopt(
+            long = "until",
+            help(
+                "inclusive upper timestamp bound for selecting files. Must be at least --from. \
+                If omitted, compact-log-backup reads the bound from checkpoint state."
+            )
+        )]
+        until_ts: Option<u64>,
+        #[structopt(
+            long = "cal-shift-ts",
+            help(
+                "extend the default CF scan lower bound to the minimum min_begin_default_ts in \
+                metadata overlapping [--from, --until]."
+            )
+        )]
+        cal_shift_ts: bool,
+        #[structopt(
+            long,
+            help(
+                "collect source Region epochs and key ranges as hints in the output metadata (disabled by default)."
+            )
+        )]
+        collect_epoch_hints: bool,
+        #[structopt(
+            short = "N",
+            long = "concurrency",
+            default_value = "32",
+            help("maximum number of concurrent compactions (must be positive)")
+        )]
+        max_concurrent_compactions: NonZeroU64,
+        #[structopt(
+            short = "s",
+            long = "storage-base64",
+            help(
+                "the base-64 encoded protocol buffer message `StorageBackend`. \
+                `br` CLI should provide a subcommand that converts an URL to it."
+            )
+        )]
+        storage_base64: String,
+        #[structopt(
+            long,
+            default_value = "lz4",
+            help(
+                "the compression method will use when generating SSTs. (hint: zstd | lz4 | snappy)"
+            )
+        )]
+        compression: SstCompressionType,
+        #[structopt(
+            long,
+            help(
+                "the compression level. it definition and effect varies by the algorithm we choose."
+            )
+        )]
+        compression_level: Option<i32>,
+
+        #[structopt(
+            long,
+            help(
+                "deprecated stub; no longer supported. use a different --name or manually clean the target compaction prefix instead."
+            )
+        )]
+        force_regenerate: bool,
+
+        #[structopt(
+            long,
+            default_value = "16M",
+            help(
+                "specify the minimal compaction size in bytes, if backup data of a region doesn't reach this threshold, it won't be compacted"
+            )
+        )]
+        minimal_compaction_size: ReadableSize,
+
+        #[structopt(
+            long,
+            default_value = "128",
+            help("maximum number of concurrent metadata downloads (must be positive)")
+        )]
+        prefetch_running_count: NonZeroU64,
+
+        #[structopt(
+            long,
+            default_value = "1024",
+            help("maximum number of queued metadata prefetch tasks (must be positive)")
+        )]
+        prefetch_buffer_count: NonZeroU64,
+
+        #[structopt(
+            long,
+            default_value = "0",
+            help(
+                "specify memory reserved for caching physical log files, such as 64G. \
+                Zero disables the cache."
+            )
+        )]
+        physical_file_cache_capacity: ReadableSize,
+    },
     /// Get the state of a region's RegionReadProgress.
     GetRegionReadProgress {
         #[structopt(short = "r", long)]
@@ -803,4 +936,100 @@ pub enum UnsafeRecoverCmd {
         /// Do the command for all regions
         all_regions: bool,
     },
+}
+#[cfg(test)]
+mod tests {
+    use structopt::StructOpt;
+
+    use super::{Cmd, Opt};
+
+    #[test]
+    fn compact_log_backup_requires_positive_counts() {
+        let args = [
+            "tikv-ctl",
+            "compact-log-backup",
+            "--from",
+            "1",
+            "--storage-base64",
+            "AA==",
+        ];
+        for flag in [
+            "--concurrency",
+            "--prefetch-running-count",
+            "--prefetch-buffer-count",
+        ] {
+            let parse = |value| Opt::from_iter_safe(args.into_iter().chain([flag, value]));
+            let Err(err) = parse("0") else {
+                panic!("{flag} accepted zero");
+            };
+            assert_eq!(err.kind, clap::ErrorKind::ValueValidation);
+            assert!(err.message.contains(flag), "{}", err.message);
+            parse("1").unwrap();
+        }
+    }
+
+    #[test]
+    fn compact_log_backup_epoch_hints_are_opt_in() {
+        let args = [
+            "tikv-ctl",
+            "compact-log-backup",
+            "--from",
+            "1",
+            "--storage-base64",
+            "AA==",
+        ];
+        for enabled in [false, true] {
+            let flag = enabled.then_some("--collect-epoch-hints");
+            let opt = Opt::from_iter_safe(args.into_iter().chain(flag)).unwrap();
+            let Cmd::CompactLogBackup {
+                collect_epoch_hints,
+                ..
+            } = opt.cmd.unwrap()
+            else {
+                panic!("expected compact-log-backup");
+            };
+            assert_eq!(collect_epoch_hints, enabled);
+        }
+    }
+
+    #[test]
+    fn compact_log_backup_cal_shift_ts_flag() {
+        let opt = Opt::from_iter_safe([
+            "tikv-ctl",
+            "compact-log-backup",
+            "--from",
+            "1",
+            "--until",
+            "2",
+            "--storage-base64",
+            "AA==",
+            "--cal-shift-ts",
+        ])
+        .unwrap();
+
+        match opt.cmd.unwrap() {
+            Cmd::CompactLogBackup { cal_shift_ts, .. } => assert!(cal_shift_ts),
+            cmd => panic!("unexpected command: {:?}", std::mem::discriminant(&cmd)),
+        }
+    }
+
+    #[test]
+    fn compact_log_backup_allows_omitting_until() {
+        let opt = Opt::from_iter_safe([
+            "tikv-ctl",
+            "compact-log-backup",
+            "--from",
+            "1",
+            "--storage-base64",
+            "AA==",
+        ])
+        .unwrap();
+
+        match opt.cmd.unwrap() {
+            Cmd::CompactLogBackup { until_ts, .. } => {
+                assert_eq!(until_ts, None);
+            }
+            cmd => panic!("unexpected command: {:?}", std::mem::discriminant(&cmd)),
+        }
+    }
 }
