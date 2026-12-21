@@ -20,12 +20,15 @@ use kvproto::{errorpb, kvrpcpb::CommandPri};
 use online_config::{ConfigChange, ConfigManager, ConfigValue, Result as CfgResult};
 use prometheus::{Histogram, IntCounter, IntGauge, core::Metric};
 use resource_control::{
-    AdmissionDecision, ControlledFuture, READ_POOL_CPU_VEC, ResourceController,
-    ResourceGroupManager, ResourceLimiter, TaskPriority, with_resource_limiter,
+    AdmissionDecision, CONTROL_TICK, ControlledFuture, LEEWAY_FACTOR, LEEWAY_FRACTION,
+    READ_POOL_CPU_VEC, ResourceController, ResourceGroupManager, ResourceLimiter, TaskPriority,
+    with_resource_limiter,
 };
 use thiserror::Error;
 use tikv_util::{
-    resource_control::{TaskMetadata, priority_from_task_meta},
+    deadline::Deadline,
+    future::async_timeout,
+    resource_control::{TaskMetadata, group_label, priority_from_task_meta},
     sys::{SysQuota, cpu_time::ProcessStat},
     thread_name_prefix::{UNIFIED_READ_POOL_THREAD, matches_thread_name_prefix},
     time::Instant,
@@ -46,8 +49,6 @@ use crate::{
     storage::kv::{Engine, FlowStatsReporter, destroy_tls_engine, set_tls_engine},
 };
 
-// the duration to check auto-scale unified-thread-pool's thread
-const READ_POOL_THREAD_CHECK_DURATION: Duration = Duration::from_secs(10);
 // consider scale out read pool size if the average thread cpu usage is higher
 // than this threshold.
 const READ_POOL_THREAD_HIGH_THRESHOLD: f64 = 0.8;
@@ -139,7 +140,7 @@ async fn admission_and_enqueue(
     gauge: IntGauge,
     max_tasks: usize,
     remote: Remote<TaskCell>,
-    task_cell: TaskCell,
+    mut task_cell: TaskCell,
     running_tasks: Vec<IntGauge>,
     resource_ctl: Option<Arc<ResourceController>>,
     estimated_priority: u64,
@@ -155,14 +156,14 @@ async fn admission_and_enqueue(
                           "group" => limiter.name(),
                           "delay" => ?d);
                 }
-                Some((d, resource_manager))
+                Some(d)
             }
             AdmissionDecision::Allow => None,
         },
         _ => None,
     };
-    if let Some((d, slot)) = delay {
-        let mut _guard = slot.as_ref().map(|rm| rm.delay_slot_guard());
+    if let Some(d) = delay {
+        let mut _guard = resource_manager.as_ref().map(|rm| rm.delay_slot_guard());
         futures_timer::Delay::new(d).await;
         if let Some(guard) = _guard.as_mut() {
             guard.release();
@@ -170,17 +171,27 @@ async fn admission_and_enqueue(
     }
     // After admission (and any sleep), check pool capacity and evict if needed.
     if gauge.get() as usize >= max_tasks {
-        if let Some(ref _resource_ctl) = resource_ctl {
-            if let Some(mut evicted) = remote.try_evict_lowest(estimated_priority) {
+        // Only computed when the request is actually being rejected.
+        let evicted = if resource_ctl.is_some() {
+            remote.try_evict_lowest(estimated_priority)
+        } else {
+            None
+        };
+        match evicted {
+            Some(mut evicted) => {
                 let evicted_prio = priority_from_task_meta(evicted.mut_extras().metadata());
                 running_tasks[evicted_prio as usize].dec();
                 UNIFIED_READ_POOL_EVICTED_TASKS.inc();
                 drop(evicted);
-            } else {
+            }
+            None => {
+                let meta = TaskMetadata::from(task_cell.mut_extras().metadata());
+                let name = std::str::from_utf8(meta.group_name()).unwrap_or_default();
+                UNIFIED_READ_POOL_FULL_REJECTED
+                    .with_label_values(&[group_label(name)])
+                    .inc();
                 return Err(ReadPoolError::UnifiedReadPoolFull);
             }
-        } else {
-            return Err(ReadPoolError::UnifiedReadPoolFull);
         }
     }
     gauge.inc();
@@ -323,6 +334,13 @@ impl ReadPoolHandle {
         }
     }
 
+    /// Spawns `f` like `spawn` and resolves to its output.
+    ///
+    /// With `admission_deadline`, the admission and enqueue of the task, which
+    /// can be delayed for as long as its resource limiter is in debt, fail
+    /// with `ReadPoolError::DeadlineExceeded` once the deadline passes. The
+    /// task is then dropped before it enters the pool, releasing its
+    /// admission delay slot. A task that has entered the pool is not bounded.
     pub fn spawn_handle<F, T>(
         &self,
         f: F,
@@ -330,6 +348,7 @@ impl ReadPoolHandle {
         task_id: u64,
         metadata: TaskMetadata<'_>,
         resource_limiter: Option<Arc<ResourceLimiter>>,
+        admission_deadline: Option<Deadline>,
     ) -> impl Future<Output = Result<T, ReadPoolError>>
     where
         F: Future<Output = T> + Send + 'static,
@@ -346,7 +365,15 @@ impl ReadPoolHandle {
             resource_limiter,
         );
         async move {
-            spawn_fut.await?;
+            match admission_deadline {
+                Some(deadline) => {
+                    match async_timeout(spawn_fut, deadline.remaining_duration()).await {
+                        Ok(res) => res?,
+                        Err(_) => return Err(ReadPoolError::DeadlineExceeded),
+                    }
+                }
+                None => spawn_fut.await?,
+            }
             rx.map_err(ReadPoolError::from).await
         }
     }
@@ -427,6 +454,12 @@ impl ReadPoolHandle {
         } = self
         {
             time_slice_inspector.update();
+            UNIFIED_READ_POOL_EWMA_TIME_SLICE_US
+                .set(time_slice_inspector.get_ewma_time_slice().as_micros() as i64);
+        }
+        // Sampled here so it reports even with no client threshold.
+        if let Some(wait) = self.get_estimated_wait_duration() {
+            UNIFIED_READ_POOL_ESTIMATED_WAIT_US.set(wait.as_micros() as i64);
         }
     }
 
@@ -435,11 +468,36 @@ impl ReadPoolHandle {
             .map(|s| s * (self.get_queue_size_per_worker() as u32))
     }
 
+    /// Whether an overload has been pinned on some group and the read pool is
+    /// protecting the others from it. Only then does the busy threshold yield:
+    /// a saturated queue is full of the noisy group's requests, so the
+    /// estimated wait would turn every victim away to a follower while
+    /// priority or admission control is already clearing its path here.
+    fn overload_is_attributed(&self) -> bool {
+        match self {
+            ReadPoolHandle::Yatp {
+                resource_manager: Some(rm),
+                ..
+            } => rm.protects_reads() && rm.has_noisy_groups(),
+            _ => false,
+        }
+    }
+
+    /// Bytes, not `&str`: most requests never need the name, so skip UTF-8.
     pub fn check_busy_threshold(
         &self,
         busy_threshold: Duration,
+        resource_group: &[u8],
     ) -> Result<(), errorpb::ServerIsBusy> {
         if busy_threshold.is_zero() {
+            return Ok(());
+        }
+        // This wait is the whole pool's, so attribution is the better answer.
+        if self.overload_is_attributed() {
+            let group = std::str::from_utf8(resource_group).unwrap_or_default();
+            UNIFIED_READ_POOL_BUSY_THRESHOLD_SKIPPED
+                .with_label_values(&[group_label(group)])
+                .inc();
             return Ok(());
         }
         let estimated_wait = match self.get_estimated_wait_duration() {
@@ -452,6 +510,10 @@ impl ReadPoolHandle {
         let mut busy_err = errorpb::ServerIsBusy::default();
         busy_err.set_reason("estimated wait time exceeds threshold".to_owned());
         busy_err.estimated_wait_ms = u32::try_from(estimated_wait.as_millis()).unwrap_or(u32::MAX);
+        let group = std::str::from_utf8(resource_group).unwrap_or_default();
+        UNIFIED_READ_POOL_BUSY_THRESHOLD_REJECTED
+            .with_label_values(&[group_label(group)])
+            .inc();
         warn!("Already many pending tasks in the read queue, task is rejected";
             "busy_threshold" => ?&busy_threshold,
             "busy_err" => ?&busy_err,
@@ -776,6 +838,9 @@ impl ReadPoolCpuTimeTracker {
     }
 }
 struct ReadPoolConfigRunner {
+    // The period the timer last slept for, and so the window the tick's
+    // measurements cover. `on_timeout` re-picks it after the adjustment, which
+    // is what keeps it equal to the elapsed time rather than the next period.
     interval: Duration,
     sender: SyncSender<usize>,
     handle: ReadPoolHandle,
@@ -826,6 +891,11 @@ impl RunnableWithTimer for ReadPoolConfigRunner {
 
     fn on_timeout(&mut self) {
         self.adjust_pool_size();
+        // Re-picked every tick, and after the adjustment so a tick that has
+        // just found the node loaded is followed by a fast one. Outside
+        // adjust_pool_size because that returns early when auto_adjust is off,
+        // and the period should not be frozen by it.
+        self.interval = self.control_tick();
     }
 }
 
@@ -836,6 +906,20 @@ impl ReadPoolConfigRunner {
                 running_tasks.iter().map(|r| r.get()).sum()
             }
             _ => unreachable!(),
+        }
+    }
+
+    // The period for the next tick, from the resource manager's last verdict:
+    // shorter while the node is loaded. CONTROL_TICK when resource control is
+    // off, which is the only case where there is no verdict to follow.
+    fn control_tick(&self) -> Duration {
+        match &self.handle {
+            ReadPoolHandle::Yatp {
+                resource_manager, ..
+            } => resource_manager
+                .as_ref()
+                .map_or(CONTROL_TICK, |rm| rm.control_tick()),
+            _ => CONTROL_TICK,
         }
     }
 
@@ -918,9 +1002,8 @@ impl ReadPoolConfigRunner {
             && thread_usage < (self.cur_thread_count - 1) as f64 * READ_POOL_THREAD_LOW_THRESHOLD
             && running_tasks < self.cur_thread_count as i64 * RUNNING_TASKS_PER_THREAD_THRESHOLD;
 
-        let leeway = 0.1;
-        let busy_cpu_scale_in = read_pool_cpu > (leeway + 1.0) * target_cpu_cores;
-        let busy_cpu_scale_out = read_pool_cpu < (1.0 - leeway) * target_cpu_cores
+        let busy_cpu_scale_in = read_pool_cpu > (1.0 + LEEWAY_FRACTION) * target_cpu_cores;
+        let busy_cpu_scale_out = read_pool_cpu < LEEWAY_FACTOR * target_cpu_cores
             && self.cur_thread_count < self.core_thread_count
             && scale_out_allowed;
 
@@ -946,14 +1029,11 @@ impl ReadPoolConfigRunner {
 
         self.set_thread_count(new_thread_count);
 
-        // While we haven't scaled back up to core_thread_count, keep noisy
-        // resource groups deprioritized. Once recovered, release everyone —
-        // which also clears any flags left over from when fair scheduling was
-        // last enabled, since deprioritizing is a no-op while it is off.
+        // Only CPU pressure justifies penalizing a tenant, not an idle pool.
         if let Some(rm) = resource_manager.as_ref() {
-            if self.cur_thread_count < self.core_thread_count {
+            if busy_cpu_scale_in {
                 rm.deprioritize_over_quota_groups();
-            } else {
+            } else if self.cur_thread_count == self.core_thread_count {
                 rm.reset_group_priorities();
             }
         }
@@ -1015,7 +1095,7 @@ impl ReadPoolConfigManager {
         cpu_threshold: f64,
     ) -> Self {
         let runner = ReadPoolConfigRunner {
-            interval: READ_POOL_THREAD_CHECK_DURATION,
+            interval: CONTROL_TICK,
             sender,
             handle,
             cpu_time_tracker: ReadPoolCpuTimeTracker::new(&get_unified_read_pool_name()),
@@ -1076,6 +1156,9 @@ pub enum ReadPoolError {
     #[error("Request rejected by admission control")]
     Rejected,
 
+    #[error("Deadline exceeded before the task was admitted")]
+    DeadlineExceeded,
+
     #[error("{0}")]
     Canceled(#[from] oneshot::Canceled),
 }
@@ -1102,6 +1185,38 @@ mod metrics {
             "Number of tasks evicted from the unified read pool by higher-priority tasks"
         )
         .unwrap();
+        // Splits the two ServerIsBusy sources: wait gate and capacity gate.
+        pub static ref UNIFIED_READ_POOL_BUSY_THRESHOLD_REJECTED: IntCounterVec =
+            register_int_counter_vec!(
+                "tikv_unified_read_pool_busy_threshold_rejected_total",
+                "Requests rejected because the estimated read pool wait exceeded the client's busy threshold",
+                &["resource_group"]
+            )
+            .unwrap();
+        pub static ref UNIFIED_READ_POOL_BUSY_THRESHOLD_SKIPPED: IntCounterVec =
+            register_int_counter_vec!(
+                "tikv_unified_read_pool_busy_threshold_skipped_total",
+                "Requests that skipped the estimated-wait gate because resource control manages the read queue",
+                &["resource_group"]
+            )
+            .unwrap();
+        pub static ref UNIFIED_READ_POOL_FULL_REJECTED: IntCounterVec =
+            register_int_counter_vec!(
+                "tikv_unified_read_pool_full_rejected_total",
+                "Requests rejected because the unified read pool queue was at capacity",
+                &["resource_group"]
+            )
+            .unwrap();
+        pub static ref UNIFIED_READ_POOL_ESTIMATED_WAIT_US: IntGauge = register_int_gauge!(
+            "tikv_unified_read_pool_estimated_wait_us",
+            "Estimated queueing wait for a new unified read pool task, in microseconds"
+        )
+        .unwrap();
+        pub static ref UNIFIED_READ_POOL_EWMA_TIME_SLICE_US: IntGauge = register_int_gauge!(
+            "tikv_unified_read_pool_ewma_time_slice_us",
+            "EWMA of a single task poll duration in the unified read pool, in microseconds"
+        )
+        .unwrap();
     }
 }
 
@@ -1113,7 +1228,8 @@ mod tests {
     use futures_executor::block_on;
     use kvproto::kvrpcpb::ResourceControlContext;
     use raftstore::store::{ReadStats, WriteStats};
-    use resource_control::ResourceGroupManager;
+    use resource_control::{ResourceGroupManager, config::Config as ResourceControlConfig};
+    use tikv_util::resource_control::DEFAULT_RESOURCE_GROUP_NAME;
 
     use super::*;
     use crate::storage::TestEngineBuilder;
@@ -1249,11 +1365,31 @@ mod tests {
         block_on(handle.spawn(task2, CommandPri::Normal, 2, TaskMetadata::default(), None))
             .unwrap();
 
+        let full_rejected = || {
+            UNIFIED_READ_POOL_FULL_REJECTED
+                .with_label_values(&[DEFAULT_RESOURCE_GROUP_NAME])
+                .get()
+        };
+        let before = full_rejected();
+
         thread::sleep(Duration::from_millis(300));
         match block_on(handle.spawn(task3, CommandPri::Normal, 3, TaskMetadata::default(), None)) {
             Err(ReadPoolError::UnifiedReadPoolFull) => {}
             _ => panic!("should return full error"),
         }
+        // No resource group in the metadata, so the rejection is "default".
+        assert!(
+            full_rejected() > before,
+            "the default group's full-pool rejection must be counted under \
+             {DEFAULT_RESOURCE_GROUP_NAME}"
+        );
+        assert_eq!(
+            UNIFIED_READ_POOL_FULL_REJECTED
+                .with_label_values(&[""])
+                .get(),
+            0,
+            "an empty group name must never reach the label"
+        );
         tx1.send(()).unwrap();
 
         thread::sleep(Duration::from_millis(300));
@@ -1379,7 +1515,7 @@ mod tests {
         let mut ctx = ResourceControlContext::default();
         ctx.override_priority = 16; // high priority
         let metadata = TaskMetadata::from_ctx(&ctx);
-        let f = handle.spawn_handle(task_high, CommandPri::Normal, 6, metadata, None);
+        let f = handle.spawn_handle(task_high, CommandPri::Normal, 6, metadata, None, None);
         tx_h.send(()).unwrap();
         block_on(f).unwrap();
 
@@ -1544,6 +1680,71 @@ mod tests {
         worker.stop();
     }
 
+    // A task whose admission is delayed by resource limiter debt gives up once
+    // its admission deadline passes, instead of waiting out the whole debt,
+    // and releases its admission delay slot.
+    #[test]
+    fn test_spawn_handle_admission_respects_deadline() {
+        // One delayed request at a time, so a leaked delay slot would make the
+        // next delayed request be rejected instead.
+        let rm_config = resource_control::config::Config {
+            admission_max_delayed_count: 1,
+            ..Default::default()
+        };
+        let resource_manager = Arc::new(ResourceGroupManager::new(rm_config));
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let pool = build_yatp_read_pool(
+            &UnifiedReadPoolConfig::default(),
+            DummyReporter,
+            engine,
+            None,
+            Some(resource_manager),
+            CleanupMethod::InPlace,
+            false,
+        );
+        let handle = pool.handle();
+        // About a minute of background egress debt at 1 KiB/s.
+        let limiter = Arc::new(ResourceLimiter::new(
+            "test-bg".to_owned(),
+            f64::INFINITY,
+            f64::INFINITY,
+            0,
+            true,
+        ));
+        limiter.set_egress_limit_for_test(1024.0);
+        limiter.consume_egress(64 * 1024);
+        assert!(limiter.admission_delay(true) > Duration::from_secs(30));
+
+        let metadata = TaskMetadata::from_ctx(&ResourceControlContext::default());
+        for _ in 0..2 {
+            let started_at = Instant::now();
+            let res = block_on(handle.spawn_handle(
+                async { 42 },
+                CommandPri::Normal,
+                1,
+                metadata.deep_clone(),
+                Some(limiter.clone()),
+                Some(Deadline::from_now(Duration::from_millis(100))),
+            ));
+            assert!(
+                matches!(res, Err(ReadPoolError::DeadlineExceeded)),
+                "{res:?}"
+            );
+            assert!(started_at.saturating_elapsed() < Duration::from_secs(10));
+        }
+
+        // Without a deadline, a task with no limiter is not delayed at all.
+        let res = block_on(handle.spawn_handle(
+            async { 42 },
+            CommandPri::Normal,
+            2,
+            metadata,
+            None,
+            None,
+        ));
+        assert_eq!(res.unwrap(), 42);
+    }
+
     #[test]
     fn test_read_pool_pressure_scale_down_with_resource_manager() {
         use tikv_util::worker::Worker;
@@ -1611,11 +1812,7 @@ mod tests {
             runner.cur_thread_count
         );
 
-        // Repeated ticks keep reducing cur_thread_count relative to itself
-        // each time (via the read pool's own cur_thread_count * ratio math),
-        // until it stabilizes at floor(0.9 * 4.0) = 3 — the target ceiling's
-        // own floor, since the fixed test reading never drops further to
-        // push the ceiling down any more.
+        // Repeated ticks settle at floor(0.85 * 4.0) = 3, the ceiling's floor.
         for _ in 0..20 {
             runner.adjust_pool_size();
         }
@@ -1713,8 +1910,6 @@ mod tests {
         auto_adjust: bool,
         resource_manager: Option<Arc<ResourceGroupManager>>,
     ) -> (ReadPoolConfigRunner, tikv_util::worker::Worker) {
-        use tikv_util::worker::Worker;
-
         let config = UnifiedReadPoolConfig {
             min_thread_count: 1,
             max_thread_count: 8,
@@ -2218,6 +2413,217 @@ mod tests {
     }
 
     #[test]
+    fn test_busy_threshold_rejection_is_counted() {
+        let config = UnifiedReadPoolConfig {
+            min_thread_count: 1,
+            max_thread_count: 1,
+            max_tasks_per_worker: 100,
+            ..Default::default()
+        };
+        let resource_manager = Arc::new(ResourceGroupManager::default());
+        resource_manager.add_resource_group(new_resource_group_ru("noisy".into(), 5000, 1));
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let pool = build_yatp_read_pool_with_name(
+            &config,
+            DummyReporter,
+            engine,
+            None,
+            Some(resource_manager.clone()),
+            CleanupMethod::InPlace,
+            "test-busy-threshold".to_owned(),
+            false,
+        );
+        let handle = pool.handle();
+
+        // Both the poll duration and the queue must be non-zero to gate.
+        let (inspector, running_tasks) = match &handle {
+            ReadPoolHandle::Yatp {
+                time_slice_inspector,
+                running_tasks,
+                ..
+            } => (time_slice_inspector, running_tasks),
+            _ => panic!("expected a yatp pool"),
+        };
+        inspector.atomic_ewma_nanos.store(
+            Duration::from_millis(1).as_nanos() as u64,
+            std::sync::atomic::Ordering::Release,
+        );
+        running_tasks[0].add(500);
+        assert_eq!(
+            handle.get_estimated_wait_duration(),
+            Some(Duration::from_millis(500)),
+            "500 queued tasks on one worker at 1ms per poll"
+        );
+
+        let counter = |g: &str| {
+            UNIFIED_READ_POOL_BUSY_THRESHOLD_REJECTED
+                .with_label_values(&[g])
+                .get()
+        };
+        let before = counter("noisy");
+        // 0 means no gate; 1s is above the estimate. Neither rejects.
+        handle
+            .check_busy_threshold(Duration::ZERO, b"noisy")
+            .expect("a zero threshold disables the gate");
+        handle
+            .check_busy_threshold(Duration::from_secs(1), b"noisy")
+            .expect("1s is above the 500ms estimate");
+        assert_eq!(counter("noisy"), before);
+
+        let err = handle
+            .check_busy_threshold(Duration::from_millis(100), b"noisy")
+            .expect_err("the estimate is over the threshold");
+        assert_eq!(err.estimated_wait_ms, 500);
+        assert_eq!(counter("noisy"), before + 1, "rejection must be counted");
+        assert_eq!(
+            counter("quiet"),
+            0,
+            "rejection must be attributed to its own group"
+        );
+
+        // No name means the default group, not an empty label.
+        let default_before = counter(DEFAULT_RESOURCE_GROUP_NAME);
+        handle
+            .check_busy_threshold(Duration::from_millis(100), b"")
+            .expect_err("the estimate is over the threshold");
+        assert_eq!(counter(""), 0, "an unset group must not become a label");
+        assert_eq!(counter(DEFAULT_RESOURCE_GROUP_NAME), default_before + 1);
+
+        running_tasks[0].sub(500);
+    }
+
+    #[test]
+    fn test_busy_threshold_yields_to_an_attributed_overload() {
+        let config = UnifiedReadPoolConfig {
+            min_thread_count: 1,
+            max_thread_count: 1,
+            max_tasks_per_worker: 100,
+            ..Default::default()
+        };
+        let resource_manager =
+            Arc::new(ResourceGroupManager::new(ResourceControlConfig::default()));
+        resource_manager.add_resource_group(new_resource_group_ru("rc".into(), 5000, 1));
+        let _ctl = resource_manager.derive_controller("read".into(), true);
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let pool = build_yatp_read_pool_with_name(
+            &config,
+            DummyReporter,
+            engine,
+            None,
+            Some(resource_manager.clone()),
+            CleanupMethod::InPlace,
+            "test-busy-threshold-rc".to_owned(),
+            false,
+        );
+        let handle = pool.handle();
+        let (inspector, running_tasks) = match &handle {
+            ReadPoolHandle::Yatp {
+                time_slice_inspector,
+                running_tasks,
+                ..
+            } => (time_slice_inspector, running_tasks),
+            _ => panic!("expected a yatp pool"),
+        };
+        inspector.atomic_ewma_nanos.store(
+            Duration::from_millis(1).as_nanos() as u64,
+            std::sync::atomic::Ordering::Release,
+        );
+        running_tasks[0].add(500);
+        let threshold = Duration::from_millis(100);
+        assert_eq!(
+            handle.get_estimated_wait_duration(),
+            Some(Duration::from_millis(500)),
+            "the wait is still measured, and still reported as a metric"
+        );
+
+        // Nobody named yet, so the gate behaves as it always has.
+        assert!(!resource_manager.has_noisy_groups());
+        handle
+            .check_busy_threshold(threshold, b"rc")
+            .expect_err("with no attribution the advisory applies");
+
+        // A loaded node with background at its floor is what the detector acts on.
+        resource_manager.record_ru_consumption("rc", 10_000_000);
+        resource_manager.set_bg_cpu_at_floor(true);
+        // Two ticks: blame needs `MIN_ENGAGE_TICKS` of sustained overshoot.
+        resource_manager.online_adjust_resource_quota(90.0);
+        resource_manager.online_adjust_resource_quota(90.0);
+        assert!(
+            resource_manager.has_noisy_groups(),
+            "the overload is attributed"
+        );
+        assert!(!resource_manager.reports_noisy_groups());
+        handle
+            .check_busy_threshold(threshold, b"rc")
+            .expect_err("with reporting disabled the advisory still applies");
+
+        // Write admission reports noisy groups but leaves reads unprotected,
+        // so victims keep their replica fallback.
+        resource_manager
+            .get_config()
+            .update(|c| -> Result<(), ()> {
+                c.enable_write_admission_control = true;
+                Ok(())
+            })
+            .unwrap();
+        resource_manager.refresh_cached_config();
+        assert!(resource_manager.reports_noisy_groups());
+        assert!(!resource_manager.protects_reads());
+        handle
+            .check_busy_threshold(threshold, b"rc")
+            .expect_err("write-side control alone does not lift the advisory");
+
+        resource_manager
+            .get_config()
+            .update(|c| -> Result<(), ()> {
+                c.enable_write_admission_control = false;
+                c.enable_read_admission_control = true;
+                Ok(())
+            })
+            .unwrap();
+        resource_manager.refresh_cached_config();
+
+        let skipped = UNIFIED_READ_POOL_BUSY_THRESHOLD_SKIPPED.with_label_values(&["rc"]);
+        let before = skipped.get();
+        handle
+            .check_busy_threshold(threshold, b"rc")
+            .expect("attribution supersedes the whole-pool advisory");
+        assert_eq!(skipped.get(), before + 1);
+
+        // Releasing the scheduler alone is not enough while the throttle holds.
+        resource_manager.reset_group_priorities();
+        assert!(resource_manager.has_noisy_groups(), "still throttled");
+        handle
+            .check_busy_threshold(threshold, b"rc")
+            .expect("and so the gate stays out of the way");
+
+        resource_manager
+            .get_config()
+            .update(|c| -> Result<(), ()> {
+                c.enable_read_admission_control = false;
+                Ok(())
+            })
+            .unwrap();
+        resource_manager.refresh_cached_config();
+        assert!(resource_manager.has_noisy_groups(), "still throttled");
+        handle
+            .check_busy_threshold(threshold, b"rc")
+            .expect_err("disabling read-side control online restores the advisory");
+
+        // A quiet node ramps the limit back, then release finds nothing held.
+        for _ in 0..100 {
+            resource_manager.online_adjust_resource_quota(0.0);
+        }
+        resource_manager.reset_group_priorities();
+        assert!(!resource_manager.has_noisy_groups());
+        handle
+            .check_busy_threshold(threshold, b"rc")
+            .expect_err("with nobody named the advisory applies again");
+
+        running_tasks[0].sub(500);
+    }
+
+    #[test]
     fn test_auto_adjust_disable_notifies_pool_size_change() {
         use std::sync::mpsc::sync_channel;
 
@@ -2250,7 +2656,7 @@ mod tests {
         };
 
         let mut runner = ReadPoolConfigRunner {
-            interval: READ_POOL_THREAD_CHECK_DURATION,
+            interval: CONTROL_TICK,
             sender: tx,
             handle,
             cpu_time_tracker: ReadPoolCpuTimeTracker::new("test"),

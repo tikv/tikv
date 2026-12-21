@@ -251,8 +251,8 @@ fail_release:
 ## Distribution builds (true release builds)
 ## -------------------
 
-# These builds are fully optimized, with LTO, and they contain
-# debuginfo. They take a very long time to build, so it is recommended
+# These builds are fully optimized, with LTO, and they contain line tables
+# for backtraces. They take a very long time to build, so it is recommended
 # not to use them.
 
 # The target used by CI/CD to build the distributable release artifacts.

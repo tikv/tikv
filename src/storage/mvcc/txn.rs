@@ -36,6 +36,12 @@ impl GcInfo {
 /// `ReleasedLock` contains the information of the lock released by `commit`,
 /// `rollback` and so on. It's used by `LockManager` to wake up transactions
 /// waiting for locks.
+///
+/// It may also be only a wake-up notification without an actual lock release:
+/// a resumed pessimistic lock request that fails without acquiring the lock
+/// reports its key as released, so that the next waiter on the key is woken up.
+/// In that case `start_ts` and `commit_ts` are those of the conflicting write
+/// if the failure is a `WriteConflict`, and zero otherwise.
 #[derive(Debug, PartialEq)]
 pub struct ReleasedLock {
     pub start_ts: TimeStamp,
@@ -148,9 +154,9 @@ impl MvccTxn {
         if is_new {
             self.new_locks
                 .push(shared_locks.clone().into_lock_info(key.to_raw().unwrap()));
-            self.write_size += key.as_encoded().len() + value.len();
         }
         let write = Modify::Put(CF_LOCK, key, value);
+        self.write_size += write.size();
         self.modifies.push(write);
     }
 
@@ -1813,8 +1819,8 @@ pub(crate) mod tests {
             txn.put_shared_locks(key.clone(), &shared_locks, false);
 
             assert!(txn.new_locks.is_empty());
-            assert_eq!(txn.write_size(), 0);
             assert_eq!(txn.modifies.len(), 1);
+            assert_eq!(txn.write_size(), txn.modifies[0].size());
         }
 
         // Test 3: put_shared_locks with new SharedLocks

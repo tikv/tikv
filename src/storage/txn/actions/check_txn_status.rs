@@ -1,5 +1,7 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::ops::ControlFlow;
+
 use tikv_kv::SnapshotExt;
 // #[PerformanceCriticalPath]
 use txn_types::{Key, Lock, SharedLocks, TimeStamp, Write, WriteType};
@@ -12,6 +14,46 @@ use crate::storage::{
     },
 };
 
+fn unlock_pessimistic_primary(
+    txn: &mut MvccTxn,
+    primary_key: Key,
+    shared_locks: &mut Option<SharedLocks>,
+    start_ts: TimeStamp,
+) -> Result<Option<ReleasedLock>> {
+    match shared_locks.take() {
+        None => Ok(txn.unlock_key(primary_key, true, TimeStamp::zero())),
+        Some(mut shared_locks) => {
+            shared_locks.remove_lock(&start_ts)?;
+            Ok(persist_remaining_shared_locks(
+                txn,
+                primary_key,
+                &shared_locks,
+            ))
+        }
+    }
+}
+
+fn rollback_primary_lock(
+    txn: &mut MvccTxn,
+    reader: &mut SnapshotReader<impl Snapshot>,
+    primary_key: Key,
+    lock: &Lock,
+    shared_locks: &mut Option<SharedLocks>,
+    is_pessimistic_txn: bool,
+) -> Result<Option<ReleasedLock>> {
+    match shared_locks.take() {
+        None => rollback_lock(txn, reader, primary_key, lock, is_pessimistic_txn, true),
+        Some(shared_locks) => rollback_shared_lock(
+            txn,
+            reader,
+            primary_key,
+            shared_locks,
+            reader.start_ts,
+            true,
+        ),
+    }
+}
+
 // The returned `TxnStatus` is Some(..) if the transaction status is already
 // determined.
 fn check_txn_status_from_pessimistic_primary_lock(
@@ -19,6 +61,7 @@ fn check_txn_status_from_pessimistic_primary_lock(
     reader: &mut SnapshotReader<impl Snapshot>,
     primary_key: Key,
     lock: &Lock,
+    shared_locks: &mut Option<SharedLocks>,
     current_ts: TimeStamp,
     resolving_pessimistic_lock: bool,
 ) -> Result<(Option<TxnStatus>, Option<ReleasedLock>)> {
@@ -37,7 +80,8 @@ fn check_txn_status_from_pessimistic_primary_lock(
                 "current_ts" => current_ts,
                 "resolving_pessimistic_lock" => ?resolving_pessimistic_lock,
             );
-            let released = txn.unlock_key(primary_key, true, TimeStamp::zero());
+            let released =
+                unlock_pessimistic_primary(txn, primary_key, shared_locks, reader.start_ts)?;
             MVCC_CHECK_TXN_STATUS_COUNTER_VEC.pessimistic_rollback.inc();
             return Ok((Some(txn_status), released));
         }
@@ -54,11 +98,13 @@ fn check_txn_status_from_pessimistic_primary_lock(
     // rollback record.
     if lock.ts.physical() + lock.ttl < current_ts.physical() {
         return if resolving_pessimistic_lock {
-            let released = txn.unlock_key(primary_key, true, TimeStamp::zero());
+            let released =
+                unlock_pessimistic_primary(txn, primary_key, shared_locks, reader.start_ts)?;
             MVCC_CHECK_TXN_STATUS_COUNTER_VEC.pessimistic_rollback.inc();
             Ok((Some(TxnStatus::PessimisticRollBack), released))
         } else {
-            let released = rollback_lock(txn, reader, primary_key, lock, true, true)?;
+            let released =
+                rollback_primary_lock(txn, reader, primary_key, lock, shared_locks, true)?;
             MVCC_CHECK_TXN_STATUS_COUNTER_VEC.rollback.inc();
             Ok((Some(TxnStatus::TtlExpire), released))
         };
@@ -93,7 +139,35 @@ pub fn check_txn_status_lock_exists(
     txn: &mut MvccTxn,
     reader: &mut SnapshotReader<impl Snapshot>,
     primary_key: Key,
+    lock: Lock,
+    current_ts: TimeStamp,
+    caller_start_ts: TimeStamp,
+    force_sync_commit: bool,
+    resolving_pessimistic_lock: bool,
+    verify_is_primary: bool,
+    rollback_if_not_exist: bool,
+) -> Result<(TxnStatus, Option<ReleasedLock>)> {
+    check_txn_status_with_lock(
+        txn,
+        reader,
+        primary_key,
+        lock,
+        None,
+        current_ts,
+        caller_start_ts,
+        force_sync_commit,
+        resolving_pessimistic_lock,
+        verify_is_primary,
+        rollback_if_not_exist,
+    )
+}
+
+fn check_txn_status_with_lock(
+    txn: &mut MvccTxn,
+    reader: &mut SnapshotReader<impl Snapshot>,
+    primary_key: Key,
     mut lock: Lock,
+    mut shared_locks: Option<SharedLocks>,
     current_ts: TimeStamp,
     caller_start_ts: TimeStamp,
     force_sync_commit: bool,
@@ -122,7 +196,12 @@ pub fn check_txn_status_lock_exists(
                     MissingLockAction::rollback(rollback_if_not_exist),
                     resolving_pessimistic_lock,
                 )?;
-                let released = txn.unlock_key(primary_key, true, TimeStamp::zero());
+                let released = unlock_pessimistic_primary(
+                    txn,
+                    primary_key,
+                    &mut shared_locks,
+                    reader.start_ts,
+                )?;
                 MVCC_CHECK_TXN_STATUS_COUNTER_VEC.pessimistic_rollback.inc();
                 Ok((txn_status, released))
             }
@@ -165,12 +244,13 @@ pub fn check_txn_status_lock_exists(
             reader,
             primary_key.clone(),
             &lock,
+            &mut shared_locks,
             current_ts,
             resolving_pessimistic_lock,
         )?;
         // Return if the primary lock is stale or the transaction status is decided.
-        if let (Some(txn_status), Some(released_lock)) = check_result {
-            return Ok((txn_status, Some(released_lock)));
+        if let (Some(txn_status), released_lock) = check_result {
+            return Ok((txn_status, released_lock));
         }
         assert!(check_result.0.is_none() && check_result.1.is_none());
     } else if lock.ts.physical() + lock.ttl < current_ts.physical() {
@@ -181,7 +261,14 @@ pub fn check_txn_status_lock_exists(
                 "caller_start_ts" => caller_start_ts,
             );
         }
-        let released = rollback_lock(txn, reader, primary_key, &lock, is_pessimistic_txn, true)?;
+        let released = rollback_primary_lock(
+            txn,
+            reader,
+            primary_key,
+            &lock,
+            &mut shared_locks,
+            is_pessimistic_txn,
+        )?;
         MVCC_CHECK_TXN_STATUS_COUNTER_VEC.rollback.inc();
         return Ok((TxnStatus::TtlExpire, released));
     }
@@ -200,7 +287,13 @@ pub fn check_txn_status_lock_exists(
             lock.min_commit_ts = current_ts;
         }
 
-        txn.put_lock(primary_key, &lock, false);
+        match shared_locks {
+            None => txn.put_lock(primary_key, &lock, false),
+            Some(mut shared_locks) => {
+                shared_locks.update_lock(lock.clone())?;
+                txn.put_shared_locks(primary_key, &shared_locks, false);
+            }
+        }
         MVCC_CHECK_TXN_STATUS_COUNTER_VEC.update_ts.inc();
     }
 
@@ -216,6 +309,35 @@ pub fn check_txn_status_lock_exists(
     Ok((TxnStatus::uncommitted(lock, min_commit_ts_pushed), None))
 }
 
+/// Status/TTL operations on one shared primary never replace the wrapper or
+/// modify the other transactions stored at the same physical key.
+pub fn check_txn_status_shared_lock(
+    txn: &mut MvccTxn,
+    reader: &mut SnapshotReader<impl Snapshot>,
+    primary_key: Key,
+    mut shared_locks: SharedLocks,
+    current_ts: TimeStamp,
+    caller_start_ts: TimeStamp,
+    resolving_pessimistic_lock: bool,
+    verify_is_primary: bool,
+    rollback_if_not_exist: bool,
+) -> Result<(TxnStatus, Option<ReleasedLock>)> {
+    let lock = shared_locks.get_lock(&reader.start_ts)?.unwrap().clone();
+    check_txn_status_with_lock(
+        txn,
+        reader,
+        primary_key,
+        lock,
+        Some(shared_locks),
+        current_ts,
+        caller_start_ts,
+        false,
+        resolving_pessimistic_lock,
+        verify_is_primary,
+        rollback_if_not_exist,
+    )
+}
+
 // Check transaction status from storage for the primary key, this function
 // would have no impact on the transaction status, it is read only and would not
 // write anything. The returned `TxnStatus` is Some(..) if it's already
@@ -224,18 +346,27 @@ pub fn check_determined_txn_status(
     reader: &mut SnapshotReader<impl Snapshot>,
     primary_key: &Key,
 ) -> Result<Option<TxnStatus>> {
+    Ok(read_txn_status(reader, primary_key)?.break_value())
+}
+
+/// A terminal record ends status resolution. Otherwise keep the overlapping
+/// write so rollback can protect it without scanning the version chain again.
+fn read_txn_status(
+    reader: &mut SnapshotReader<impl Snapshot>,
+    primary_key: &Key,
+) -> Result<ControlFlow<TxnStatus, Option<OverlappedWrite>>> {
     MVCC_CHECK_TXN_STATUS_COUNTER_VEC.get_commit_info.inc();
-    match reader.get_txn_commit_record(primary_key)? {
-        TxnCommitRecord::SingleRecord { commit_ts, write } => {
-            if write.write_type == WriteType::Rollback {
-                Ok(Some(TxnStatus::RolledBack))
-            } else {
-                Ok(Some(TxnStatus::committed(commit_ts)))
-            }
+    Ok(match reader.get_txn_commit_record(primary_key)? {
+        TxnCommitRecord::SingleRecord { commit_ts, write }
+            if write.write_type != WriteType::Rollback =>
+        {
+            ControlFlow::Break(TxnStatus::committed(commit_ts))
         }
-        TxnCommitRecord::OverlappedRollback { .. } => Ok(Some(TxnStatus::RolledBack)),
-        TxnCommitRecord::None { .. } => Ok(None),
-    }
+        TxnCommitRecord::SingleRecord { .. } | TxnCommitRecord::OverlappedRollback { .. } => {
+            ControlFlow::Break(TxnStatus::RolledBack)
+        }
+        TxnCommitRecord::None { overlapped_write } => ControlFlow::Continue(overlapped_write),
+    })
 }
 
 pub fn check_txn_status_missing_lock(
@@ -246,54 +377,45 @@ pub fn check_txn_status_missing_lock(
     action: MissingLockAction,
     resolving_pessimistic_lock: bool,
 ) -> Result<TxnStatus> {
-    MVCC_CHECK_TXN_STATUS_COUNTER_VEC.get_commit_info.inc();
+    let overlapped_write = match read_txn_status(reader, &primary_key)? {
+        ControlFlow::Break(status) => return Ok(status),
+        ControlFlow::Continue(overlapped_write) => overlapped_write,
+    };
 
-    match reader.get_txn_commit_record(&primary_key)? {
-        TxnCommitRecord::SingleRecord { commit_ts, write } => {
-            if write.write_type == WriteType::Rollback {
-                Ok(TxnStatus::RolledBack)
-            } else {
-                Ok(TxnStatus::committed(commit_ts))
-            }
+    if MissingLockAction::ReturnError == action {
+        return Err(ErrorInner::TxnNotFound {
+            start_ts: reader.start_ts,
+            key: primary_key.into_raw()?,
         }
-        TxnCommitRecord::OverlappedRollback { .. } => Ok(TxnStatus::RolledBack),
-        TxnCommitRecord::None { overlapped_write } => {
-            if MissingLockAction::ReturnError == action {
-                return Err(ErrorInner::TxnNotFound {
-                    start_ts: reader.start_ts,
-                    key: primary_key.into_raw()?,
-                }
-                .into());
-            }
-            if resolving_pessimistic_lock {
-                return Ok(TxnStatus::LockNotExistDoNothing);
-            }
-
-            let ts = reader.start_ts;
-
-            // collapse previous rollback if exist.
-            if action.collapse_rollback() {
-                collapse_prev_rollback(txn, reader, &primary_key)?;
-            }
-
-            if let (Some(l), None) = (mismatch_lock, overlapped_write.as_ref()) {
-                txn.mark_rollback_on_mismatching_lock(
-                    &primary_key,
-                    l,
-                    action == MissingLockAction::ProtectedRollback,
-                );
-            }
-
-            // Insert a Rollback to Write CF in case that a stale prewrite
-            // command is received after a cleanup command.
-            if let Some(write) = action.construct_write(ts, overlapped_write) {
-                txn.put_write(primary_key, ts, write.as_ref().to_bytes());
-            }
-            MVCC_CHECK_TXN_STATUS_COUNTER_VEC.rollback.inc();
-
-            Ok(TxnStatus::LockNotExist)
-        }
+        .into());
     }
+    if resolving_pessimistic_lock {
+        return Ok(TxnStatus::LockNotExistDoNothing);
+    }
+
+    let ts = reader.start_ts;
+
+    // collapse previous rollback if exist.
+    if action.collapse_rollback() {
+        collapse_prev_rollback(txn, reader, &primary_key)?;
+    }
+
+    if let (Some(l), None) = (mismatch_lock, overlapped_write.as_ref()) {
+        txn.mark_rollback_on_mismatching_lock(
+            &primary_key,
+            l,
+            action == MissingLockAction::ProtectedRollback,
+        );
+    }
+
+    // Insert a Rollback to Write CF in case that a stale prewrite
+    // command is received after a cleanup command.
+    if let Some(write) = action.construct_write(ts, overlapped_write) {
+        txn.put_write(primary_key, ts, write.as_ref().to_bytes());
+    }
+    MVCC_CHECK_TXN_STATUS_COUNTER_VEC.rollback.inc();
+
+    Ok(TxnStatus::LockNotExist)
 }
 
 pub fn rollback_lock(
@@ -356,11 +478,7 @@ pub fn rollback_lock(
     Ok(txn.unlock_key(key, is_pessimistic_txn, TimeStamp::zero()))
 }
 
-/// `rollback_shared_lock` likes `rollback_lock` but for shared locks. It
-/// considers reader.start_ts as the lock ts, removes the corresponding lock
-/// from the `shared_lock`, and writes a rollback if necessary. It does not
-/// write the `shared_lock` back to txn so that the caller can rollback multiple
-/// sub-locks and then call `txn.update_shared_locked_key` once in the end.
+/// Roll back one shared member and preserve every other holder on the key.
 pub fn rollback_shared_lock(
     txn: &mut MvccTxn,
     reader: &mut SnapshotReader<impl Snapshot>,
@@ -377,11 +495,39 @@ pub fn rollback_shared_lock(
         }
     };
 
-    let overlapped_write = match reader.get_txn_commit_record(&key)? {
+    rollback_shared_member_record(txn, reader, &key, &lock, collapse_rollback, false)?;
+    Ok(persist_remaining_shared_locks(txn, key, &shared_locks))
+}
+
+fn persist_remaining_shared_locks(
+    txn: &mut MvccTxn,
+    key: Key,
+    shared_locks: &SharedLocks,
+) -> Option<ReleasedLock> {
+    if shared_locks.is_empty() {
+        txn.unlock_key(key, true, TimeStamp::zero())
+    } else {
+        txn.put_shared_locks(key, shared_locks, false);
+        None
+    }
+}
+
+pub(super) fn rollback_shared_member_record(
+    txn: &mut MvccTxn,
+    reader: &mut SnapshotReader<impl Snapshot>,
+    key: &Key,
+    lock: &Lock,
+    collapse_rollback: bool,
+    ignore_committed_pessimistic: bool,
+) -> Result<()> {
+    let overlapped_write = match reader.get_txn_commit_record(key)? {
         TxnCommitRecord::None { overlapped_write } => overlapped_write,
         TxnCommitRecord::SingleRecord { write, commit_ts }
             if write.write_type != WriteType::Rollback =>
         {
+            if ignore_committed_pessimistic && lock.is_pessimistic_lock() {
+                return Ok(());
+            }
             panic!(
                 "txn record found but not expected: {:?} {} {:?} {:?} [region_id={}]",
                 write,
@@ -391,33 +537,22 @@ pub fn rollback_shared_lock(
                 reader.reader.snapshot_ext().get_region_id().unwrap_or(0)
             )
         }
-        _ => {
-            return if shared_locks.is_empty() {
-                Ok(txn.unlock_key(key, true, TimeStamp::zero()))
-            } else {
-                txn.put_shared_locks(key.clone(), &shared_locks, false);
-                Ok(None)
-            };
-        }
+        _ => return Ok(()),
     };
 
-    // `protected` is always false for a shared lock
-    assert!(!key.is_encoded_from(&lock.primary));
     assert!(lock.generation == 0);
-    if let Some(write) = make_rollback(reader.start_ts, false, overlapped_write) {
+    let protected = key.is_encoded_from(&lock.primary);
+    // A shared primary owns the transaction outcome just like an exclusive
+    // primary. Its rollback must survive collapse while unrelated members remain.
+    if let Some(write) = make_rollback(reader.start_ts, protected, overlapped_write) {
         txn.put_write(key.clone(), reader.start_ts, write.as_ref().to_bytes());
     }
 
     if collapse_rollback {
-        collapse_prev_rollback(txn, reader, &key)?;
+        collapse_prev_rollback(txn, reader, key)?;
     }
 
-    if shared_locks.is_empty() {
-        Ok(txn.unlock_key(key, true, TimeStamp::zero()))
-    } else {
-        txn.put_shared_locks(key.clone(), &shared_locks, false);
-        Ok(None)
-    }
+    Ok(())
 }
 
 pub fn collapse_prev_rollback(
