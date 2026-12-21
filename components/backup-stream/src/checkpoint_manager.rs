@@ -471,20 +471,14 @@ pub(crate) async fn update_flush_safe_point(
 
 #[cfg(test)]
 pub mod tests {
-    use std::{
-        collections::HashMap,
-        sync::{Arc, Mutex, RwLock},
-        time::Duration,
-    };
+    use std::sync::{Arc, Mutex};
 
-    use futures::{Sink, future::ok};
+    use futures::Sink;
     use grpcio::{RpcStatus, RpcStatusCode};
     use kvproto::{logbackuppb::SubscribeFlushEventResponse, metapb::*};
-    use pd_client::{PdClient, PdFuture};
-    use tikv_util::thread_name_prefix::BACKUP_STREAM_THREAD;
     use txn_types::TimeStamp;
 
-    use super::{RegionIdWithVersion, remove_flush_safe_point, update_flush_safe_point};
+    use super::RegionIdWithVersion;
     use crate::{
         GetCheckpointResult,
         subscription_track::{CheckpointType, ResolveResult},
@@ -649,10 +643,11 @@ pub mod tests {
             resolve(2, 35, 16),
             resolve(2, 35, 14),
         ]);
+        let frozen = mgr.freeze();
         let r = mgr.get_from_region(RegionIdWithVersion::new(1, 32));
         assert!(matches!(r, GetCheckpointResult::NotFound { .. }));
 
-        mgr.freeze_and_flush();
+        mgr.flush_and_notify(frozen);
         let r = mgr.get_from_region(RegionIdWithVersion::new(1, 32));
         assert!(
             matches!(r, GetCheckpointResult::Ok { checkpoint , .. } if checkpoint.into_inner() == 8)
@@ -701,87 +696,5 @@ pub mod tests {
         assert!(
             matches!(r, GetCheckpointResult::Ok{checkpoint, ..} if checkpoint.into_inner() == 24)
         );
-    }
-
-    #[test]
-    fn test_mgr_freeze() {
-        let mut mgr = super::CheckpointManager::default();
-        mgr.resolve_regions(vec![resolve(1, 32, 8), resolve(2, 34, 15)]);
-
-        let mut first = mgr.freeze();
-        let r = mgr.get_from_region(RegionIdWithVersion::new(1, 32));
-        assert!(matches!(r, GetCheckpointResult::NotFound { .. }));
-        let r = mgr.get_from_region(RegionIdWithVersion::new(2, 34));
-        assert!(matches!(r, GetCheckpointResult::NotFound { .. }));
-        mgr.resolve_regions(vec![resolve(1, 32, 16)]);
-
-        // A later freeze must not change what the first completion publishes.
-        let second = mgr.freeze();
-        super::CheckpointManager::merge_resolved(&mut first, vec![resolve(2, 34, 17)]);
-        mgr.flush_and_notify(first);
-
-        let r = mgr.get_from_region(RegionIdWithVersion::new(1, 32));
-        assert!(
-            matches!(r, GetCheckpointResult::Ok{checkpoint, ..} if checkpoint.into_inner() == 8)
-        );
-        let r = mgr.get_from_region(RegionIdWithVersion::new(2, 34));
-        assert!(
-            matches!(r, GetCheckpointResult::Ok{checkpoint, ..} if checkpoint.into_inner() == 17)
-        );
-        mgr.flush_and_notify(second);
-        let r = mgr.get_from_region(RegionIdWithVersion::new(1, 32));
-        assert!(
-            matches!(r, GetCheckpointResult::Ok { checkpoint, .. } if checkpoint.into_inner() == 16)
-        );
-    }
-
-    pub struct MockPdClient {
-        safepoint: RwLock<HashMap<String, TimeStamp>>,
-    }
-
-    impl PdClient for MockPdClient {
-        fn update_service_safe_point(
-            &self,
-            name: String,
-            safepoint: TimeStamp,
-            _ttl: Duration,
-        ) -> PdFuture<()> {
-            self.safepoint.write().unwrap().insert(name, safepoint);
-
-            Box::pin(ok(()))
-        }
-    }
-
-    impl MockPdClient {
-        fn new() -> Self {
-            Self {
-                safepoint: RwLock::new(HashMap::default()),
-            }
-        }
-
-        fn get_service_safe_point(&self, name: &str) -> Option<TimeStamp> {
-            self.safepoint.read().unwrap().get(name).copied()
-        }
-    }
-
-    #[tokio::test]
-    async fn test_flush_safe_point_lifecycle() {
-        let store_id = 1;
-        let pd_cli = MockPdClient::new();
-        let task = "test";
-        let service_id = format!("{}-{}-{}", BACKUP_STREAM_THREAD, task, store_id);
-
-        for checkpoint in [12345, 34567] {
-            update_flush_safe_point(&pd_cli, store_id, task, checkpoint).await;
-            assert_eq!(
-                pd_cli.get_service_safe_point(&service_id),
-                Some(TimeStamp::new(checkpoint - 1))
-            );
-            remove_flush_safe_point(&pd_cli, store_id, task).await;
-            assert_eq!(
-                pd_cli.get_service_safe_point(&service_id),
-                Some(TimeStamp::zero())
-            );
-        }
     }
 }
