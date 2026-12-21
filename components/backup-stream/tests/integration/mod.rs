@@ -604,7 +604,7 @@ mod all {
                 .get_task_handler("flush_status_tso_failure")
                 .unwrap();
             task.set_flushing_status(true);
-            ep.run_task(Task::Flush(std::sync::Arc::downgrade(&task)));
+            ep.run_task(Task::Flush(task.instance_id()));
             true
         });
 

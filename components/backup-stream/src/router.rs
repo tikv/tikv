@@ -750,7 +750,7 @@ impl RouterInner {
             if task_handler.set_flushing_status_cas(false, true).is_ok() {
                 if let Err(e) = self
                     .scheduler
-                    .schedule(Task::Flush(Arc::downgrade(&task_handler)))
+                    .schedule(Task::Flush(task_handler.instance_id()))
                 {
                     error!("backup stream schedule task failed"; "error" => ?e);
                     task_handler.set_flushing_status(false);
@@ -775,9 +775,9 @@ impl RouterInner {
     // a resolve, upload or completion is in flight.
     pub(crate) fn current_handler(
         &self,
-        owner: &Weak<StreamTaskHandler>,
+        instance_id: &TaskInstanceId,
     ) -> Option<Arc<StreamTaskHandler>> {
-        let handler = owner.upgrade()?;
+        let handler = instance_id.0.upgrade()?;
         let current = self.tasks.get(&handler.task.info.name)?;
         Arc::ptr_eq(&handler, current.value()).then_some(handler)
     }
@@ -821,7 +821,7 @@ impl RouterInner {
 
                 if let Err(e) = self
                     .scheduler
-                    .schedule(Task::Flush(Arc::downgrade(task_info)))
+                    .schedule(Task::Flush(task_info.instance_id()))
                 {
                     error!("backup stream schedule task failed"; "error" => ?e);
                     task_info.set_flushing_status(false);
@@ -964,6 +964,20 @@ impl TempFileKey {
     }
 }
 
+/// Identifies one registration of a stream task. Queued flush messages can
+/// outlive registration, so they must distinguish same-name tasks without
+/// keeping the old handler alive.
+#[derive(Debug)]
+pub struct TaskInstanceId(Weak<StreamTaskHandler>);
+
+impl PartialEq for TaskInstanceId {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+impl Eq for TaskInstanceId {}
+
 /// StreamTaskHandler acts on the events for the backup stream task.
 /// It writes the key value pair changes from raft store to local temp files and
 /// flushes it to the external storage.
@@ -1028,6 +1042,10 @@ impl std::fmt::Debug for StreamTaskHandler {
 }
 
 impl StreamTaskHandler {
+    pub fn instance_id(self: &Arc<Self>) -> TaskInstanceId {
+        TaskInstanceId(Arc::downgrade(self))
+    }
+
     /// Create a new temporary file set at the `temp_dir`.
     pub async fn new(
         task: StreamTask,
@@ -2279,7 +2297,7 @@ mod tests {
         let cmds = collect_recv(rx);
         assert_eq!(cmds.len(), 1, "test cmds len = {}", cmds.len());
         match &cmds[0] {
-            Task::Flush(task) => assert!(task.ptr_eq(&Arc::downgrade(&task_handler))),
+            Task::Flush(instance_id) => assert_eq!(instance_id, &task_handler.instance_id()),
             _ => warn!("the cmd isn't flush!"),
         }
 

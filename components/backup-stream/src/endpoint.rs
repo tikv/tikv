@@ -6,7 +6,7 @@ use std::{
     fmt,
     marker::PhantomData,
     mem::ManuallyDrop,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -66,8 +66,8 @@ use crate::{
     metrics::{self, TaskStatus},
     observer::BackupStreamObserver,
     router::{
-        self, ApplyEvents, FlushContext, FlushRequest, Router, StreamTaskHandler, TaskSelector,
-        TaskSelectorRef,
+        self, ApplyEvents, FlushContext, FlushRequest, Router, StreamTaskHandler, TaskInstanceId,
+        TaskSelector, TaskSelectorRef,
     },
     subscription_manager::{RegionSubscriptionManager, ResolvedRegions},
     subscription_track::{Ref, RefMut, ResolveResult, SubscriptionTracer},
@@ -136,7 +136,7 @@ pub struct Endpoint<S, R, E: KvEngine, PDC> {
     /// Each time we spawn a task, once time goes by, we abort that task.
     pub abort_last_storage_save: Option<AbortHandle>,
     pub initial_scan_semaphore: Arc<Semaphore>,
-    flush_done_subscribers: HashMap<String, (Weak<StreamTaskHandler>, Sender<FlushResult>)>,
+    flush_done_subscribers: HashMap<String, (TaskInstanceId, Sender<FlushResult>)>,
     /// Tracks the last issued `flush_ts` to guarantee monotonicity across
     last_flush_ts: u64,
 }
@@ -963,7 +963,7 @@ where
                 }
             };
             let result = FlushResult { task, error };
-            try_send!(sched, Task::Flushed(Arc::downgrade(&handler), result, checkpoints));
+            try_send!(sched, Task::Flushed(handler.instance_id(), result, checkpoints));
         }));
     }
 
@@ -975,7 +975,7 @@ where
         let task = &handler.task.info.name;
         if let Some((_, old_one)) = self
             .flush_done_subscribers
-            .insert(task.clone(), (Arc::downgrade(handler), mailbox))
+            .insert(task.clone(), (handler.instance_id(), mailbox))
         {
             let res = FlushResult {
                 task: task.to_owned(),
@@ -1016,16 +1016,16 @@ where
                     )))),
                 };
                 handler.set_flushing_status(false);
-                self.notify_flush_done(Arc::downgrade(&handler), result);
+                self.notify_flush_done(handler.instance_id(), result);
                 return;
             }
         };
-        let handler = Arc::downgrade(&handler);
+        let instance_id = handler.instance_id();
         let sched = self.scheduler.clone();
         self.pool
             .block_on(self.region_op(ObserveOp::ResolveRegions {
                 callback: Box::new(move |res| {
-                    try_send!(sched, Task::ExecFlush(handler, res, flush_ts));
+                    try_send!(sched, Task::ExecFlush(instance_id, res, flush_ts));
                 }),
                 min_ts,
             }))
@@ -1033,14 +1033,14 @@ where
 
     fn on_exec_flush(
         &mut self,
-        handler: Weak<StreamTaskHandler>,
+        instance_id: TaskInstanceId,
         resolved: ResolvedRegions,
         flush_ts: TimeStamp,
     ) {
-        let Some(handler) = self.range_router.current_handler(&handler) else {
+        let Some(handler) = self.range_router.current_handler(&instance_id) else {
             // The task was unloaded while resolving, so no completion will follow.
             self.flush_done_subscribers
-                .retain(|_, (owner, _)| !owner.ptr_eq(&handler));
+                .retain(|_, (waiting, _)| *waiting != instance_id);
             return;
         };
         let cx = FlushContext {
@@ -1176,8 +1176,8 @@ where
         match task {
             Task::WatchTask(op) => self.handle_watch_task(op),
             Task::BatchEvent(events) => self.do_backup(events),
-            Task::Flush(handler) => {
-                if let Some(handler) = self.range_router.current_handler(&handler) {
+            Task::Flush(instance_id) => {
+                if let Some(handler) = self.range_router.current_handler(&instance_id) {
                     self.start_flush(handler);
                 }
             }
@@ -1199,12 +1199,14 @@ where
                 }
             }
             Task::MarkFailover(t) => self.failover_time = Some(t),
-            Task::ExecFlush(task, min_ts, flush_ts) => self.on_exec_flush(task, min_ts, flush_ts),
+            Task::ExecFlush(instance_id, resolved, flush_ts) => {
+                self.on_exec_flush(instance_id, resolved, flush_ts)
+            }
             Task::CleanupFlushSafePoint(task) => self.on_cleanup_flush_safe_point(&task),
             Task::RegionCheckpointsOp(s) => self.handle_region_checkpoints_op(s),
             Task::UpdateGlobalCheckpoint(task) => self.on_update_global_checkpoint(task),
-            Task::Flushed(handler, result, checkpoints) => {
-                self.on_flushed(handler, result, checkpoints)
+            Task::Flushed(instance_id, result, checkpoints) => {
+                self.on_flushed(instance_id, result, checkpoints)
             }
         }
     }
@@ -1222,11 +1224,11 @@ where
 
     fn on_flushed(
         &mut self,
-        owner: Weak<StreamTaskHandler>,
+        instance_id: TaskInstanceId,
         result: FlushResult,
         checkpoints: Option<RegionCheckpoints>,
     ) {
-        if let Some(handler) = self.range_router.current_handler(&owner) {
+        if let Some(handler) = self.range_router.current_handler(&instance_id) {
             if let Some(checkpoints) = checkpoints {
                 self.checkpoint_mgr.flush_and_notify(checkpoints);
             } else if let Some(error) = &result.error {
@@ -1235,20 +1237,20 @@ where
                     // Keep admission closed even if reporting the fatal error
                     // fails and the endpoint must retry pausing the task.
                     self.on_fatal_error(TaskSelector::ByName(result.task.clone()), error);
-                    return self.notify_flush_done(owner, result);
+                    return self.notify_flush_done(instance_id, result);
                 }
             }
             // Keep admission closed until this batch has been published.
             handler.set_flushing_status(false);
         }
-        self.notify_flush_done(owner, result);
+        self.notify_flush_done(instance_id, result);
     }
 
-    fn notify_flush_done(&mut self, owner: Weak<StreamTaskHandler>, result: FlushResult) {
+    fn notify_flush_done(&mut self, instance_id: TaskInstanceId, result: FlushResult) {
         let Some((waiting, _)) = self.flush_done_subscribers.get(&result.task) else {
             return;
         };
-        if !waiting.ptr_eq(&owner) {
+        if *waiting != instance_id {
             return;
         }
         let (_, sender) = self.flush_done_subscribers.remove(&result.task).unwrap();
@@ -1507,16 +1509,12 @@ pub enum Task {
     /// initial scanning.
     MarkFailover(Instant),
     /// Flush the task instance that acquired the flushing flag.
-    Flush(Weak<StreamTaskHandler>),
+    Flush(TaskInstanceId),
     /// The task was flushed.
-    Flushed(
-        Weak<StreamTaskHandler>,
-        FlushResult,
-        Option<RegionCheckpoints>,
-    ),
+    Flushed(TaskInstanceId, FlushResult, Option<RegionCheckpoints>),
     /// Execute the flush with the calculated resolved result.
     /// This is an internal command only issued by the `Flush` task.
-    ExecFlush(Weak<StreamTaskHandler>, ResolvedRegions, TimeStamp),
+    ExecFlush(TaskInstanceId, ResolvedRegions, TimeStamp),
     /// Remove the flush safe point if the task is still absent in the endpoint
     /// actor.
     CleanupFlushSafePoint(String),

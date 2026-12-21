@@ -919,6 +919,7 @@ mod all {
             .expect("flush should try to schedule safe point cleanup");
 
         suite.must_register_task(1, task);
+        let checkpoint_before_completion = suite.global_checkpoint();
         cleanup_resume_tx.send(()).unwrap();
         run_async_test(async {
             while let Some(result) = tokio::time::timeout(Duration::from_secs(30), flush_rx.recv())
@@ -930,6 +931,8 @@ mod all {
         });
         suite.sync();
 
+        // The old flush must not publish its checkpoints for the replacement task.
+        assert_eq!(suite.global_checkpoint(), checkpoint_before_completion);
         let safepoints = suite.cluster.pd_client.gc_safepoints.rl();
         assert!(
             safepoints
