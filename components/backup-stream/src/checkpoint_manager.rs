@@ -14,22 +14,21 @@ use kvproto::{
     metapb::Region,
 };
 use pd_client::PdClient;
-use tikv_util::{
-    box_err, defer, info, thread_name_prefix::BACKUP_STREAM_THREAD, warn, worker::Scheduler,
-};
+use tikv_util::{box_err, defer, info, thread_name_prefix::BACKUP_STREAM_THREAD, warn};
 use tracing::instrument;
 use txn_types::TimeStamp;
 use uuid::Uuid;
 
 use crate::{
-    RegionCheckpointOperation, Task, annotate,
+    annotate,
     errors::{Error, Result},
     future,
     metadata::{Checkpoint, CheckpointProvider, MetadataClient, store::MetaStore},
     metrics,
     subscription_track::ResolveResult,
-    try_send,
 };
+
+pub type RegionCheckpoints = HashMap<u64, LastFlushTsOfRegion>;
 
 /// A manager for maintaining the last flush ts.
 /// This information is provided for the `advancer` in checkpoint V3,
@@ -37,9 +36,8 @@ use crate::{
 /// checkpoint then advancing the global checkpoint.
 #[derive(Default)]
 pub struct CheckpointManager {
-    checkpoint_ts: HashMap<u64, LastFlushTsOfRegion>,
-    frozen_resolved_ts: HashMap<u64, LastFlushTsOfRegion>,
-    resolved_ts: HashMap<u64, LastFlushTsOfRegion>,
+    checkpoint_ts: RegionCheckpoints,
+    resolved_ts: RegionCheckpoints,
     manager_handle: Option<Sender<SubscriptionOp>>,
 }
 
@@ -200,19 +198,17 @@ impl CheckpointManager {
         }
     }
 
-    /// flush the `frozen_resolved_ts` to `checkpoint_ts`, and notify the
-    /// subscribers, with a possible final update to the checkpoint ts.
-    /// You may provide some extra resolve result from the `last_dive` argument.
-    /// They will be applied directly to the final checkpoint ts. It is the
-    /// caller's duty to make sure the resolve result is safe (i.e. All events
-    /// are surely flushed.)
-    pub fn flush_and_notify(&mut self, last_dive: Vec<ResolveResult>) {
-        info!("Notifying the flush result."; "last_dive_len" => last_dive.len());
+    /// Combine periodic resolves with the final resolve for this flush. The
+    /// caller owns this snapshot until its files have reached external storage.
+    pub fn freeze(&mut self, last_dive: &[ResolveResult]) -> RegionCheckpoints {
         for rr in last_dive {
-            Self::update_ts(&mut self.frozen_resolved_ts, rr.region, rr.checkpoint);
+            self.do_update(rr.region.clone(), rr.checkpoint);
         }
-        // Replace the storage directly with the content of this run.
-        self.checkpoint_ts = std::mem::take(&mut self.frozen_resolved_ts);
+        std::mem::take(&mut self.resolved_ts)
+    }
+
+    pub fn flush_and_notify(&mut self, checkpoints: RegionCheckpoints) {
+        self.checkpoint_ts = checkpoints;
         // Clippy doesn't know this iterator borrows `self.checkpoint_ts` :(
         #[allow(clippy::needless_collect)]
         let items = self
@@ -224,36 +220,10 @@ impl CheckpointManager {
         self.notify(items.into_iter());
     }
 
-    /// "freeze" the current resolved ts to the checkpoint ts.
-    /// This is usually called before we are going to flush and after freezing
-    /// the current batch of mutations.
-    ///
-    /// When a flush of the data collector triggered:
-    ///
-    /// ```text
-    /// ----------------------|----------------->
-    ///                      ^^^
-    ///        Flushing data-+|+- Incoming data.
-    ///                       |
-    ///              Flush Freeze Tempfiles
-    /// ```
-    ///
-    /// Resolving over incoming data shouldn't advance the checkpoint of the
-    /// flushing data. So the current progress should be "freezed" when we are
-    /// about to flush.
-    pub fn freeze(&mut self) {
-        info!("log backup checkpoint manager freezing.";
-            "resolved_ts_len" => %self.resolved_ts.len(),
-            "resolved_ts" => ?self.get_resolved_ts(),
-            "frozen" => self.checkpoint_ts.len(),
-        );
-        self.frozen_resolved_ts = std::mem::take(&mut self.resolved_ts);
-    }
-
     #[cfg(test)]
     fn freeze_and_flush(&mut self) {
-        self.freeze();
-        self.flush_and_notify(vec![]);
+        let checkpoints = self.freeze(&[]);
+        self.flush_and_notify(checkpoints);
     }
 
     /// update a region checkpoint in need.
@@ -468,8 +438,6 @@ pub struct LastFlushTsOfRegion {
 // Allow some type to
 #[async_trait::async_trait]
 pub trait FlushObserver: Send + 'static {
-    /// The callback when the flush has advanced the resolver.
-    async fn before(&mut self, checkpoints: Vec<ResolveResult>);
     /// The callback when the flush is done. (Files are fully written to
     /// external storage.)
     async fn after(&mut self, task: &str, rts: u64) -> Result<()>;
@@ -547,8 +515,6 @@ impl<PD: PdClient + 'static> BasicFlushObserver<PD> {
 
 #[async_trait::async_trait]
 impl<PD: PdClient + 'static> FlushObserver for BasicFlushObserver<PD> {
-    async fn before(&mut self, _checkpoints: Vec<ResolveResult>) {}
-
     async fn after(&mut self, task: &str, rts: u64) -> Result<()> {
         self.update_after_flush(task, rts).await;
 
@@ -565,19 +531,15 @@ pub struct CheckpointV3FlushObserver<S, O> {
     /// We should modify the rts (the local rts isn't right.)
     /// This should be a BasicFlushObserver or something likewise.
     baseline: O,
-    sched: Scheduler<Task>,
     meta_cli: MetadataClient<S>,
 
-    checkpoints: Vec<ResolveResult>,
     global_checkpoint_cache: HashMap<String, Checkpoint>,
 }
 
 impl<S, O> CheckpointV3FlushObserver<S, O> {
-    pub fn new(sched: Scheduler<Task>, meta_cli: MetadataClient<S>, baseline: O) -> Self {
+    pub fn new(meta_cli: MetadataClient<S>, baseline: O) -> Self {
         Self {
-            sched,
             meta_cli,
-            checkpoints: vec![],
             // We almost always have only one entry.
             global_checkpoint_cache: HashMap::with_capacity(1),
             baseline,
@@ -610,16 +572,7 @@ where
     S: MetaStore + 'static,
     O: FlushObserver + Send,
 {
-    async fn before(&mut self, checkpoints: Vec<ResolveResult>) {
-        self.checkpoints = checkpoints;
-    }
-
     async fn after(&mut self, task: &str, _rts: u64) -> Result<()> {
-        let flush_task = Task::RegionCheckpointsOp(RegionCheckpointOperation::FlushWith(
-            std::mem::take(&mut self.checkpoints),
-        ));
-        try_send!(self.sched, flush_task);
-
         let global_checkpoint = self.get_checkpoint(task).await?;
         info!("getting global checkpoint from cache for updating."; "checkpoint" => ?global_checkpoint);
         self.baseline
@@ -880,25 +833,24 @@ pub mod tests {
             },
         ]);
 
-        // Freezed
-        mgr.freeze();
+        let first = mgr.freeze(&[ResolveResult {
+            region: region(2, 34, 8),
+            checkpoint: TimeStamp::new(17),
+            checkpoint_type: CheckpointType::MinTs,
+        }]);
         let r = mgr.get_from_region(RegionIdWithVersion::new(1, 32));
         assert!(matches!(r, GetCheckpointResult::NotFound { .. }));
         let r = mgr.get_from_region(RegionIdWithVersion::new(2, 34));
         assert!(matches!(r, GetCheckpointResult::NotFound { .. }));
-        // Shouldn't be recorded to resolved ts.
         mgr.resolve_regions(vec![ResolveResult {
             region: region(1, 32, 8),
             checkpoint: TimeStamp::new(16),
             checkpoint_type: CheckpointType::MinTs,
         }]);
 
-        // Flush done, should be able to be queried.
-        mgr.flush_and_notify(vec![ResolveResult {
-            region: region(2, 34, 8),
-            checkpoint: TimeStamp::new(17),
-            checkpoint_type: CheckpointType::MinTs,
-        }]);
+        // A later freeze must not change what the first completion publishes.
+        let second = mgr.freeze(&[]);
+        mgr.flush_and_notify(first);
 
         let r = mgr.get_from_region(RegionIdWithVersion::new(1, 32));
         assert!(
@@ -907,6 +859,11 @@ pub mod tests {
         let r = mgr.get_from_region(RegionIdWithVersion::new(2, 34));
         assert!(
             matches!(r, GetCheckpointResult::Ok{checkpoint, ..} if checkpoint.into_inner() == 17)
+        );
+        mgr.flush_and_notify(second);
+        let r = mgr.get_from_region(RegionIdWithVersion::new(1, 32));
+        assert!(
+            matches!(r, GetCheckpointResult::Ok { checkpoint, .. } if checkpoint.into_inner() == 16)
         );
     }
 

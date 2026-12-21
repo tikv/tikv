@@ -597,14 +597,16 @@ mod all {
         let records = run_async_test(suite.write_records(0, 8, 1));
         let meta_names_before = collect_meta_filenames(suite.flushed_files.path());
 
-        suite.wait_with_router(|router| {
-            let task = router.get_task_handler("flush_status_tso_failure").unwrap();
+        suite.cluster.pd_client.trigger_tso_failure();
+        suite.wait_with(|ep| {
+            let task = ep
+                .range_router
+                .get_task_handler("flush_status_tso_failure")
+                .unwrap();
             task.set_flushing_status(true);
+            ep.run_task(Task::Flush(std::sync::Arc::downgrade(&task)));
             true
         });
-
-        suite.cluster.pd_client.trigger_tso_failure();
-        suite.run(|| Task::Flush("flush_status_tso_failure".to_owned()));
 
         suite.wait_with_router(|router| {
             let task = router.get_task_handler("flush_status_tso_failure").unwrap();

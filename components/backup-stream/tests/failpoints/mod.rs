@@ -668,6 +668,123 @@ mod all {
     }
 
     #[test]
+    fn keep_flush_admission_closed_until_publication() {
+        let task = "delayed_flush_completion";
+        let mut suite = SuiteBuilder::new_named(task)
+            .cfg(|cfg| cfg.num_threads = 4)
+            .nodes(1)
+            .build();
+        suite.must_register_task(1, task);
+        run_async_test(suite.write_records(0, 2, 1));
+
+        let (ready, uploaded) = sync_channel(1);
+        let (resume, wait) = sync_channel(1);
+        let wait = Mutex::new(wait);
+        fail::cfg_callback("before_flush_observer_after", move || {
+            ready.send(()).unwrap();
+            wait.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap();
+        })
+        .unwrap();
+        defer! { fail::remove("before_flush_observer_after") }
+        suite.force_flush_files(task);
+        uploaded.recv_timeout(Duration::from_secs(10)).unwrap();
+        let next = suite.tso();
+        run_async_test(suite.write_records(2, 2, 1));
+        suite.run(|| Task::RegionCheckpointsOp(RegionCheckpointOperation::PrepareMinTsForResolve));
+        let resolved = suite.wait_with_timeout(
+            move |ep| {
+                ep.checkpoint_mgr
+                    .get_resolved_ts()
+                    .is_some_and(|ts| ts > next)
+            },
+            Duration::from_secs(10),
+        );
+        let still_flushing = suite.wait_with_router_timeout(
+            move |router| router.get_task_handler(task).unwrap().is_flushing(),
+            Duration::from_secs(1),
+        );
+        resume.send(()).unwrap();
+        suite.wait_for_flush();
+        fail::remove("before_flush_observer_after");
+        assert!(resolved && still_flushing);
+        let first = suite.global_checkpoint();
+        assert!(first > 0 && first < next.into_inner());
+        run_async_test(suite.force_flush_files_and_wait(task));
+        assert!(suite.global_checkpoint() > next.into_inner());
+    }
+
+    #[test]
+    fn retry_publishes_only_the_retained_batch() {
+        let task = "retry_frozen_batch";
+        let mut suite = SuiteBuilder::new_named(task).nodes(1).build();
+        suite.must_register_task(1, task);
+        let first = run_async_test(suite.write_records(0, 2, 1));
+        let first_ts = suite.tso();
+
+        // Simulate a successful PUT whose response was lost. Retrying must
+        // preserve the original manifest, including the generated log paths.
+        fail::cfg("log_backup_lost_metadata_ack", "1*return").unwrap();
+        defer! { fail::remove("log_backup_lost_metadata_ack") }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        suite.run(|| Task::ForceFlush(TaskSelector::ByName(task.into()), tx.clone()));
+        let result = run_async_test(async {
+            tokio::time::timeout(Duration::from_secs(30), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        assert!(result.error.is_some());
+        let meta_dir = suite.flushed_files.path().join("v1/backupmeta");
+        let manifests = || {
+            WalkDir::new(&meta_dir)
+                .into_iter()
+                .map(Result::unwrap)
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "meta"))
+                .map(|entry| {
+                    (
+                        entry.file_name().to_owned(),
+                        std::fs::read(entry.path()).unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let original = manifests();
+        assert_eq!(original.len(), 1);
+
+        let second_ts = suite.tso();
+        let second = run_async_test(suite.write_records(2, 2, 1));
+        suite.run(|| Task::RegionCheckpointsOp(RegionCheckpointOperation::PrepareMinTsForResolve));
+        assert!(suite.wait_with_timeout(
+            move |ep| {
+                ep.checkpoint_mgr
+                    .get_resolved_ts()
+                    .is_some_and(|ts| ts > second_ts)
+            },
+            Duration::from_secs(10)
+        ));
+
+        run_async_test(suite.force_flush_files_and_wait(task));
+        assert_eq!(manifests(), original);
+        let published = suite.global_checkpoint();
+        assert!(
+            published >= first_ts.into_inner() && published < second_ts.into_inner(),
+            "{}",
+            published
+        );
+        suite.check_for_write_records(suite.flushed_files.path(), first.iter().map(Vec::as_slice));
+
+        run_async_test(suite.force_flush_files_and_wait(task));
+        assert!(suite.global_checkpoint() > second_ts.into_inner());
+        suite.check_for_write_records(
+            suite.flushed_files.path(),
+            first.union(&second).map(Vec::as_slice),
+        );
+    }
+
+    #[test]
     fn unregister_during_flush_cleans_flush_safe_point() {
         let mut suite = SuiteBuilder::new_named("unregister_during_flush")
             .nodes(1)
