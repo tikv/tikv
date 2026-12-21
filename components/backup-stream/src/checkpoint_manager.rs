@@ -22,9 +22,7 @@ use uuid::Uuid;
 use crate::{
     annotate,
     errors::{Error, Result},
-    future,
-    metadata::{Checkpoint, CheckpointProvider, MetadataClient, store::MetaStore},
-    metrics,
+    future, metrics,
     subscription_track::ResolveResult,
 };
 
@@ -435,45 +433,11 @@ pub struct LastFlushTsOfRegion {
     pub checkpoint: TimeStamp,
 }
 
-// Allow some type to
-#[async_trait::async_trait]
-pub trait FlushObserver: Send + 'static {
-    /// The callback when the flush is done. (Files are fully written to
-    /// external storage.)
-    async fn after(&mut self, task: &str, rts: u64) -> Result<()>;
-    /// The optional callback to rewrite the resolved ts of this flush.
-    /// Because the default method (collect all leader resolved ts in the store,
-    /// and use the minimal TS.) may lead to resolved ts rolling back, if we
-    /// desire a stronger consistency, we can rewrite a safer resolved ts here.
-    /// Note the new resolved ts cannot be greater than the old resolved ts.
-    async fn rewrite_resolved_ts(
-        &mut self,
-        #[allow(unused_variables)] _task: &str,
-    ) -> Option<TimeStamp> {
-        None
-    }
-}
-
-pub struct BasicFlushObserver<PD> {
-    pd_cli: Arc<PD>,
-    store_id: u64,
-}
-
-impl<PD> BasicFlushObserver<PD> {
-    pub fn new(pd_cli: Arc<PD>, store_id: u64) -> Self {
-        Self { pd_cli, store_id }
-    }
-}
-
 fn flush_safe_point_service_id(task: &str, store_id: u64) -> String {
     format!("{}-{}-{}", BACKUP_STREAM_THREAD, task, store_id)
 }
 
-pub(crate) async fn remove_flush_safe_point<PD: PdClient + 'static>(
-    pd_cli: Arc<PD>,
-    store_id: u64,
-    task: &str,
-) {
+pub(crate) async fn remove_flush_safe_point(pd_cli: &impl PdClient, store_id: u64, task: &str) {
     if let Err(err) = pd_cli
         .update_service_safe_point(
             flush_safe_point_service_id(task, store_id),
@@ -490,107 +454,27 @@ pub(crate) async fn remove_flush_safe_point<PD: PdClient + 'static>(
     }
 }
 
-impl<PD: PdClient + 'static> BasicFlushObserver<PD> {
-    async fn update_after_flush(&self, task: &str, rts: u64) {
-        if let Err(err) = self
-            .pd_cli
-            .update_service_safe_point(
-                flush_safe_point_service_id(task, self.store_id),
-                TimeStamp::new(rts.saturating_sub(1)),
-                // Add a service safe point for 2 hours.
-                // We make it the same duration as we meet fatal errors because TiKV may be
-                // SIGKILL'ed after it meets fatal error and before it successfully updated the
-                // fatal error safepoint.
-                // TODO: We'd better make the coordinator, who really
-                // calculates the checkpoint to register service safepoint.
-                Duration::from_secs(60 * 60 * 2),
-            )
-            .await
-        {
-            Error::from(err).report("failed to update service safe point!");
-            // don't give up?
-        }
+pub(crate) async fn update_flush_safe_point(
+    pd_cli: &impl PdClient,
+    store_id: u64,
+    task: &str,
+    checkpoint: u64,
+) {
+    if let Err(err) = pd_cli
+        .update_service_safe_point(
+            flush_safe_point_service_id(task, store_id),
+            TimeStamp::new(checkpoint.saturating_sub(1)),
+            // Keep the same grace period as a fatal error in case TiKV exits
+            // before it can register the pause guard.
+            Duration::from_secs(2 * 60 * 60),
+        )
+        .await
+    {
+        Error::from(err).report("failed to update service safe point!");
     }
-}
-
-#[async_trait::async_trait]
-impl<PD: PdClient + 'static> FlushObserver for BasicFlushObserver<PD> {
-    async fn after(&mut self, task: &str, rts: u64) -> Result<()> {
-        self.update_after_flush(task, rts).await;
-
-        // Currently, we only support one task at the same time,
-        // so use the task as label would be ok.
-        metrics::STORE_CHECKPOINT_TS
-            .with_label_values(&[task])
-            .set(rts as _);
-        Ok(())
-    }
-}
-
-pub struct CheckpointV3FlushObserver<S, O> {
-    /// We should modify the rts (the local rts isn't right.)
-    /// This should be a BasicFlushObserver or something likewise.
-    baseline: O,
-    meta_cli: MetadataClient<S>,
-
-    global_checkpoint_cache: HashMap<String, Checkpoint>,
-}
-
-impl<S, O> CheckpointV3FlushObserver<S, O> {
-    pub fn new(meta_cli: MetadataClient<S>, baseline: O) -> Self {
-        Self {
-            meta_cli,
-            // We almost always have only one entry.
-            global_checkpoint_cache: HashMap::with_capacity(1),
-            baseline,
-        }
-    }
-}
-
-impl<S, O> CheckpointV3FlushObserver<S, O>
-where
-    S: MetaStore + 'static,
-    O: FlushObserver + Send,
-{
-    async fn get_checkpoint(&mut self, task: &str) -> Result<Checkpoint> {
-        let cp = match self.global_checkpoint_cache.get(task) {
-            Some(cp) => *cp,
-            None => {
-                let global_checkpoint = self.meta_cli.global_checkpoint_of_task(task).await?;
-                self.global_checkpoint_cache
-                    .insert(task.to_owned(), global_checkpoint);
-                global_checkpoint
-            }
-        };
-        Ok(cp)
-    }
-}
-
-#[async_trait::async_trait]
-impl<S, O> FlushObserver for CheckpointV3FlushObserver<S, O>
-where
-    S: MetaStore + 'static,
-    O: FlushObserver + Send,
-{
-    async fn after(&mut self, task: &str, _rts: u64) -> Result<()> {
-        let global_checkpoint = self.get_checkpoint(task).await?;
-        info!("getting global checkpoint from cache for updating."; "checkpoint" => ?global_checkpoint);
-        self.baseline
-            .after(task, global_checkpoint.ts.into_inner())
-            .await?;
-        Ok(())
-    }
-
-    async fn rewrite_resolved_ts(&mut self, task: &str) -> Option<TimeStamp> {
-        let global_checkpoint = self
-            .get_checkpoint(task)
-            .await
-            .map_err(|err| err.report("failed to get resolved ts for rewriting"))
-            .ok()?;
-        info!("getting global checkpoint for updating."; "checkpoint" => ?global_checkpoint);
-        matches!(global_checkpoint.provider, CheckpointProvider::Global)
-            .then(|| global_checkpoint.ts)
-    }
+    metrics::STORE_CHECKPOINT_TS
+        .with_label_values(&[task])
+        .set(checkpoint as _);
 }
 
 #[cfg(test)]
@@ -608,7 +492,7 @@ pub mod tests {
     use tikv_util::thread_name_prefix::BACKUP_STREAM_THREAD;
     use txn_types::TimeStamp;
 
-    use super::{BasicFlushObserver, FlushObserver, RegionIdWithVersion, remove_flush_safe_point};
+    use super::{RegionIdWithVersion, remove_flush_safe_point, update_flush_safe_point};
     use crate::{
         GetCheckpointResult,
         subscription_track::{CheckpointType, ResolveResult},
@@ -878,7 +762,6 @@ pub mod tests {
             safepoint: TimeStamp,
             _ttl: Duration,
         ) -> PdFuture<()> {
-            // let _ = self.safepoint.insert(name, safepoint);
             self.safepoint.write().unwrap().insert(name, safepoint);
 
             Box::pin(ok(()))
@@ -892,49 +775,29 @@ pub mod tests {
             }
         }
 
-        fn get_service_safe_point(&self, name: String) -> Option<TimeStamp> {
-            self.safepoint.read().unwrap().get(&name).copied()
+        fn get_service_safe_point(&self, name: &str) -> Option<TimeStamp> {
+            self.safepoint.read().unwrap().get(name).copied()
         }
     }
 
     #[tokio::test]
-    async fn test_after() {
+    async fn test_flush_safe_point_lifecycle() {
         let store_id = 1;
-        let pd_cli = Arc::new(MockPdClient::new());
-        let task = String::from("test");
-        let mut flush_observer = BasicFlushObserver::new(pd_cli.clone(), store_id);
-        let rts = 12345;
-
-        let r = flush_observer.after(&task, rts).await;
-        assert_eq!(r.is_ok(), true);
-
-        let service_id = format!("{}-{}-{}", BACKUP_STREAM_THREAD, task, store_id);
-        let r = pd_cli.get_service_safe_point(service_id).unwrap();
-        assert_eq!(r.into_inner(), rts - 1);
-    }
-
-    #[tokio::test]
-    async fn test_remove_flush_safe_point() {
-        let store_id = 1;
-        let pd_cli = Arc::new(MockPdClient::new());
-        let task = String::from("test");
+        let pd_cli = MockPdClient::new();
+        let task = "test";
         let service_id = format!("{}-{}-{}", BACKUP_STREAM_THREAD, task, store_id);
 
-        let mut flush_observer = BasicFlushObserver::new(pd_cli.clone(), store_id);
-        flush_observer.after(&task, 12345).await.unwrap();
-        let r = pd_cli.get_service_safe_point(service_id.clone()).unwrap();
-        assert_eq!(r.into_inner(), 12344);
-
-        remove_flush_safe_point(pd_cli.clone(), store_id, &task).await;
-        let r = pd_cli.get_service_safe_point(service_id.clone()).unwrap();
-        assert_eq!(r.into_inner(), 0);
-
-        flush_observer.after(&task, 34567).await.unwrap();
-        let r = pd_cli.get_service_safe_point(service_id.clone()).unwrap();
-        assert_eq!(r.into_inner(), 34566);
-
-        remove_flush_safe_point(pd_cli.clone(), store_id, &task).await;
-        let r = pd_cli.get_service_safe_point(service_id).unwrap();
-        assert_eq!(r.into_inner(), 0);
+        for checkpoint in [12345, 34567] {
+            update_flush_safe_point(&pd_cli, store_id, task, checkpoint).await;
+            assert_eq!(
+                pd_cli.get_service_safe_point(&service_id),
+                Some(TimeStamp::new(checkpoint - 1))
+            );
+            remove_flush_safe_point(&pd_cli, store_id, task).await;
+            assert_eq!(
+                pd_cli.get_service_safe_point(&service_id),
+                Some(TimeStamp::zero())
+            );
+        }
     }
 }

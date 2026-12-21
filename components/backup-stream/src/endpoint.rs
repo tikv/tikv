@@ -56,14 +56,13 @@ use super::metrics::HANDLE_EVENT_DURATION_HISTOGRAM;
 use crate::{
     annotate,
     checkpoint_manager::{
-        BasicFlushObserver, CheckpointManager, CheckpointV3FlushObserver, FlushObserver,
-        GetCheckpointResult, RegionCheckpoints, RegionIdWithVersion, Subscription,
-        remove_flush_safe_point,
+        CheckpointManager, GetCheckpointResult, RegionCheckpoints, RegionIdWithVersion,
+        Subscription, remove_flush_safe_point, update_flush_safe_point,
     },
     errors::{Error, ReportableResult, Result},
     event_loader::InitialDataLoader,
     future,
-    metadata::{MetadataClient, MetadataEvent, StreamTask, store::MetaStore},
+    metadata::{CheckpointProvider, MetadataClient, MetadataEvent, StreamTask, store::MetaStore},
     metrics::{self, TaskStatus},
     observer::BackupStreamObserver,
     router::{
@@ -509,11 +508,6 @@ where
         }
     }
 
-    fn flush_observer(&self) -> impl FlushObserver {
-        let basic = BasicFlushObserver::new(self.pd_client.clone(), self.store_id);
-        CheckpointV3FlushObserver::new(self.meta_client.clone(), basic)
-    }
-
     /// Convert a batch of events to the cmd batch, and update the resolver
     /// status.
     fn record_batch(subs: SubscriptionTracer, batch: CmdBatch) -> Result<ApplyEvents> {
@@ -840,7 +834,7 @@ where
         let info = self.unload_task(task_name);
         self.clean_pause_guard_id_for_task(task_name);
         self.pool.block_on(remove_flush_safe_point(
-            self.pd_client.clone(),
+            self.pd_client.as_ref(),
             self.store_id,
             task_name,
         ));
@@ -915,32 +909,57 @@ where
         }
     }
 
+    /// A retry already has the metadata timestamp frozen with its files.
+    async fn prepare_flush_checkpoint(
+        meta_client: &MetadataClient<S>,
+        task: &str,
+        request: &mut FlushRequest,
+    ) -> Option<u64> {
+        let FlushRequest::New(cx) = request else {
+            return None;
+        };
+        let cp = meta_client
+            .global_checkpoint_of_task(task)
+            .await
+            .inspect_err(|err| err.report("failed to get resolved ts for rewriting"))
+            .ok()?;
+        if cp.provider == CheckpointProvider::Global {
+            cx.resolved_ts = cx.resolved_ts.min(cp.ts);
+        }
+        Some(cp.ts.into_inner())
+    }
+
     fn spawn_flush(&self, handler: Arc<StreamTaskHandler>, mut request: FlushRequest) {
         let router = self.range_router.clone();
         let sched = self.scheduler.clone();
-        let mut flush_ob = self.flush_observer();
+        let meta_client = self.meta_client.clone();
+        let pd_client = self.pd_client.clone();
+        let store_id = self.store_id;
         self.pool.spawn(root!("flush"; async move {
             let task = handler.task.info.name.clone();
             fail::fail_point!("delay_on_flush");
-            if let FlushRequest::New(cx) = &mut request {
-                if let Some(ts) = flush_ob.rewrite_resolved_ts(&task).await {
-                    cx.resolved_ts = cx.resolved_ts.min(ts);
-                }
-            }
+            let global_checkpoint = Self::prepare_flush_checkpoint(&meta_client, &task, &mut request).await;
             let (checkpoints, error) = match handler.do_flush(request).await {
                 Err(err) => (None, Some(Box::new(err))),
                 Ok((0, _)) => (None, None),
-                Ok((rts, checkpoints)) => {
-                    fail::fail_point!("before_flush_observer_after");
-                    // The files are durable even if refreshing the safe point fails.
-                    let error = flush_ob.after(&task, rts).await.err().map(Box::new);
+                Ok((_, checkpoints)) => {
+                    fail::fail_point!("before_update_flush_safe_point");
+                    // A retry or a failed pre-upload lookup needs a fresh read.
+                    // The files are durable even if this lookup fails.
+                    let checkpoint = match global_checkpoint {
+                        Some(ts) => Ok(ts),
+                        None => meta_client.global_progress_of_task(&task).await,
+                    };
+                    if let Ok(ts) = checkpoint {
+                        update_flush_safe_point(pd_client.as_ref(), store_id, &task, ts).await;
+                    }
                     if !router.has_task(&task) {
                         // Unregister can race with the safe point update. Recheck on
                         // the endpoint to order cleanup with same-name registration.
                         fail::fail_point!("before_schedule_cleanup_flush_safe_point");
                         try_send!(sched, Task::CleanupFlushSafePoint(task.clone()));
                     }
-                    (Some(checkpoints), error)
+                    (Some(checkpoints), checkpoint.err().map(Box::new))
                 }
             };
             let result = FlushResult { task, error };
@@ -1196,7 +1215,7 @@ where
             return;
         }
         self.pool.block_on(remove_flush_safe_point(
-            self.pd_client.clone(),
+            self.pd_client.as_ref(),
             self.store_id,
             task,
         ));
