@@ -164,6 +164,7 @@ mod test {
     use security::SecurityConfig;
 
     use super::*;
+    use crate::server::status_server::profile::TEST_PROFILE_MUTEX;
 
     impl super::Server {
         fn insecure() -> Self {
@@ -206,8 +207,8 @@ mod test {
         assert!(body.contains("tikv_test_series 1"), "it is \n{}", body);
     }
 
-    #[tokio::test]
-    async fn test_lite_service_call_profile() {
+    #[test]
+    fn test_lite_service_call_profile() {
         let mut service = LiteService;
         let req = Request::builder()
             .method("GET")
@@ -219,7 +220,10 @@ mod test {
             client_cert: None,
             security: Arc::new(SecurityConfig::default()),
         };
-        let resp = service.call(ctx).await.unwrap();
+        let resp = {
+            let _test_guard = TEST_PROFILE_MUTEX.lock().unwrap();
+            futures::executor::block_on(service.call(ctx)).unwrap()
+        };
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
             resp.headers()
