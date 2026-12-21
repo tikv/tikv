@@ -117,9 +117,11 @@ pub fn prewrite_with_generation<S: Snapshot>(
     let (shared_locks, lock_status) = match reader.load_lock(&mutation.key)? {
         Some(lock_or_shared) => match lock_or_shared {
             Either::Left(lock) => {
+                // A conflicting ForceLock cannot prove continuous shared-read protection.
                 if mutation.is_shared_lock
                     && lock.ts == reader.start_ts
                     && (lock.primary != txn_props.primary
+                        || lock.is_pessimistic_lock_with_conflict()
                         || !(lock.is_pessimistic_lock()
                             || (lock.lock_type == LockType::Lock && !lock.for_update_ts.is_zero())))
                 {
@@ -3009,6 +3011,56 @@ pub mod tests {
         )?;
         write(engine, &Context::default(), txn.into_modifies());
         Ok(())
+    }
+
+    #[test]
+    fn test_shared_prewrite_rejects_force_lock_after_shared_lock_expires() {
+        use crate::storage::{
+            txn::{
+                actions::acquire_pessimistic_lock::tests::must_succeed_allow_lock_with_conflict,
+                commands::check_txn_status::tests::must_success as check_txn_status,
+            },
+            types::TxnStatus,
+        };
+
+        let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
+        let key = b"shared-primary";
+        must_prewrite_put(&mut engine, key, b"v1", key, 1);
+        must_commit(&mut engine, key, 1, 2);
+        must_acquire_shared_pessimistic_lock(&mut engine, key, key, 10, 100, 1);
+        must_get(&mut engine, key, 100, b"v1");
+
+        // T2 resolves the expired shared primary without rolling back T1.
+        let t2 = TimeStamp::compose(2, 0);
+        let expired = |status| status == TxnStatus::PessimisticRollBack;
+        check_txn_status(&mut engine, key, 10, t2, t2, true, false, true, expired);
+        must_unlocked(&mut engine, key);
+        must_get_rollback_ts_none(&mut engine, key, 10);
+        must_prewrite_put(&mut engine, key, b"v2", key, t2);
+        must_commit(&mut engine, key, t2, t2.next());
+
+        // T1's delayed ForceLock predates the shared read and conflicts with v2.
+        must_succeed_allow_lock_with_conflict(&mut engine, key, key, 10, 20, true, false, 100)
+            .assert_locked_with_conflict(Some(b"v2"), t2.next());
+        let lock = must_pessimistic_locked(&mut engine, key, 10, t2.next());
+        assert!(lock.is_pessimistic_lock_with_conflict());
+        let err = prewrite_shared_member(&mut engine, key, key, 10).unwrap_err();
+        assert!(matches!(
+            err,
+            Error(box ErrorInner::PessimisticLockNotFound {
+                reason: PessimisticLockNotFoundReason::LockTsMismatch,
+                ..
+            })
+        ));
+
+        // A retained conflict-free X supports both prewrite and retry.
+        let key = b"retained-x";
+        must_acquire_pessimistic_lock(&mut engine, key, key, 10, 20);
+        must_acquire_shared_pessimistic_lock(&mut engine, key, key, 10, 100, 100);
+        must_pessimistic_locked(&mut engine, key, 10, 100);
+        prewrite_shared_member(&mut engine, key, key, 10).unwrap();
+        assert_eq!(must_locked(&mut engine, key, 10).lock_type, LockType::Lock);
+        prewrite_shared_member(&mut engine, key, key, 10).unwrap();
     }
 
     #[test]
