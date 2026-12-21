@@ -9,7 +9,7 @@ use tracker::{TrackerToken, get_tls_tracker_token};
 
 use crate::storage::{
     kv::Statistics,
-    lock_manager::LockManager,
+    lock_manager::{LockManager, lock_waiting_queue::LockWaitQueues},
     metrics::*,
     txn::{
         ProcessResult,
@@ -100,9 +100,14 @@ impl Task {
         mut self,
         snapshot: S,
         context: WriteContext<'_, L>,
+        lock_wait_queues: &LockWaitQueues<L>,
     ) -> super::Result<WriteResult> {
-        let cmd = self.cmd.take().unwrap();
-        cmd.process_write(snapshot, context)
+        match self.cmd.take().unwrap() {
+            Command::AcquirePessimisticLock(t) => {
+                t.process_write_with_queues(snapshot, context, Some(lock_wait_queues))
+            }
+            cmd => cmd.process_write(snapshot, context),
+        }
     }
 
     pub(super) fn process_read<S: Snapshot>(

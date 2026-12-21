@@ -24,11 +24,7 @@ fn unlock_pessimistic_primary(
         None => Ok(txn.unlock_key(primary_key, true, TimeStamp::zero())),
         Some(mut shared_locks) => {
             shared_locks.remove_lock(&start_ts)?;
-            Ok(persist_remaining_shared_locks(
-                txn,
-                primary_key,
-                &shared_locks,
-            ))
+            Ok(txn.finish_shared_locks(primary_key, shared_locks, TimeStamp::zero()))
         }
     }
 }
@@ -496,20 +492,7 @@ pub fn rollback_shared_lock(
     };
 
     rollback_shared_member_record(txn, reader, &key, &lock, collapse_rollback, false)?;
-    Ok(persist_remaining_shared_locks(txn, key, &shared_locks))
-}
-
-fn persist_remaining_shared_locks(
-    txn: &mut MvccTxn,
-    key: Key,
-    shared_locks: &SharedLocks,
-) -> Option<ReleasedLock> {
-    if shared_locks.is_empty() {
-        txn.unlock_key(key, true, TimeStamp::zero())
-    } else {
-        txn.put_shared_locks(key, shared_locks, false);
-        None
-    }
+    Ok(txn.finish_shared_locks(key, shared_locks, TimeStamp::zero()))
 }
 
 pub(super) fn rollback_shared_member_record(

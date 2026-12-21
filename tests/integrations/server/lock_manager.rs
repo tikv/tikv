@@ -123,7 +123,7 @@ fn force_shared_lock_shrink_only(client: &TikvClient, ctx: Context, key: Vec<u8>
     req.for_update_ts = ts;
     req.lock_ttl = 20;
     req.is_first_lock = false;
-    req.wait_timeout = -1;
+    req.wait_timeout = 1000;
     let resp = client.kv_pessimistic_lock(&req).unwrap();
     assert!(resp.region_error.is_none());
     assert_eq!(resp.errors.len(), 1);
