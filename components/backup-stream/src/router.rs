@@ -53,7 +53,7 @@ use txn_types::{Key, TimeStamp, WriteRef};
 use super::errors::Result;
 use crate::{
     annotate,
-    checkpoint_manager::RegionCheckpoints,
+    checkpoint_manager::{CheckpointManager, RegionCheckpoints},
     endpoint::Task,
     errors::{ContextualResultExt, Error},
     metadata::StreamTask,
@@ -1479,15 +1479,17 @@ impl StreamTaskHandler {
             "total_size" => size,
             "take" => ?begin.saturating_elapsed(),
         );
-        let result = (
-            batch.cx.resolved_ts.into_inner(),
-            std::mem::take(&mut batch.cx.checkpoints),
-        );
+        // Metadata generation needs the final resolve on every log upload
+        // attempt. Only consume it once the batch is durable.
+        let resolved_ts = batch.cx.resolved_ts.into_inner();
+        let mut checkpoints = std::mem::take(&mut batch.cx.checkpoints);
+        let resolved = batch.cx.resolved_regions.take_resolve_result();
         drop(batch);
         crate::metrics::FLUSH_DURATION
             .with_label_values(&["clear_temp_files"])
             .observe(sw.lap().as_secs_f64());
-        Ok(result)
+        CheckpointManager::merge_resolved(&mut checkpoints, resolved);
+        Ok((resolved_ts, checkpoints))
     }
 
     async fn upload(&self, batch: &mut FlushBatch) -> Result<()> {
@@ -1979,6 +1981,7 @@ mod tests {
     use kvproto::{
         brpb::{CipherInfo, StreamBackupTaskInfo},
         encryptionpb::EncryptionMethod,
+        metapb::Region,
     };
     use online_config::{ConfigManager, OnlineConfig};
     use rand::Rng;
@@ -1995,7 +1998,11 @@ mod tests {
     use txn_types::{Write, WriteType};
 
     use super::*;
-    use crate::{config::BackupStreamConfigManager, utils};
+    use crate::{
+        config::BackupStreamConfigManager,
+        subscription_track::{CheckpointType, ResolveResult},
+        utils,
+    };
 
     fn flush_context(resolved_ts: TimeStamp, flush_ts: u64) -> FlushContext {
         FlushContext {
@@ -2479,22 +2486,40 @@ mod tests {
         let handler = router.get_task_handler("error_prone")?;
         let first = build_kv_event(0, 10);
         check_on_events_result(&router.on_events(first.clone()).await);
-        let cx = flush_context(TimeStamp::new(100), 101);
+        let mut cx = flush_context(TimeStamp::new(100), 121);
+        // The final resolve supplies both the region bounds for the manifest
+        // and the per-region progress published after the retry.
+        let mut region = Region::default();
+        region.set_id(42);
+        region.set_end_key(b"z".to_vec());
+        cx.resolved_regions = ResolvedRegions::new(
+            TimeStamp::new(120),
+            vec![ResolveResult {
+                region,
+                checkpoint: TimeStamp::new(120),
+                checkpoint_type: CheckpointType::MinTs,
+            }],
+        );
         handler.do_flush(FlushRequest::New(cx)).await.unwrap_err();
         check_on_events_result(&router.on_events(build_kv_event(10, 10)).await);
         let batch = handler.take_retry().unwrap();
-        let (ts, _) = handler.do_flush(FlushRequest::Retry(batch)).await?;
+        let (ts, checkpoints) = handler.do_flush(FlushRequest::Retry(batch)).await?;
         assert_eq!(ts, 100);
+        assert_eq!(checkpoints[&42].checkpoint, TimeStamp::new(120));
         assert!(handler.total_size() > 0);
         let paths = meta_file_names(&path);
         assert_eq!(paths.len(), 1);
         let name = paths[0].file_stem().unwrap().to_str().unwrap();
         assert_eq!(
             utils::parse_backupmeta_filename(name).unwrap().flush_ts,
-            101
+            121
         );
         let metas = read_and_parse_meta_files(paths);
         assert_eq!(metas[0].resolved_ts, 100);
+        assert_eq!(
+            metas[0].file_groups[0].data_files_info[0].get_region_end_key(),
+            b"z"
+        );
         let mut actual = read_and_parse_log_file(
             &log_file_names(&path)[0],
             &metas[0].file_groups[0],

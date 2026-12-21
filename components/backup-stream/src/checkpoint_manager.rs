@@ -186,22 +186,18 @@ impl CheckpointManager {
         sub.main_loop()
     }
 
-    /// update the "dynamic" part, which is `resolved_ts`.
-    /// We call it "dynamic" because the data corresponding to the incoming data
-    /// part (in contrast of the flushing data part which is about to be write
-    /// to external storage and cannot be appended.)
-    pub fn resolve_regions(&mut self, region_and_checkpoint: Vec<ResolveResult>) {
-        for res in region_and_checkpoint {
-            self.do_update(res.region, res.checkpoint);
+    pub fn resolve_regions(&mut self, results: Vec<ResolveResult>) {
+        Self::merge_resolved(&mut self.resolved_ts, results);
+    }
+
+    pub(crate) fn merge_resolved(checkpoints: &mut RegionCheckpoints, results: Vec<ResolveResult>) {
+        for res in results {
+            Self::update_ts(checkpoints, res.region, res.checkpoint);
         }
     }
 
-    /// Combine periodic resolves with the final resolve for this flush. The
-    /// caller owns this snapshot until its files have reached external storage.
-    pub fn freeze(&mut self, last_dive: &[ResolveResult]) -> RegionCheckpoints {
-        for rr in last_dive {
-            self.do_update(rr.region.clone(), rr.checkpoint);
-        }
+    /// Hand the accumulated periodic resolves to this flush.
+    pub fn freeze(&mut self) -> RegionCheckpoints {
         std::mem::take(&mut self.resolved_ts)
     }
 
@@ -220,7 +216,7 @@ impl CheckpointManager {
 
     #[cfg(test)]
     fn freeze_and_flush(&mut self) {
-        let checkpoints = self.freeze(&[]);
+        let checkpoints = self.freeze();
         self.flush_and_notify(checkpoints);
     }
 
@@ -335,10 +331,6 @@ impl CheckpointManager {
                 warn!("the channel is full, dropping some events."; "length" => %event_size, "err" => %err);
             }
         }
-    }
-
-    fn do_update(&mut self, region: Region, checkpoint: TimeStamp) {
-        Self::update_ts(&mut self.resolved_ts, region, checkpoint)
     }
 
     /// get checkpoint from a region.
@@ -640,13 +632,23 @@ pub mod tests {
         assert_eq!(sink.closed, false);
     }
 
+    fn resolve(id: u64, version: u64, ts: u64) -> ResolveResult {
+        ResolveResult {
+            region: region(id, version, 8),
+            checkpoint: TimeStamp::new(ts),
+            checkpoint_type: CheckpointType::MinTs,
+        }
+    }
+
     #[test]
     fn test_flush() {
         let mut mgr = super::CheckpointManager::default();
-        mgr.do_update(region(1, 32, 8), TimeStamp::new(8));
-        mgr.do_update(region(2, 34, 8), TimeStamp::new(15));
-        mgr.do_update(region(2, 35, 8), TimeStamp::new(16));
-        mgr.do_update(region(2, 35, 8), TimeStamp::new(14));
+        mgr.resolve_regions(vec![
+            resolve(1, 32, 8),
+            resolve(2, 34, 15),
+            resolve(2, 35, 16),
+            resolve(2, 35, 14),
+        ]);
         let r = mgr.get_from_region(RegionIdWithVersion::new(1, 32));
         assert!(matches!(r, GetCheckpointResult::NotFound { .. }));
 
@@ -704,36 +706,18 @@ pub mod tests {
     #[test]
     fn test_mgr_freeze() {
         let mut mgr = super::CheckpointManager::default();
-        mgr.resolve_regions(vec![
-            ResolveResult {
-                region: region(1, 32, 8),
-                checkpoint: TimeStamp::new(8),
-                checkpoint_type: CheckpointType::MinTs,
-            },
-            ResolveResult {
-                region: region(2, 34, 8),
-                checkpoint: TimeStamp::new(15),
-                checkpoint_type: CheckpointType::MinTs,
-            },
-        ]);
+        mgr.resolve_regions(vec![resolve(1, 32, 8), resolve(2, 34, 15)]);
 
-        let first = mgr.freeze(&[ResolveResult {
-            region: region(2, 34, 8),
-            checkpoint: TimeStamp::new(17),
-            checkpoint_type: CheckpointType::MinTs,
-        }]);
+        let mut first = mgr.freeze();
         let r = mgr.get_from_region(RegionIdWithVersion::new(1, 32));
         assert!(matches!(r, GetCheckpointResult::NotFound { .. }));
         let r = mgr.get_from_region(RegionIdWithVersion::new(2, 34));
         assert!(matches!(r, GetCheckpointResult::NotFound { .. }));
-        mgr.resolve_regions(vec![ResolveResult {
-            region: region(1, 32, 8),
-            checkpoint: TimeStamp::new(16),
-            checkpoint_type: CheckpointType::MinTs,
-        }]);
+        mgr.resolve_regions(vec![resolve(1, 32, 16)]);
 
         // A later freeze must not change what the first completion publishes.
-        let second = mgr.freeze(&[]);
+        let second = mgr.freeze();
+        super::CheckpointManager::merge_resolved(&mut first, vec![resolve(2, 34, 17)]);
         mgr.flush_and_notify(first);
 
         let r = mgr.get_from_region(RegionIdWithVersion::new(1, 32));

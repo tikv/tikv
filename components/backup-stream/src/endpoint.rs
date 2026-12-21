@@ -1043,13 +1043,12 @@ where
                 .retain(|_, (owner, _)| !owner.ptr_eq(&handler));
             return;
         };
-        let checkpoints = self.checkpoint_mgr.freeze(resolved.resolve_results());
         let cx = FlushContext {
             store_id: self.store_id,
             resolved_ts: resolved.global_checkpoint(),
             resolved_regions: resolved,
             flush_ts,
-            checkpoints,
+            checkpoints: self.checkpoint_mgr.freeze(),
         };
         self.spawn_flush(handler, FlushRequest::New(cx));
     }
