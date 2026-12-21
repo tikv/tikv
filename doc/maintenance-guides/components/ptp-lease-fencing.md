@@ -1,9 +1,9 @@
 # PTP Lease Fencing
 
-Classic raftstore measures leader leases with the guest's
-`CLOCK_MONOTONIC_RAW` (RAW). If RAW loses time during a VM freeze, other peers
-may elect a new leader and commit writes while the old leader's lease still
-appears valid. On resume, the old leader could serve stale data locally.
+Raftstore uses the guest's `CLOCK_MONOTONIC_RAW` (RAW) to time leader leases.
+If RAW loses time during a VM freeze, other peers may elect a new leader and
+commit writes while the old leader's lease still appears valid. On resume,
+the old leader could serve stale data locally.
 
 PTP lease fencing is off by default. To enable it, set
 `raftstore.enable-ptp-lease-fence` to `true` and specify the Linux PTP
@@ -12,7 +12,7 @@ through a freeze and support the configured sampling rate. One sampler per
 Store compares RAW with the PTP clock and can revoke leases Store-wide.
 Each Region recovers independently.
 
-## Lease and read flow
+## Lease Read Path
 
 1. **Startup.** [`store/fsm/store.rs`][store] starts the sampler before
    initializing peers. The shared `PtpClock.since` starts at zero. While it
@@ -31,10 +31,10 @@ Each Region recovers independently.
    the grant matches the current window and the snapshot was taken after it
    opened. Only the sampler reads the PTP device.
 
-## Fencing and recovery
+## Lease Recovery After a VM Freeze
 
-Suppose a leader starts a ReadIndex round at RAW time 120 ms. The VM freezes
-before the leader processes the replies.
+In this example, a leader starts a ReadIndex round at RAW time 120 ms.
+The VM freezes before the leader processes the replies.
 
 1. **Detection.** The sampler detects a clock anomaly and sets `since` to
    zero. This revokes all grants with one atomic write. Both `LocalReader`
@@ -43,20 +43,20 @@ before the leader processes the replies.
 2. **Fallback.** The peer skips background ReadIndex rounds used solely for
    renewal. Foreground reads still use ReadIndex and can complete without
    waiting for PTP to recover.
-3. **Reopening at 150 ms.** The sampler uses the sample that triggered the
-   fence as its new baseline. If the next usable sample passes the clock
-   checks at 150 ms, the sampler sets `since` to 150 ms. The 120 ms round
+3. **Store recovery.** The sampler uses the sample that triggered the fence
+   as its new baseline. At 150 ms, the next usable sample passes the clock
+   checks and the sampler sets `since` to 150 ms. The 120 ms round
    can still complete the original read, but it cannot renew the lease or
    accept new reads. The peer treats the revoked lease as `Expired`, so
    concurrent reads can share a ReadIndex round started after 150 ms.
    A lease marked `Suspect` during leader transfer still prevents batching.
-4. **Recovery.** A write proposed at 160 ms can renew this Region's lease
+4. **Region recovery.** A write proposed at 160 ms can renew this Region's lease
    once committed. The peer expires the old `RemoteLease` and publishes a new
    one. This advances the read delegate's `last_valid_ts`, forcing an older
    batch to acquire a fresh snapshot. Other Regions still need their own
    quorum confirmation.
 
-## Clock sampling and lease duration
+## Clock Anomaly Detection
 
 [`store/ptp.rs`][ptp] runs a dedicated single-threaded `Worker` per Store.
 After a VM resumes, a reader can still use an old lease until the sampler
@@ -70,46 +70,53 @@ delay after the device captures the timestamp leaves this offset unchanged.
 After each successful read the sampler waits `ptp-sample-interval` (default
 1 ms) before reading again.
 
-The sampler subtracts the smallest offset that could still affect a live
-lease from the current offset. A lease can start between samples, so the
-previous offset counts until a lease starting at the next usable sample's
-completion would expire. A measured gain at or above the threshold triggers
-a fence, including two 30 ms gains within one lease at the default setting.
-PTP stalls and backward steps also trigger a fence. One WARN per incident
-reports `reason` (`clock_stalled`, `clock_backward` or `offset_exceeded`),
-PTP progress since the last usable sample (`ptp_delta_ms`) and the measured
-offset gain (`offset_gain_ms`).
+The sampler subtracts the smallest retained offset from the current offset.
+A lease can start between samples, so the previous offset remains relevant
+until a lease starting at the next usable sample would expire. The sampler
+uses the maximum duration allowed by the election timeout to cover Regions
+created after an online lease increase.
 
-### Why the lease reserves twice the threshold
+A measured gain at or above the threshold triggers a fence. For example,
+two 30 ms gains within one lease exceed the default 50 ms threshold.
+PTP stalls and backward steps also trigger a fence. The sampler logs one
+warning per incident. The warning includes the `reason` (`clock_stalled`,
+`clock_backward` or `offset_exceeded`), PTP progress since the last usable
+sample (`ptp_delta_ms`) and the measured offset gain (`offset_gain_ms`).
 
-Suppose the device captures the baseline timestamp 40 ms after the sampler
-reads RAW. This inflates the baseline offset by 40 ms. A lease starts just
-after that sample. If RAW then loses 80 ms and the next read is immediate,
-the sampler measures only 40 ms of gain and keeps the window open. Only
-the baseline error can hide a gain, because a delay before the current
-timestamp increases the measured gain. The read duration check keeps each
-error below one threshold.
+## Maximum Lease Duration
 
 A follower can count its first election tick immediately after a heartbeat.
-With ten 1 s ticks, it can start an election after 9 s. The
-[`lease cap`][config] reserves one threshold for measured gain below the
-fence and another for measurement error. With the defaults this gives
-`9 s - 2 × 50 ms = 8.90 s`. In the example, RAW has advanced 8.92 s by
-the earliest election, so the old lease has expired even though the
-sampler kept the window open.
+With ten 1 s ticks, it can start an election after 9 s. The [lease cap][config]
+subtracts twice the fence threshold from this earliest election time.
+One threshold covers measured gain below the detection limit. The other
+covers measurement error in the baseline sample. With the default 50 ms
+threshold, the cap is `9 s - 2 × 50 ms = 8.90 s`.
+
+A delay before the device captures the baseline timestamp inflates the
+baseline offset and can hide part of a later gain. The same delay in the
+current sample increases the measured gain. The read duration check bounds
+each error to less than one threshold.
+
+For example, a 40 ms delay in the baseline sample inflates its offset by
+40 ms. A lease starts just after that sample. If RAW then loses 80 ms and
+the next read is immediate, the sampler measures only `80 ms - 40 ms = 40 ms`
+of gain and keeps the window open. By the earliest election, RAW has
+advanced `9 s - 80 ms = 8.92 s`, so the 8.90 s lease has expired.
 
 A shorter configured lease stays unchanged. The default lease check interval
 is one quarter of the effective lease. With Region hibernation enabled,
 renewal starts that far ahead of expiry by default. A zero cap disables
 sampling and lease reads.
 
-## Device errors and slow samples
+## Sampling Gaps
 
 - If opening or reading the device fails, the sampler retries the configured
   path every 10 s until the first usable sample and every second thereafter.
   An I/O error before the first comparison opens the window so a missing
-  device does not force all reads through ReadIndex. Later errors preserve
-  the current window, including an active fence.
+  device does not force all reads through ReadIndex. The sampler cannot
+  detect a pause before the first usable sample. A stable first comparison
+  leaves existing grants in place. Later I/O errors preserve the current
+  window, including an active fence.
 - The sampler logs one error per series of consecutive sampling intervals
   at or above the threshold. A long gap alone preserves the current window.
   If every read at startup is too slow, the window stays closed and leader
@@ -121,6 +128,10 @@ after recovery to verify that the reader sees the new value.
 
 ## Metrics
 
+- `tikv_raftstore_ptp_comparisons_total` increments once per comparison,
+  including those that detect an anomaly. The first usable sample only
+  establishes a baseline. If the counter stops increasing, check for
+  device errors and slow reads even when lease admission is open.
 - `tikv_raftstore_ptp_read_errors_total` counts each failed attempt to open
   or read the PTP device, including retries. A slow but successful read
   does not increment it.
@@ -129,11 +140,12 @@ after recovery to verify that the reader sees the new value.
   while the window stays closed do not increment it.
 - `tikv_raftstore_ptp_lease_window_open` is 1 when Regions can acquire leases
   and 0 when the window is closed. A startup I/O error can open the window
-  before the first successful comparison, so check the error counter too.
+  before the first successful comparison.
 - `tikv_raftstore_local_read_reject_total{reason="ptp_fence"}` counts reads
   that fail the LocalReader's PTP check before execution or before returning
-  the result. A read that fails the ordinary expiry check counts only under
-  `lease_expire`. Multiple rejected reads can share one ReadIndex round.
+  the result. A revoked grant takes precedence over `lease_expire` because
+  the peer clears the shared expiry on the first rejection. Each rejected
+  attempt counts once, even when several reads share one ReadIndex round.
 
 [store]: ../../../components/raftstore/src/store/fsm/store.rs
 [peer]: ../../../components/raftstore/src/store/peer.rs

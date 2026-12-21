@@ -330,7 +330,7 @@ pub struct Config {
     #[online_config(hidden)]
     pub report_region_flow_interval: ReadableDuration,
 
-    /// Fence Classic leader leases using a PTP hardware clock.
+    /// Fence leader leases using a PTP hardware clock.
     #[online_config(skip)]
     pub enable_ptp_lease_fence: bool,
 

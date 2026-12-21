@@ -41,7 +41,7 @@ use crate::{
         Callback, CasualMessage, CasualRouter, Peer, ProposalRouter, RaftCommand, ReadCallback,
         ReadResponse, RegionSnapshot, RequestInspector, RequestPolicy, TxnExt, cmd_resp,
         fsm::store::StoreMeta,
-        util::{self, LeaseState, RegionReadProgress, RemoteLease},
+        util::{self, LeaseReadError, LeaseState, RegionReadProgress, RemoteLease},
     },
 };
 
@@ -565,7 +565,10 @@ impl ReadDelegate {
             let reason = if lease.term() != self.term {
                 RejectReason::term_mismatch
             } else if let Some(reason) = lease.read_rejection(Some(ts)) {
-                reason
+                match reason {
+                    LeaseReadError::PtpFenced => RejectReason::ptp_fence,
+                    LeaseReadError::Expired => RejectReason::lease_expire,
+                }
             } else {
                 fail_point!("after_pass_lease_check");
                 return true;
@@ -1032,8 +1035,9 @@ where
         if let Some(snap) = response.snapshot.as_mut() {
             snap.bucket_meta = delegate.bucket_meta.clone();
         }
-        // A new PTP window publishes a new RemoteLease via ReadDelegate::update.
-        // Its last_valid_ts forces snapshot reacquisition for an older batch ID.
+        // PTP may have fenced this grant during the read. A later quorum
+        // renewal publishes a new RemoteLease and advances last_valid_ts,
+        // forcing older batches to acquire a fresh snapshot.
         if delegate
             .leader_lease
             .as_ref()

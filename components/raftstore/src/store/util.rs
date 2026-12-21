@@ -47,7 +47,6 @@ use super::{
     metrics::PEER_ADMIN_CMD_COUNTER_VEC,
     peer_storage,
     ptp::{PtpClock, PtpGrant},
-    worker::metrics::RejectReason,
 };
 use crate::{
     Error, Result,
@@ -713,6 +712,11 @@ pub struct RemoteLease {
     term: u64,
 }
 
+pub(super) enum LeaseReadError {
+    PtpFenced,
+    Expired,
+}
+
 impl RemoteLease {
     pub(super) fn ptp_fenced(&self) -> bool {
         self.ptp_grant
@@ -720,17 +724,19 @@ impl RemoteLease {
             .is_some_and(PtpGrant::is_lease_fenced)
     }
 
-    pub(super) fn read_rejection(&self, ts: Option<Timespec>) -> Option<RejectReason> {
+    pub(super) fn read_rejection(&self, ts: Option<Timespec>) -> Option<LeaseReadError> {
         let expired_time = self.expired_time.load(AtomicOrdering::Acquire);
         let ts = ts.unwrap_or_else(monotonic_raw_now);
-        if ts >= u64_to_timespec(expired_time) {
-            Some(RejectReason::lease_expire)
-        } else if self
+        // The peer clears expired_time on the first fenced read. The grant
+        // still identifies why subsequent reads must fall back to ReadIndex.
+        if self
             .ptp_grant
             .as_ref()
             .is_some_and(|g| !g.allows_read_at(ts))
         {
-            Some(RejectReason::ptp_fence)
+            Some(LeaseReadError::PtpFenced)
+        } else if ts >= u64_to_timespec(expired_time) {
+            Some(LeaseReadError::Expired)
         } else {
             None
         }

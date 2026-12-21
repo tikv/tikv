@@ -655,8 +655,7 @@ pub fn mark_noisy_table_if_blamed(
     }
 }
 
-// check if the request can be amended to the last pending read?
-// return true if it can.
+/// Can this read share the last pending ReadIndex round?
 pub fn can_amend_read<C>(
     last_pending_read: Option<&ReadIndexRequest<C>>,
     req: &RaftCmdRequest,
@@ -665,40 +664,26 @@ pub fn can_amend_read<C>(
     now: Timespec,
     ptp_clock: Option<&PtpClock>,
 ) -> bool {
-    match lease_state {
-        // Here, combining the new read request with the previous one even if the lease expired
-        // is ok because in this case, the previous read index must be sent out with a valid
-        // lease instead of a suspect lease. So there must no pending transfer-leader
-        // proposals before or after the previous read index, and the lease can be renewed
-        // when get heartbeat responses.
-        LeaseState::Valid | LeaseState::Expired => {
-            if let Some(read) = last_pending_read {
-                let is_read_index_request = req
-                    .get_requests()
-                    .first()
-                    .map(|req| req.has_read_index())
-                    .unwrap_or_default();
-                // A read index request or a read with addition request always needs the
-                // response of checking memory lock for async
-                // commit, so we cannot apply the optimization here
-                if !is_read_index_request
-                    && read.addition_request.is_none()
-                    && read.propose_time + max_lease > now
-                {
-                    // Lease expiry clears the Region's grant. Reads can still share a
-                    // round that started in the Store's current PTP window.
-                    return ptp_clock.is_none_or(|clock| {
-                        clock.check_proposal_time(read.propose_time).is_some()
-                    });
-                }
-            }
-        }
-        // If the current lease is suspect, new read requests can't be appended into
-        // `pending_reads` because if the leader is transferred, the latest read could
-        // be dirty.
-        _ => {}
+    let Some(read) = last_pending_read else {
+        return false;
+    };
+    // A leader transfer can make the pending round unsafe for a later read.
+    if lease_state == LeaseState::Suspect || read.propose_time + max_lease <= now {
+        return false;
     }
-    false
+    // Explicit ReadIndex requests and async commit lock checks need their own
+    // response.
+    if read.addition_request.is_some()
+        || req
+            .get_requests()
+            .first()
+            .is_some_and(|r| r.has_read_index())
+    {
+        return false;
+    }
+    // Even after lease expiry, reads can share a round started after the
+    // Store last allowed grants. The Region may not have a new grant yet.
+    ptp_clock.is_none_or(|clock| clock.check_proposal_time(read.propose_time).is_some())
 }
 
 /// The SplitCheckTrigger maintains the internal status to determine

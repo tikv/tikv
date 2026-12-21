@@ -1,6 +1,6 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! Revoke Classic leader leases when the PTP clock gains time on
+//! Revoke leader leases when the PTP clock gains time on
 //! the guest's monotonic raw clock or stops advancing.
 
 use std::{
@@ -24,7 +24,7 @@ use tikv_util::{
 
 use super::{
     Config,
-    metrics::{PTP_FENCE, PTP_LEASE_WINDOW_OPEN, PTP_READ_ERRORS, PtpFenceReason},
+    metrics::{PTP_COMPARISONS, PTP_FENCE, PTP_LEASE_WINDOW_OPEN, PTP_READ_ERRORS, PtpFenceReason},
 };
 
 // The raw clock measures uptime and fits into u64 nanoseconds.
@@ -76,7 +76,8 @@ impl PtpClock {
         if !cfg.enable_ptp_lease_fence {
             return None;
         }
-        // Expose zeroes before the first error or fence.
+        // Expose zeroes before the first sample.
+        lazy_static::initialize(&PTP_COMPARISONS);
         lazy_static::initialize(&PTP_READ_ERRORS);
         lazy_static::initialize(&PTP_FENCE);
         PTP_LEASE_WINDOW_OPEN.set(0);
@@ -172,16 +173,30 @@ impl Sampler {
 
         // Several small gains can add up over the lifetime of one lease.
         let gain = offset - self.update_min_offset(previous.offset, after);
-        let stable = ptp > previous.ptp && gain < i128::from(self.threshold_ns);
-        let changed = self.clock.set_open(stable);
-        if !stable {
+        let delta = ptp - previous.ptp;
+        let anomaly = match delta {
+            0 => Some(PtpFenceReason::clock_stalled),
+            ..0 => Some(PtpFenceReason::clock_backward),
+            _ if gain >= i128::from(self.threshold_ns) => Some(PtpFenceReason::offset_exceeded),
+            _ => None,
+        };
+        let changed = self.clock.set_open(anomaly.is_none());
+        if let Some(reason) = anomaly {
             // Keep only the current sample as the baseline for recovery.
             self.min_offsets.clear();
+            if changed {
+                PTP_FENCE.get(reason).inc();
+            }
             if changed || self.startup {
-                record_clock_anomaly(ptp - previous.ptp, gain, self.threshold_ns, changed);
+                warn!("PTP clock anomaly detected, fencing leader leases";
+                    "reason" => reason.get_str(),
+                    "ptp_delta_ms" => delta as f64 / 1_000_000.0,
+                    "offset_gain_ms" => gain as f64 / 1_000_000.0,
+                    "threshold_ms" => self.threshold_ns as f64 / 1_000_000.0);
             }
         }
         self.startup = false;
+        PTP_COMPARISONS.inc();
     }
 
     // A lease can start anywhere between samples. Keep the preceding offset
@@ -230,7 +245,7 @@ impl Sampler {
                     }
                     delayed = late;
                     if previous.is_none() {
-                        info!("resumed sampling PTP clock"; "path" => path);
+                        info!("PTP device read succeeded after an error"; "path" => path);
                     }
                     sample_interval
                 }
@@ -251,22 +266,6 @@ impl Sampler {
             }
         }
     }
-}
-
-fn record_clock_anomaly(delta: i128, gain: i128, threshold_ns: u64, closed_window: bool) {
-    let reason = match delta {
-        0 => PtpFenceReason::clock_stalled,
-        ..0 => PtpFenceReason::clock_backward,
-        _ => PtpFenceReason::offset_exceeded,
-    };
-    if closed_window {
-        PTP_FENCE.get(reason).inc();
-    }
-    warn!("PTP clock anomaly detected, fencing leader leases";
-        "reason" => reason.get_str(),
-        "ptp_delta_ms" => delta as f64 / 1_000_000.0,
-        "offset_gain_ms" => gain as f64 / 1_000_000.0,
-        "threshold_ms" => threshold_ns as f64 / 1_000_000.0);
 }
 
 fn read_ptp(path: &str, device: &mut Option<File>) -> io::Result<i128> {
@@ -310,7 +309,7 @@ mod tests {
     use time::Duration as LeaseDuration;
 
     use super::*;
-    use crate::store::util::{Lease, LeaseState};
+    use crate::store::util::{Lease, LeaseReadError, LeaseState};
 
     impl Sampler {
         // Keep the same RAW, PTP, RAW order as observe, using milliseconds.
@@ -350,7 +349,12 @@ mod tests {
         let new_handle = a.maybe_new_remote_lease(1).unwrap();
         assert_eq!(new_handle.inspect(Some(old)), LeaseState::Expired); // old snapshot
         assert_eq!(new_handle.inspect(Some(fresh)), LeaseState::Valid);
-        assert_eq!(cached.inspect(Some(fresh)), LeaseState::Expired);
+        // Replacing the remote lease zeroed its expiry, but the old grant
+        // still identifies the fence.
+        assert!(matches!(
+            cached.read_rejection(Some(fresh)),
+            Some(LeaseReadError::PtpFenced)
+        ));
         assert_eq!(b.inspect(None), LeaseState::Expired);
 
         b.suspect(fresh + LeaseDuration::seconds(1));
@@ -400,8 +404,9 @@ mod tests {
         let since = sampler.clock.grant_since().unwrap();
         // RAW gains 60 ms. Only the subsequent 50 ms PTP gain fences reads.
         sampler.observe_ms(9101, 9101, 9101);
+        sampler.observe_ms(9102, 9151, 9102);
         assert_eq!(sampler.clock.grant_since(), Some(since));
-        sampler.observe_ms(9102, 9152, 9102);
+        sampler.observe_ms(9103, 9153, 9103);
         assert!(sampler.clock.grant_since().is_none());
     }
 
@@ -428,37 +433,20 @@ mod tests {
     }
 
     #[test]
-    fn test_ptp_read_delays_do_not_accumulate() {
+    fn test_ptp_read_delays_and_clock_progress() {
         let mut sampler = Sampler::new(&Config::default());
         sampler.observe_ms(0, 0, 0);
-        // The first delay follows the PTP timestamp. The second precedes it.
-        sampler.observe_ms(100, 100, 130);
+        sampler.observe_ms(100, 100, 130); // 30 ms after capturing PTP.
         let since = sampler.clock.grant_since().unwrap();
-        sampler.observe_ms(4000, 4000, 4000);
-        sampler.observe_ms(8100, 8130, 8130);
+        sampler.observe_ms(200, 0, 250); // Discard the slow read.
+        sampler.observe_ms(8100, 8130, 8130); // 30 ms before capturing PTP.
         assert_eq!(sampler.clock.grant_since(), Some(since));
 
-        sampler.observe_ms(8200, 8249, 8200);
-        assert_eq!(sampler.clock.grant_since(), Some(since));
-        sampler.observe_ms(8300, 8350, 8300);
+        sampler.observe_ms(8200, 8129, 8200); // Backward, even after a gap.
         assert!(sampler.clock.grant_since().is_none());
-    }
-
-    #[test]
-    fn test_ptp_sampling_gap_and_backward_step() {
-        let mut sampler = Sampler::new(&Config::default());
-        sampler.observe_ms(0, 0, 0);
-        sampler.observe_ms(1, 1, 1);
-        let since = sampler.clock.grant_since().unwrap();
-        sampler.observe_ms(2, 0, 52); // Discard the slow read.
-        sampler.observe_ms(53, 53, 53);
-        assert_eq!(sampler.clock.grant_since(), Some(since));
-
-        sampler.observe_ms(103, 52, 103); // Backward, even after a gap.
+        sampler.observe_ms(8201, 8129, 8201); // Stalled.
         assert!(sampler.clock.grant_since().is_none());
-        sampler.observe_ms(104, 52, 104); // Stalled.
-        assert!(sampler.clock.grant_since().is_none());
-        sampler.observe_ms(105, 53, 105);
+        sampler.observe_ms(8202, 8130, 8202);
         assert!(sampler.clock.grant_since().is_some());
     }
 }

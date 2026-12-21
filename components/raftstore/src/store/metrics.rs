@@ -890,6 +890,10 @@ lazy_static! {
             exponential_buckets(1.0, 2.0, 21).unwrap() // max 1024 * 1024
         ).unwrap();
 
+    pub static ref PTP_COMPARISONS: IntCounter = register_int_counter!(
+        "tikv_raftstore_ptp_comparisons_total",
+        "Number of clock comparisons completed using two usable PTP samples."
+    ).unwrap();
     pub static ref PTP_READ_ERRORS: IntCounter = register_int_counter!(
         "tikv_raftstore_ptp_read_errors_total",
         "Number of PTP sampling attempts that failed to open or read the device."
