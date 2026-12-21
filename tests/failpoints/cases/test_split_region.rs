@@ -41,7 +41,7 @@ use tikv_util::{
     mpsc::{Sender, unbounded},
     time::Instant,
 };
-use txn_types::{Key, LastChange, PessimisticLock};
+use txn_types::{Key, LastChange, PessimisticLock, WriteRef, WriteType};
 
 #[test]
 fn test_meta_inconsistency() {
@@ -1391,6 +1391,87 @@ fn test_split_with_concurrent_pessimistic_locking() {
     fail::remove("txn_before_process_write");
     let resp = res.join().unwrap();
     assert!(resp.get_region_error().has_epoch_not_match(), "{:?}", resp);
+}
+
+#[test]
+fn test_split_retained_lock_prewrite_retry() {
+    let (mut cluster, client, ctx) = must_new_and_configure_cluster_and_kv_client(|cluster| {
+        cluster.cfg.pessimistic_txn.pipelined = true;
+        cluster.cfg.pessimistic_txn.in_memory = true;
+        cluster.cfg.raft_store.right_derive_when_split = true;
+    });
+    let key = Key::from_raw(b"k");
+    must_kv_pessimistic_lock(&client, ctx.clone(), b"k".to_vec(), 10);
+    let ext = cluster
+        .must_get_snapshot_of_region(ctx.region_id)
+        .ext()
+        .get_txn_ext()
+        .unwrap()
+        .clone();
+    let marked = || ext.pessimistic_locks.read().get(&key).unwrap().1;
+    assert!(!marked());
+
+    // Take the old snapshot, then let split get ahead of the prewrite in Raft.
+    let timeout = Duration::from_secs(5);
+    let pause = |name| {
+        let (tx, rx) = crossbeam::channel::bounded(0);
+        fail::cfg_callback(name, move || {
+            tx.send_timeout((), timeout).unwrap();
+            tx.send_timeout((), timeout).unwrap();
+        })
+        .unwrap();
+        rx
+    };
+    let prewrite = pause("txn_before_process_write");
+    let mut req = PrewriteRequest::default();
+    req.set_context(ctx.clone());
+    req.set_mutations(vec![new_mutation(Op::Put, b"k", b"v")].into());
+    req.set_pessimistic_actions(vec![DoPessimisticCheck]);
+    req.set_start_version(10);
+    req.set_for_update_ts(10);
+    req.set_primary_lock(b"k".to_vec());
+    let first = client.kv_prewrite_async(&req).unwrap();
+    prewrite.recv_timeout(timeout).unwrap();
+    let split = pause("apply_before_split");
+    cluster.split_region(
+        &cluster.get_region(b"k"),
+        Key::from_raw(b"a").as_encoded(),
+        Callback::None,
+    );
+    split.recv_timeout(timeout).unwrap();
+    prewrite.recv_timeout(timeout).unwrap();
+    fail::remove("txn_before_process_write");
+    test_util::eventually(Duration::from_millis(1), timeout, marked);
+    split.recv_timeout(timeout).unwrap();
+    fail::remove("apply_before_split");
+    let resp = futures::executor::block_on(first).unwrap();
+    assert!(resp.get_region_error().has_epoch_not_match(), "{:?}", resp);
+
+    // The original region keeps k and its deletion mark across the split.
+    let region = cluster.get_region_with(b"k", |r| r.get_region_epoch() != ctx.get_region_epoch());
+    assert_eq!(region.id, ctx.region_id);
+    assert!(marked());
+    let ctx = cluster.get_ctx(b"k");
+    req.set_context(ctx.clone());
+    let resp = client.kv_prewrite(&req).unwrap();
+    assert!(
+        !resp.has_region_error() && resp.errors.is_empty(),
+        "{:?}",
+        resp
+    );
+    let evicted = ext.pessimistic_locks.read().get(&key).is_none();
+    must_kv_commit(&client, ctx.clone(), vec![b"k".to_vec()], 10, 20, 20);
+    let write = cluster.get_cf(CF_WRITE, key.append_ts(20.into()).as_encoded());
+    assert!(
+        evicted,
+        "stale in-memory lock after prewrite, committed write: {:?}",
+        write
+    );
+    assert_eq!(
+        WriteRef::parse(&write.unwrap()).unwrap().write_type,
+        WriteType::Put
+    );
+    must_kv_read_equal(&client, ctx, b"k".to_vec(), b"v".to_vec(), 30);
 }
 
 #[test]
