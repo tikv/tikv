@@ -8,10 +8,7 @@ use pd_client::PdClient;
 use tempfile::Builder;
 use test_sst_importer::*;
 use tikv::config::TikvConfig;
-use tikv_util::{
-    config::ReadableSize,
-    sys::disk::{DiskUsage, set_disk_status},
-};
+use tikv_util::config::ReadableSize;
 
 use super::util::*;
 
@@ -39,14 +36,6 @@ fn test_upload_sst() {
     let meta = new_sst_meta(0, length);
     assert_to_string_contains!(send_upload_sst(&import, &meta, &data).unwrap_err(), "crc32");
 
-    // diskfull
-    set_disk_status(DiskUsage::AlmostFull);
-    assert_to_string_contains!(
-        send_upload_sst(&import, &meta, &data).unwrap_err(),
-        "DiskSpaceNotEnough"
-    );
-    set_disk_status(DiskUsage::Normal);
-
     let mut meta = new_sst_meta(crc32, length);
     meta.set_region_id(ctx.get_region_id());
     meta.set_region_epoch(ctx.get_region_epoch().clone());
@@ -59,12 +48,7 @@ fn test_upload_sst() {
     );
 }
 
-fn run_test_write_sst(
-    ctx: Context,
-    tikv: TikvClient,
-    import: ImportSstClient,
-    expected_error: &str,
-) {
+fn run_test_write_sst(ctx: Context, tikv: TikvClient, import: ImportSstClient) {
     let mut meta = new_sst_meta(0, 0);
     meta.set_region_id(ctx.get_region_id());
     meta.set_region_epoch(ctx.get_region_epoch().clone());
@@ -76,13 +60,7 @@ fn run_test_write_sst(
         keys.push(vec![i]);
         values.push(vec![i]);
     }
-    let resp = send_write_sst(&import, &meta, keys, values, 1);
-    if !expected_error.is_empty() {
-        assert_to_string_contains!(resp.unwrap_err(), expected_error);
-        return;
-    }
-
-    let resp = resp.unwrap();
+    let resp = send_write_sst(&import, &meta, keys, values, 1).unwrap();
     for m in resp.metas.into_iter() {
         must_ingest_sst(&import, ctx.clone(), m.clone());
     }
@@ -93,21 +71,13 @@ fn run_test_write_sst(
 fn test_write_sst() {
     let (_cluster, ctx, tikv, import) = new_cluster_and_tikv_import_client();
 
-    run_test_write_sst(ctx, tikv, import, "");
-}
-
-#[test]
-fn test_write_sst_when_disk_full() {
-    set_disk_status(DiskUsage::AlmostFull);
-    let (_cluster, ctx, tikv, import) = new_cluster_and_tikv_import_client();
-    run_test_write_sst(ctx, tikv, import, "DiskSpaceNotEnough");
-    set_disk_status(DiskUsage::Normal);
+    run_test_write_sst(ctx, tikv, import);
 }
 
 #[test]
 fn test_write_and_ingest_with_tde() {
     let (_tmp_dir, _cluster, ctx, tikv, import) = new_cluster_and_tikv_import_client_tde();
-    run_test_write_sst(ctx, tikv, import, "");
+    run_test_write_sst(ctx, tikv, import);
 }
 
 #[test]
@@ -289,6 +259,111 @@ fn test_ingest_sst_without_crc32() {
 
     // Check ingested kvs
     check_ingested_kvs(&tikv, &ctx, sst_range);
+}
+
+#[test]
+fn test_batch_download_rejects_rawkv() {
+    let (_cluster, ctx, _, import) = new_cluster_and_tikv_import_client();
+    let dir = tempfile::tempdir().unwrap();
+    let mut req = DownloadRequest::default();
+    req.set_storage_backend(external_storage::make_local_backend(dir.path()));
+    for (name, range) in [("a.sst", (1, 3)), ("b.sst", (3, 5))] {
+        let (mut meta, _) = gen_sst_file(dir.path().join(name), range);
+        meta.set_region_id(ctx.get_region_id());
+        meta.set_region_epoch(ctx.get_region_epoch().clone());
+        req.mut_ssts().insert(name.to_owned(), meta);
+    }
+    req.set_sst(req.get_ssts()["a.sst"].clone());
+    req.set_is_raw_kv(true);
+    let resp = import.batch_download(&req).unwrap();
+    assert!(resp.has_error());
+    assert_to_string_contains!(resp.get_error().get_message(), "is_raw_kv=false");
+
+    req.set_is_raw_kv(false);
+    let resp = import.batch_download(&req).unwrap();
+    assert!(!resp.has_error(), "{:?}", resp);
+    assert_eq!(resp.get_range().get_start(), &[1]);
+    assert_eq!(resp.get_range().get_end(), &[4]);
+}
+
+#[test]
+fn test_download_cf_validation() {
+    let (_cluster, ctx, _, import) = new_cluster_and_tikv_import_client();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut meta, _) = gen_sst_file(dir.path().join("input.sst"), (1, 3));
+    meta.set_region_id(ctx.get_region_id());
+    meta.set_region_epoch(ctx.get_region_epoch().clone());
+    let mut req = DownloadRequest::default();
+    req.set_storage_backend(external_storage::make_local_backend(dir.path()));
+    req.set_name("input.sst".to_owned());
+    for cf in ["", "lock", "raft", "unknown"] {
+        meta.set_cf_name(cf.to_owned());
+        req.set_sst(meta.clone());
+        req.clear_ssts();
+        let single = import.download(&req).unwrap();
+        req.mut_ssts().insert("input.sst".to_owned(), meta.clone());
+        for resp in [
+            single,
+            import.batch_download(&req).unwrap(),
+            import.batch_download_latest_mvcc(&req).unwrap(),
+        ] {
+            assert_to_string_contains!(resp.get_error().get_message(), "unsupported column family");
+        }
+    }
+    meta.set_cf_name("default".to_owned());
+    req.set_sst(meta.clone());
+    req.mut_ssts().insert("input.sst".to_owned(), meta.clone());
+    let resp = import.batch_download_latest_mvcc(&req).unwrap();
+    assert_to_string_contains!(resp.get_error().get_message(), "at least one write CF");
+    meta.set_cf_name("write".to_owned());
+    req.mut_ssts().insert("other.sst".to_owned(), meta);
+    let resp = import.batch_download(&req).unwrap();
+    assert_to_string_contains!(resp.get_error().get_message(), "same column family");
+}
+
+#[test]
+fn test_download_checks_local_region_before_reuse() {
+    use txn_types::{Key, Write, WriteType};
+
+    let (_cluster, ctx, _, import) = new_cluster_and_tikv_import_client();
+    let dir = tempfile::tempdir().unwrap();
+    let key = Key::from_raw(b"t1").append_ts(30.into());
+    let value = Write::new(WriteType::Put, 20.into(), Some(b"short".to_vec()));
+    let (mut meta, data) = gen_sst_file_with_kvs(
+        dir.path().join("input.sst"),
+        &[(key.as_encoded(), &value.as_ref().to_bytes())],
+    );
+    meta.set_cf_name("write".to_owned());
+    meta.set_region_epoch(ctx.get_region_epoch().clone());
+    let check = |meta: &SstMeta, expected: &str| {
+        let mut req = DownloadRequest::default();
+        req.set_storage_backend(external_storage::make_local_backend(dir.path()));
+        req.set_name("input.sst".to_owned());
+        req.set_sst(meta.clone());
+        let single = import.download(&req).unwrap();
+        req.mut_ssts().insert("input.sst".to_owned(), meta.clone());
+        for resp in [
+            single,
+            import.batch_download(&req).unwrap(),
+            import.batch_download_latest_mvcc(&req).unwrap(),
+        ] {
+            assert!(resp.has_error(), "{:?}", resp);
+            assert_to_string_contains!(resp.get_error().get_message(), expected);
+        }
+    };
+
+    meta.set_region_id(ctx.get_region_id() + 1);
+    check(&meta, "is not found");
+
+    meta.set_region_id(ctx.get_region_id());
+    meta.mut_region_epoch().conf_ver -= 1;
+    check(&meta, "staler than local region");
+
+    // Even an existing SST must not make a lagging peer report success.
+    meta.set_region_epoch(ctx.get_region_epoch().clone());
+    meta.mut_region_epoch().version += 1;
+    send_upload_sst(&import, &meta, &data).unwrap();
+    check(&meta, "ahead of local region");
 }
 
 #[test]

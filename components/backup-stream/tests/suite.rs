@@ -601,10 +601,32 @@ impl Suite {
         ts
     }
 
+    pub fn for_each_log_backup_cli(&self, mut cb: impl FnMut(u64, &LogBackupClient)) {
+        for (k, v) in self.log_backup_cli.iter() {
+            cb(*k, v)
+        }
+    }
+
     pub fn force_flush_files(&self, task: &str) {
-        // TODO: use the callback to make the test more stable.
-        self.run(|| Task::ForceFlush(task.to_owned()));
-        self.sync();
+        let _ = self.force_flush_files_and_wait(task);
+    }
+
+    pub fn force_flush_files_and_wait(&self, task: &str) -> impl Future<Output = ()> + 'static {
+        // Each endpoint uses try_send and may finish before we poll the receiver.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(self.endpoints.len());
+        self.run(|| Task::ForceFlush(TaskSelector::ByName(task.to_owned()), tx.clone()));
+        drop(tx);
+
+        async move {
+            while let Some(res) = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+                .await
+                .expect("flush not finish after 30s")
+            {
+                if let Some(ref err) = res.error {
+                    panic!("failed to flush: {}", err)
+                }
+            }
+        }
     }
 
     pub fn run(&self, mut t: impl FnMut() -> Task) {
@@ -938,7 +960,7 @@ impl Suite {
 
     pub fn wait_with_timeout(
         &self,
-        cond: impl FnMut(&mut TestEndpoint) -> bool + Send + 'static + Clone,
+        cond: impl FnMut(u64, &mut TestEndpoint) -> bool + Send + 'static + Clone,
         timeout: Duration,
     ) -> bool {
         let deadline = Instant::now() + timeout;
@@ -946,17 +968,19 @@ impl Suite {
             .endpoints
             .iter()
             .map({
-                move |(_, wkr)| {
+                move |(&store_id, wkr)| {
                     let (tx, rx) = std::sync::mpsc::channel();
                     let mut cond = cond.clone();
                     wkr.scheduler()
                         .schedule(Task::Sync(
-                            Box::new(move || tx.send(()).unwrap()),
+                            Box::new(move || {
+                                let _ = tx.send(());
+                            }),
                             Box::new(move |this| {
                                 let ep = this
                                     .downcast_mut::<TestEndpoint>()
                                     .expect("`Sync` with wrong type");
-                                cond(ep)
+                                cond(store_id, ep)
                             }),
                         ))
                         .unwrap();
@@ -985,7 +1009,7 @@ impl Suite {
         mut cond: impl FnMut(&Router) -> bool + Send + 'static + Clone,
         timeout: Duration,
     ) -> bool {
-        self.wait_with_timeout(move |ep| cond(&ep.range_router), timeout)
+        self.wait_with_timeout(move |_, ep| cond(&ep.range_router), timeout)
     }
 
     pub fn wait_for_flush(&self) {

@@ -2944,6 +2944,7 @@ pub struct BackupStreamConfig {
     #[online_config(skip)]
     pub initial_scan_rate_limit: ReadableSize,
     pub initial_scan_concurrency: usize,
+    pub s3_multi_part_size: ReadableSize,
 }
 
 impl BackupStreamConfig {
@@ -2971,12 +2972,23 @@ impl BackupStreamConfig {
             )
             .into());
         }
+        if self.file_size_limit.0 == 0 {
+            return Err("log-backup.file-size-limit must be greater than zero".into());
+        }
         if self.initial_scan_concurrency == 0 {
             return Err("the `initial_scan_concurrency` shouldn't be zero".into());
         }
         if self.initial_scan_rate_limit.0 < 1024 {
             return Err("the `initial_scan_rate_limit` should be at least 1024 bytes".into());
         }
+        if self.s3_multi_part_size.0 > ReadableSize::gb(5).0 {
+            warn!(
+                "log_backup.s3_multi_part_size cannot exceed 5GB, resetting it to {:?}",
+                default_cfg.s3_multi_part_size
+            );
+            self.s3_multi_part_size = default_cfg.s3_multi_part_size;
+        }
+
         Ok(())
     }
 }
@@ -3006,6 +3018,7 @@ impl Default for BackupStreamConfig {
             initial_scan_rate_limit: ReadableSize::mb(60),
             initial_scan_concurrency: 6,
             temp_file_memory_quota: cache_size,
+            s3_multi_part_size: ReadableSize::mb(5),
         }
     }
 }
@@ -5516,6 +5529,11 @@ mod tests {
         backup_stream_cfg.initial_scan_rate_limit.0 = 1024;
         backup_stream_cfg.validate().unwrap();
         backup_stream_cfg.initial_scan_rate_limit.0 = 2048;
+        backup_stream_cfg.validate().unwrap();
+
+        backup_stream_cfg.file_size_limit = ReadableSize(0);
+        backup_stream_cfg.validate().unwrap_err();
+        backup_stream_cfg.file_size_limit = ReadableSize(1);
         backup_stream_cfg.validate().unwrap();
     }
 
