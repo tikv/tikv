@@ -17,8 +17,8 @@ use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
 use engine_rocks::{FlowInfo, RocksEngine};
 use engine_traits::{
-    CF_DEFAULT, CF_LOCK, CF_WRITE, DeleteStrategy, Error as EngineError, ImportExt, KvEngine,
-    MiscExt, Range, WriteBatch, WriteOptions, raw_ttl::ttl_current_ts,
+    CF_DEFAULT, CF_LOCK, CF_WRITE, DeleteStrategy, Error as EngineError, GcRangeGuard, ImportExt,
+    KvEngine, MiscExt, Range, WriteBatch, WriteOptions, raw_ttl::ttl_current_ts,
 };
 use file_system::{IoType, WithIoType};
 use futures::executor::block_on;
@@ -380,6 +380,7 @@ impl<E: Engine> GcRunnerCore<E> {
     fn flush_txn(
         limiter: &Limiter,
         engine: &E,
+        gc_range: Option<&GcRangeGuard>,
         txns: &mut HashMap<u64, MvccTxn>, // region id -> MvccTxn for this region
     ) -> Result<()> {
         let mut modifies = HashMap::default();
@@ -390,6 +391,15 @@ impl<E: Engine> GcRunnerCore<E> {
         }
         if write_size > 0 {
             limiter.blocking_consume(write_size);
+            fail_point!("gc_keys_before_write");
+            let _guard = if let Some(range) = gc_range {
+                let Some(guard) = range.lock_for_write() else {
+                    return Err(box_err!("GC interrupted by snapshot apply"));
+                };
+                Some(guard)
+            } else {
+                None
+            };
             engine.modify_on_kv_engine(modifies)?;
         }
         Ok(())
@@ -460,6 +470,18 @@ impl<E: Engine> GcRunnerCore<E> {
             return Ok((handled_keys, wasted_keys));
         }
 
+        // Classic RaftKv writes directly into one shared engine. Track the
+        // physical range across all Region readers and intermediate flushes.
+        let gc_range = if let Some(engine) = self.engine.kv_engine() {
+            let start = keys::data_key(range_start_key.as_encoded());
+            let end = keys::data_key(range_end_key.as_encoded());
+            let Some(guard) = engine.gc_ranges().track_gc(start..end) else {
+                return Err(box_err!("GC overlaps snapshot apply"));
+            };
+            Some(guard)
+        } else {
+            None
+        };
         let mut txns = HashMap::default();
         let mut gc_info = GcInfo::default();
         let mut keys = keys.into_iter().peekable();
@@ -509,7 +531,7 @@ impl<E: Engine> GcRunnerCore<E> {
                     gc_info = GcInfo::default();
                 } else {
                     txns.insert(region.id, txn);
-                    Self::flush_txn(&self.limiter, &self.engine, &mut txns)?;
+                    Self::flush_txn(&self.limiter, &self.engine, gc_range.as_ref(), &mut txns)?;
                     txns.clear();
 
                     reader = self.create_reader(
@@ -525,7 +547,7 @@ impl<E: Engine> GcRunnerCore<E> {
             txns.insert(region.id, txn);
         }
 
-        Self::flush_txn(&self.limiter, &self.engine, &mut txns)?;
+        Self::flush_txn(&self.limiter, &self.engine, gc_range.as_ref(), &mut txns)?;
         Ok((handled_keys, wasted_keys))
     }
 
@@ -2078,6 +2100,66 @@ mod tests {
                 assert!(db.get_cf(cf, &raw_k).unwrap().is_none());
             }
         }
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn test_gc_keys_interrupted_by_snapshot_apply() {
+        use engine_traits::SyncMutable;
+
+        use crate::storage::mvcc::tests::must_get;
+
+        let mut engine = PrefixedEngine(TestEngineBuilder::new().build().unwrap());
+        let cfg = GcConfig::default();
+        let (tx, _rx) = mpsc::channel();
+        let mut runner = GcRunnerCore::new(
+            1,
+            engine.clone(),
+            tx,
+            Arc::new(VersionTrack::new(cfg.clone())).tracker(GC_WORKER_THREAD.to_owned()),
+            cfg,
+            CoprocessorHost::default(),
+        );
+        let snapshot_region = init_region(b"", b"", 2, Some(1));
+        let key = Key::from_raw(b"k");
+        must_prewrite_put(&mut engine, b"k", b"v", b"k", 10);
+        must_commit(&mut engine, b"k", 10, 11);
+        must_prewrite_delete(&mut engine, b"k", b"k", 20);
+        must_commit(&mut engine, b"k", 20, 21);
+
+        // Local compaction has already removed Put@11. GC plans to remove
+        // just Delete@21. Restore the older Put before that write lands.
+        let db = engine.kv_engine().unwrap();
+        let put_key = keys::data_key(key.clone().append_ts(11.into()).as_encoded());
+        let put = db
+            .get_value_cf(CF_WRITE, &put_key)
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        db.delete_cf(CF_WRITE, &put_key).unwrap();
+        let thread_id = thread::current().id();
+        fail::cfg_callback("gc_keys_before_write", move || {
+            if thread::current().id() == thread_id {
+                let _applying = db.gc_ranges().begin_snapshot_apply(
+                    keys::enc_start_key(&snapshot_region)..keys::enc_end_key(&snapshot_region),
+                );
+                db.put_cf(CF_WRITE, &put_key, &put).unwrap();
+            }
+        })
+        .unwrap();
+        let region = init_region(b"", b"", 1, Some(1));
+        let result = runner.gc_keys(vec![key.clone()], 30.into(), Either::Left(region.clone()));
+        fail::remove("gc_keys_before_write");
+        must_get(&mut engine, b"k", 15, b"v");
+        must_get_none(&mut engine, b"k", 30);
+        assert!(result.is_err());
+
+        // A fresh batch can safely collect both versions.
+        runner
+            .gc_keys(vec![key], 30.into(), Either::Left(region))
+            .unwrap();
+        must_get_none(&mut engine, b"k", 15);
+        must_get_none(&mut engine, b"k", 30);
     }
 
     #[test]

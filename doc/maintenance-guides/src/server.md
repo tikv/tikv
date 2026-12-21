@@ -167,7 +167,11 @@ High-risk service contracts:
 - Engine-specific behavior must stay aligned when a feature spans both
   `raftkv` and `raftkv2`.
 - Status-server actions must match the real runtime control plane.
-- GC worker changes must preserve MVCC and safe-point correctness.
+- GC worker changes must preserve MVCC and safe-point correctness. On classic
+  RaftKv, register the full physical key range before reading versions in
+  `gc_keys`. After rate limiting, validate the registration and hold
+  its per-batch lock through each direct write. Abort the remaining batch if a
+  snapshot invalidated the read.
 - Auto-compaction must estimate reclaimable default-CF bytes only from stale
   value-bearing MVCC versions. Tombstones and MVCC Delete records do not own
   default-CF values and must not inflate that estimate.
