@@ -29,7 +29,10 @@ use engine_rocks::{
     RawMvccPropertiesCollectorFactory, RocksCfOptions, RocksDbOptions, RocksEngine,
     RocksEventListener, RocksStatistics, RocksTitanDbOptions, RocksdbLogger,
     TtlPropertiesCollectorFactory,
-    config::{self as rocks_config, BlobRunMode, CompressionType, LogLevel as RocksLogLevel},
+    config::{
+        self as rocks_config, BlobRawSizeBackfillMode, BlobRunMode, CompressionType,
+        LogLevel as RocksLogLevel,
+    },
     get_env,
     properties::MvccPropertiesCollectorFactory,
     raw::{
@@ -140,6 +143,10 @@ pub struct TitanCfConfig {
     /// Record raw blob sizes in SSTs. Requires restart.
     #[online_config(skip)]
     pub enable_blob_raw_size: bool,
+    pub blob_raw_size_backfill_mode: BlobRawSizeBackfillMode,
+    /// Logical blob reads per second shared by builders in this CF. Zero is
+    /// unlimited.
+    pub blob_raw_size_backfill_rate: u32,
     pub min_blob_size: Option<ReadableSize>,
     pub blob_file_compression: CompressionType,
     #[online_config(skip)]
@@ -180,7 +187,9 @@ impl Default for TitanCfConfig {
     #[allow(deprecated)]
     fn default() -> Self {
         Self {
-            enable_blob_raw_size: false,
+            enable_blob_raw_size: true,
+            blob_raw_size_backfill_mode: BlobRawSizeBackfillMode::Manual,
+            blob_raw_size_backfill_rate: 0,
             min_blob_size: None, /* 32KB for newly created instances, and keep config value from
                                   * old installation.
                                   * The logic is in `optional_default_cfg_adjust_with` */
@@ -206,6 +215,7 @@ impl TitanCfConfig {
     fn default_for_disabled() -> Self {
         Self {
             blob_run_mode: BlobRunMode::ReadOnly,
+            enable_blob_raw_size: false,
             ..Default::default()
         }
     }
@@ -213,6 +223,10 @@ impl TitanCfConfig {
     fn build_opts(&self, cache: &Cache) -> RocksTitanDbOptions {
         let mut opts = RocksTitanDbOptions::new();
         opts.enable_blob_raw_size(self.enable_blob_raw_size);
+        opts.set_blob_raw_size_backfill(
+            self.blob_raw_size_backfill_mode.into(),
+            self.blob_raw_size_backfill_rate,
+        );
         opts.set_min_blob_size(self.min_blob_size.unwrap_or(DEFAULT_MIN_BLOB_SIZE).0);
         opts.set_blob_file_compression(self.blob_file_compression.into());
         // To try zstd dict compression, set dict size to 4k, sample size to 100X dict
@@ -881,6 +895,7 @@ impl DefaultCfConfig {
         );
         cf_opts.set_memtable_prefix_bloom_size_ratio(bloom_filter_ratio(for_engine));
         let f = RangePropertiesCollectorFactory {
+            enable_blob_raw_size: self.titan.enable_blob_raw_size,
             prop_size_index_distance: self.prop_size_index_distance,
             prop_keys_index_distance: self.prop_keys_index_distance,
         };
@@ -1070,6 +1085,7 @@ impl WriteCfConfig {
             MvccPropertiesCollectorFactory::default(),
         );
         let f = RangePropertiesCollectorFactory {
+            enable_blob_raw_size: self.titan.enable_blob_raw_size,
             prop_size_index_distance: self.prop_size_index_distance,
             prop_keys_index_distance: self.prop_keys_index_distance,
         };
@@ -1180,6 +1196,7 @@ impl LockCfConfig {
             .set_prefix_extractor("NoopSliceTransform", NoopSliceTransform)
             .unwrap();
         let f = RangePropertiesCollectorFactory {
+            enable_blob_raw_size: self.titan.enable_blob_raw_size,
             prop_size_index_distance: self.prop_size_index_distance,
             prop_keys_index_distance: self.prop_keys_index_distance,
         };
@@ -1973,7 +1990,10 @@ impl Default for RaftDefaultCfConfig {
             max_compactions: None,
             ttl: None,
             periodic_compaction_seconds: None,
-            titan: TitanCfConfig::default(),
+            titan: TitanCfConfig {
+                enable_blob_raw_size: false,
+                ..Default::default()
+            },
             write_buffer_limit: None,
         }
     }
@@ -6516,6 +6536,37 @@ mod tests {
         assert_eq!(diff.len(), 1);
         assert_eq!(diff[0].0.as_str(), "blob_run_mode");
         assert_eq!(diff[0].1.as_str(), "kFallback");
+    }
+
+    #[test]
+    fn test_update_titan_blob_raw_size_backfill() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.rocksdb.titan.enabled = Some(true);
+        let titan = &cfg.rocksdb.defaultcf.titan;
+        assert!(titan.enable_blob_raw_size);
+        assert_eq!(
+            titan.blob_raw_size_backfill_mode,
+            BlobRawSizeBackfillMode::Manual
+        );
+        assert_eq!(titan.blob_raw_size_backfill_rate, 0);
+        let (_, controller, ..) = new_engines::<ApiV1>(cfg);
+        let update = |mode: &str, rate: &str| {
+            controller.update_without_persist(HashMap::from([
+                (
+                    "rocksdb.defaultcf.titan.blob-raw-size-backfill-mode".into(),
+                    mode.into(),
+                ),
+                (
+                    "rocksdb.defaultcf.titan.blob-raw-size-backfill-rate".into(),
+                    rate.into(),
+                ),
+            ]))
+        };
+        update("off", "0").unwrap();
+        update("manual", "5000").unwrap();
+        update("auto", "0").unwrap();
+        assert!(update("invalid", "0").is_err());
+        assert!(update("off", "-1").is_err());
     }
 
     #[test]

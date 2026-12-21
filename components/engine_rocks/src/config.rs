@@ -368,6 +368,51 @@ pub mod prepopulate_block_cache_serde {
 
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+pub enum BlobRawSizeBackfillMode {
+    Off,
+    Manual,
+    Auto,
+}
+
+impl From<BlobRawSizeBackfillMode> for ConfigValue {
+    fn from(mode: BlobRawSizeBackfillMode) -> Self {
+        let name = match mode {
+            BlobRawSizeBackfillMode::Off => "off",
+            BlobRawSizeBackfillMode::Manual => "manual",
+            BlobRawSizeBackfillMode::Auto => "auto",
+        };
+        ConfigValue::String(name.into())
+    }
+}
+
+impl TryFrom<ConfigValue> for BlobRawSizeBackfillMode {
+    type Error = String;
+
+    fn try_from(value: ConfigValue) -> Result<Self, Self::Error> {
+        if let ConfigValue::String(s) = value {
+            match s.as_str() {
+                "off" => return Ok(Self::Off),
+                "manual" => return Ok(Self::Manual),
+                "auto" => return Ok(Self::Auto),
+                _ => {}
+            }
+        }
+        Err("expected off, manual or auto".into())
+    }
+}
+
+impl From<BlobRawSizeBackfillMode> for rocksdb::BlobRawSizeBackfillMode {
+    fn from(mode: BlobRawSizeBackfillMode) -> Self {
+        match mode {
+            BlobRawSizeBackfillMode::Off => Self::Off,
+            BlobRawSizeBackfillMode::Manual => Self::Manual,
+            BlobRawSizeBackfillMode::Auto => Self::Auto,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum BlobRunMode {
     Normal,
     ReadOnly,

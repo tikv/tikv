@@ -58,32 +58,25 @@ fn get_entry_size(
     value: &[u8],
     entry_type: DBEntryType,
     raw_size: Option<u64>,
+    enable_blob_raw_size: bool,
     titan_compression_factor: f64,
     titan_max_blob_size: u64,
 ) -> std::result::Result<u64, ()> {
     match entry_type {
         DBEntryType::Put => Ok(value.len() as u64),
-        DBEntryType::BlobIndex => match TitanBlobIndex::decode(value) {
-            Ok(index) => {
-                // Titan supplies the raw length for this BlobIndex. Include it
-                // when building this SST's range properties.
-                if let Some(raw_size) = raw_size {
-                    // Unknown lengths use the encoded blob length. Titan retries
-                    // backfill on subsequent rewrites.
-                    let blob_size = if raw_size == u64::MAX {
-                        index.blob_size
-                    } else {
-                        raw_size
-                    };
-                    return Ok(blob_size.saturating_add(value.len() as u64));
+        DBEntryType::BlobIndex => {
+            let index = TitanBlobIndex::decode(value).map_err(|_| ())?;
+            let blob_size = match raw_size {
+                Some(size) => size,
+                // Recovery and skipped or failed backfills can leave the length unknown.
+                None if enable_blob_raw_size => index.blob_size,
+                None => {
+                    let estimate = (index.blob_size as f64 * titan_compression_factor) as u64;
+                    estimate.min(titan_max_blob_size).max(index.blob_size)
                 }
-                // Estimate the raw blob size using the Titan compression factor.
-                let estimation = (index.blob_size as f64 * titan_compression_factor) as u64;
-                let blob_raw_size = estimation.min(titan_max_blob_size).max(index.blob_size);
-                Ok(blob_raw_size + value.len() as u64)
-            }
-            Err(_) => Err(()),
-        },
+            };
+            Ok(blob_size.saturating_add(value.len() as u64))
+        }
         _ => Err(()),
     }
 }
@@ -332,6 +325,7 @@ pub struct RangePropertiesCollector {
     prop_keys_index_distance: u64,
     titan_compression_factor: f64,
     titan_max_blob_size: u64,
+    enable_blob_raw_size: bool,
     should_reload_titan_stats: bool,
     known_blob_sizes: u64,
     unknown_blob_sizes: u64,
@@ -348,6 +342,7 @@ impl Default for RangePropertiesCollector {
             prop_keys_index_distance: DEFAULT_PROP_KEYS_INDEX_DISTANCE,
             titan_compression_factor: 1.0,
             titan_max_blob_size: u64::MAX,
+            enable_blob_raw_size: false,
             should_reload_titan_stats: true,
             known_blob_sizes: 0,
             unknown_blob_sizes: 0,
@@ -392,7 +387,7 @@ impl TablePropertiesCollector for RangePropertiesCollector {
         _: u64,
         raw_size: Option<u64>,
     ) {
-        if self.should_reload_titan_stats {
+        if !self.enable_blob_raw_size && self.should_reload_titan_stats {
             self.titan_compression_factor =
                 f64::from_bits(TITAN_COMPRESSION_FACTOR.load(Ordering::Relaxed))
                     .clamp(1.0, TITAN_MAX_COMPACTION_FACTOR);
@@ -404,6 +399,7 @@ impl TablePropertiesCollector for RangePropertiesCollector {
             value,
             entry_type,
             raw_size,
+            self.enable_blob_raw_size,
             self.titan_compression_factor,
             self.titan_max_blob_size,
         ) {
@@ -411,7 +407,7 @@ impl TablePropertiesCollector for RangePropertiesCollector {
             Err(_) => return,
         };
         if entry_type == DBEntryType::BlobIndex {
-            if raw_size.is_some_and(|size| size != u64::MAX) {
+            if raw_size.is_some() {
                 self.known_blob_sizes += 1;
             } else {
                 self.unknown_blob_sizes += 1;
@@ -455,6 +451,7 @@ impl TablePropertiesCollector for RangePropertiesCollector {
 }
 
 pub struct RangePropertiesCollectorFactory {
+    pub enable_blob_raw_size: bool,
     pub prop_size_index_distance: u64,
     pub prop_keys_index_distance: u64,
 }
@@ -462,6 +459,7 @@ pub struct RangePropertiesCollectorFactory {
 impl Default for RangePropertiesCollectorFactory {
     fn default() -> Self {
         RangePropertiesCollectorFactory {
+            enable_blob_raw_size: false,
             prop_size_index_distance: DEFAULT_PROP_SIZE_INDEX_DISTANCE,
             prop_keys_index_distance: DEFAULT_PROP_KEYS_INDEX_DISTANCE,
         }
@@ -470,7 +468,13 @@ impl Default for RangePropertiesCollectorFactory {
 
 impl TablePropertiesCollectorFactory<RangePropertiesCollector> for RangePropertiesCollectorFactory {
     fn create_table_properties_collector(&mut self, _: u32) -> RangePropertiesCollector {
-        RangePropertiesCollector::new(self.prop_size_index_distance, self.prop_keys_index_distance)
+        RangePropertiesCollector {
+            enable_blob_raw_size: self.enable_blob_raw_size,
+            ..RangePropertiesCollector::new(
+                self.prop_size_index_distance,
+                self.prop_keys_index_distance,
+            )
+        }
     }
 }
 
@@ -712,11 +716,12 @@ mod tests {
         };
 
         // Force the old estimator to be wrong without changing process globals.
-        struct BadEstimateFactory;
+        struct BadEstimateFactory(bool);
         impl TablePropertiesCollectorFactory<RangePropertiesCollector> for BadEstimateFactory {
             fn create_table_properties_collector(&mut self, _: u32) -> RangePropertiesCollector {
                 RangePropertiesCollector {
                     prop_keys_index_distance: 1,
+                    enable_blob_raw_size: self.0,
                     titan_compression_factor: 5000.0,
                     should_reload_titan_stats: false,
                     ..Default::default()
@@ -740,6 +745,7 @@ mod tests {
             let mut titan = TitanDBOptions::new();
             titan.set_min_blob_size(32);
             titan.enable_blob_raw_size(enabled);
+            titan.set_blob_raw_size_backfill(rocksdb::BlobRawSizeBackfillMode::Auto, 0);
             titan.set_disable_background_gc(true);
             titan.set_blob_file_compression(DBCompressionType::Zstd);
             titan.set_level_merge(false);
@@ -752,7 +758,7 @@ mod tests {
             let mut cf_options = ColumnFamilyOptions::new();
             cf_options.set_disable_auto_compactions(true);
             cf_options.set_titandb_options(&titan);
-            cf_options.add_table_properties_collector_factory("range", BadEstimateFactory);
+            cf_options.add_table_properties_collector_factory("range", BadEstimateFactory(enabled));
             let db = DB::open_cf(
                 options,
                 path.path().to_str().unwrap(),
@@ -1225,13 +1231,33 @@ mod tests {
     }
 
     #[test]
-    fn test_range_properties_raw_size_observations() {
-        let mut collector = RangePropertiesCollector::default();
+    fn test_titan_recovery_without_size_hint() {
         let index = encode_blob_index(10);
-        for (i, raw_size) in [Some(0), Some(100), Some(u64::MAX), None]
-            .into_iter()
-            .enumerate()
-        {
+        for (enabled, expected) in [(true, 10), (false, 500)] {
+            let mut collector = RangePropertiesCollectorFactory {
+                enable_blob_raw_size: enabled,
+                ..Default::default()
+            }
+            .create_table_properties_collector(0);
+            collector.should_reload_titan_stats = false;
+            collector.titan_compression_factor = 50.0;
+            collector.add(b"k", &index, DBEntryType::BlobIndex, 0, 0);
+            assert_eq!(
+                collector.cur_offsets.size,
+                1 + index.len() as u64 + expected
+            );
+            assert_eq!(collector.unknown_blob_sizes, 1);
+        }
+    }
+
+    #[test]
+    fn test_range_properties_raw_size_observations() {
+        let mut collector = RangePropertiesCollector {
+            enable_blob_raw_size: true,
+            ..Default::default()
+        };
+        let index = encode_blob_index(10);
+        for (i, raw_size) in [Some(0), Some(100), None].into_iter().enumerate() {
             collector.add_with_titan_blob_raw_size(
                 &[b'a' + i as u8],
                 &index,
@@ -1241,11 +1267,13 @@ mod tests {
                 raw_size,
             );
         }
+        let overhead = 3 * (1 + index.len() as u64);
+        assert_eq!(collector.cur_offsets.size, overhead + 100 + 10);
         collector.add(b"e", b"inline", DBEntryType::Put, 0, 0);
         collector.add(b"f", b"invalid", DBEntryType::BlobIndex, 0, 0);
-        assert_eq!(collector.cur_offsets.keys, 5);
+        assert_eq!(collector.cur_offsets.keys, 4);
         assert_eq!(collector.known_blob_sizes, 2);
-        assert_eq!(collector.unknown_blob_sizes, 2);
+        assert_eq!(collector.unknown_blob_sizes, 1);
         let first = collector.finish();
         assert_eq!(collector.known_blob_sizes, 0);
         assert_eq!(collector.unknown_blob_sizes, 0);
@@ -1275,6 +1303,7 @@ mod tests {
                 &val,
                 DBEntryType::BlobIndex,
                 None,
+                false,
                 factor,
                 max_blob_size_seen,
             )

@@ -1061,10 +1061,21 @@
 
 ## Options for "Default" Column Family for `Titan`.
 [rocksdb.defaultcf.titan]
-## Record raw blob sizes in SSTs for Region size estimates.
-## Requires restart. Existing SSTs are repaired when rewritten by compaction, which
-## may read blob values. WAL and BlobIndex encodings remain compatible with old versions.
-# enable-blob-raw-size = false
+## Record known raw blob sizes in SSTs for Region size estimates. Requires restart.
+## Older RocksDB builds with assertions enabled can abort on SST checksum verification.
+# enable-blob-raw-size = true
+
+## Extra blob reads for missing sizes. Can be changed online.
+## "off" keeps known sizes and records new ones without extra reads.
+## "manual" allows reads for operator requests with both key bounds, such as
+## tikv-ctl compact -r <region-id> -b force. Backfill covers all rewritten
+## entries, including keys outside the requested Region in the same SST.
+## "auto" also allows reads during normal compaction and flush.
+# blob-raw-size-backfill-mode = "manual"
+
+## Logical backfill reads per second shared by flush and compaction in this CF.
+## Zero adds no limit. A low rate can stall writes. Can be changed online.
+# blob-raw-size-backfill-rate = 0
 
 ## The smallest value to store in blob files. Value smaller than
 ## this threshold will be inlined in base DB.

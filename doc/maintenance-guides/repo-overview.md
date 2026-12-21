@@ -198,7 +198,9 @@ Repository-wide metadata and state contracts include:
   with `enable-blob-raw-size` enabled, Titan stores known lengths in an
   optional SST meta block. TiKV uses them to build the range index. For
   missing lengths it counts encoded blob bytes until a rewrite can backfill
-  the length.
+  the length. The default policy records known sizes and limits extra blob
+  reads to operator-requested compactions with both key bounds. These reads
+  can cover whole SSTs beyond the requested key range.
 
 Cross-component rule:
 
