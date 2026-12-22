@@ -597,13 +597,16 @@ mod all {
         let records = run_async_test(suite.write_records(0, 8, 1));
         let meta_names_before = collect_meta_filenames(suite.flushed_files.path());
 
-        suite.cluster.pd_client.trigger_tso_failure();
-        suite.wait_with(|ep| {
+        let pd_client = suite.cluster.pd_client.clone();
+        suite.wait_with(move |ep| {
             let task = ep
                 .range_router
                 .get_task_handler("flush_status_tso_failure")
                 .unwrap();
             task.try_start_flush().unwrap();
+            // A periodic resolve could consume the one-shot failure if it
+            // were armed before this endpoint callback.
+            pd_client.trigger_tso_failure();
             ep.run_task(Task::Flush(task.instance_id()));
             true
         });

@@ -367,6 +367,8 @@ mod all {
     fn resolve_during_flushing() {
         let mut suite = SuiteBuilder::new_named("resolve_during_flushing")
             .cfg(|cfg| {
+                // Keep a worker free to resolve while the upload is blocked.
+                cfg.num_threads = 4;
                 cfg.min_ts_interval = ReadableDuration::days(1);
                 cfg.initial_scan_concurrency = 1;
             })
@@ -385,14 +387,50 @@ mod all {
             key.clone(),
             start_ts,
         );
-        fail::cfg("after_moving_to_flushing_files", "pause").unwrap();
-        suite.force_flush_files("resolve_during_flushing");
-        let commit_ts = suite.tso();
-        suite.just_commit_a_key(key.clone(), start_ts, commit_ts);
-        suite.run(|| Task::RegionCheckpointsOp(RegionCheckpointOperation::PrepareMinTsForResolve));
-        // Wait until the resolve done. Sadly for now we don't have good solutions :(
-        std::thread::sleep(Duration::from_secs(2));
-        fail::remove("after_moving_to_flushing_files");
+        let leader = suite.cluster.leader_of_region(1).unwrap().store_id;
+        let timeout = Duration::from_secs(10);
+        let commit_ts;
+        {
+            // Both stores flush. The follower can reach the failpoint first.
+            let (sealed_tx, sealed_rx) = sync_channel(suite.endpoints.len());
+            let gate = Arc::new(Mutex::new(()));
+            let upload = gate.clone();
+            fail::cfg_callback("after_moving_to_flushing_files", move || {
+                sealed_tx.send(()).unwrap();
+                drop(upload.lock().unwrap());
+            })
+            .unwrap();
+            defer! { fail::remove("after_moving_to_flushing_files") }
+            let _pause = gate.lock().unwrap();
+            suite.force_flush_files("resolve_during_flushing");
+            commit_ts = suite.tso();
+            for _ in &suite.endpoints {
+                sealed_rx.recv_timeout(timeout).expect("flush did not seal");
+            }
+
+            suite.just_commit_a_key(key.clone(), start_ts, commit_ts);
+            suite.run(|| {
+                Task::RegionCheckpointsOp(RegionCheckpointOperation::PrepareMinTsForResolve)
+            });
+
+            // Only the leader resolves this Region. Its new progress must
+            // arrive while the first batch is still waiting to upload.
+            let (tx, rx) = sync_channel(1);
+            suite.endpoints[&leader]
+                .scheduler()
+                .schedule(Task::Sync(
+                    Box::new(move || tx.send(()).unwrap()),
+                    Box::new(move |ep| {
+                        let ep = ep.downcast_mut::<super::TestEndpoint>().unwrap();
+                        ep.checkpoint_mgr
+                            .get_resolved_ts()
+                            .is_some_and(|ts| ts > commit_ts)
+                    }),
+                ))
+                .unwrap();
+            rx.recv_timeout(timeout)
+                .expect("resolve did not advance past the commit");
+        }
         suite.wait_for_flush();
         assert_eq!(suite.global_checkpoint(), start_ts.into_inner());
         // transfer the leader, make sure everything has been flushed.
