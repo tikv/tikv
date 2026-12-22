@@ -26,7 +26,7 @@ use yatp::{
 use super::{
     FairQueueConfig, FairQueueStats, GroupPolicy, Shared, effective_priority,
     task::{FairTaskPermit, TaskRecord},
-    task_queues::{GroupTasks, LEVEL_TIME_THRESHOLDS, PRIORITY_SLOTS},
+    task_queues::{GroupTasks, LEVEL_TIME_THRESHOLDS, LevelSelector, PRIORITY_SLOTS},
 };
 use crate::task_reschedule::MAX_TIME_SLICE;
 
@@ -486,6 +486,7 @@ pub(super) struct Scheduler {
     default_policy: Arc<GroupPolicy>,
     started_at: Instant,
     half_life_secs: u64,
+    level_selector: LevelSelector,
     // Shared access spans physical insertion -> publication or claim ->
     // physical removal. Exclusive access sees no half-finished operations.
     registry: CachePadded<RwLock<Registry>>,
@@ -534,6 +535,7 @@ impl Scheduler {
             default_policy,
             started_at: Instant::now(),
             half_life_secs: config.idle_service_lag_half_life.as_secs(),
+            level_selector: LevelSelector::new(config.mlfq_level0_percent),
             registry: CachePadded::new(RwLock::new(registry)),
             state: CachePadded::new(Mutex::new(state)),
             records: Default::default(),
@@ -891,7 +893,7 @@ impl Scheduler {
                 return None;
             }
             let q = g.queue_mut(priority);
-            let level = GroupTasks::choose_level(&q.queued);
+            let level = self.level_selector.choose(&q.queued);
             q.queued[level] -= 1;
             Some((level, g.reserve(window, precharge)))
         }) else {
@@ -926,7 +928,7 @@ impl Scheduler {
         if g.ready_priorities & (1 << p) == 0 {
             return;
         }
-        let level = GroupTasks::choose_level(&g.queue(p).queued);
+        let level = self.level_selector.choose(&g.queue(p).queued);
         let entry = r
             .groups
             .get_mut(&id)
@@ -1098,6 +1100,7 @@ mod tests {
             slice_precharge: Duration::from_micros(500),
             max_idle_service_lag: DEFAULT_MAX_IDLE_SERVICE_LAG,
             idle_service_lag_half_life: DEFAULT_IDLE_SERVICE_LAG_HALF_LIFE,
+            mlfq_level0_percent: DEFAULT_MLFQ_LEVEL0_PERCENT,
         }
     }
     fn queue_with_config(weights: &[u64], config: FairQueueConfig) -> Arc<FairQueue> {
@@ -1797,7 +1800,13 @@ mod tests {
 
     #[test]
     fn business_priority_and_mlfq_are_separate() {
-        let q = queue(&[10_000, 10_000]);
+        let q = queue_with_config(
+            &[10_000, 10_000],
+            FairQueueConfig {
+                mlfq_level0_percent: 90,
+                ..queue_config()
+            },
+        );
         q.shared.provider.group("g0").update(1, 10_000);
         q.shared.provider.group("g1").update(16, 10_000);
         q.push(task(&q, 0, 0, Some(0)).0);
@@ -1810,11 +1819,11 @@ mod tests {
             assert_eq!(group, 1);
             levels[level as usize] += 1;
         }
-        // Wide bounds test that all three probabilities are wired, without
-        // depending on a particular thread_rng stream.
-        assert!((15_000..17_000).contains(&levels[0]), "{levels:?}");
-        assert!((2_500..4_000).contains(&levels[1]), "{levels:?}");
-        assert!((400..1_200).contains(&levels[2]), "{levels:?}");
+        // Check the configured 90/8/2 split with wide bounds independent
+        // of the particular thread_rng stream.
+        assert!((17_500..18_500).contains(&levels[0]), "{levels:?}");
+        assert!((1_200..2_000).contains(&levels[1]), "{levels:?}");
+        assert!((200..600).contains(&levels[2]), "{levels:?}");
         q.drain();
     }
 

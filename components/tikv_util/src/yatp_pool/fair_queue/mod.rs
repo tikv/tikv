@@ -38,6 +38,7 @@ pub use cpu_budget::{CPU_BURST_WINDOW, DEFAULT_CPU_REFILL_INTERVAL};
 pub(super) use execution::DispatchGuard;
 use scheduler::{FairTaskCell, Scheduler, Selection};
 pub use task::{FairCancellation, FairTaskFuture, FairTaskPermit};
+pub use task_queues::DEFAULT_MLFQ_LEVEL0_PERCENT;
 use yatp::{
     queue::{PopResult, TaskCell as _, TaskQueue},
     task::future::TaskCell,
@@ -135,6 +136,9 @@ pub struct FairQueueConfig {
     /// seconds. Zero disables decay and leaves the weighted lag limit in
     /// effect.
     pub idle_service_lag_half_life: Duration,
+    /// Initial probability (1..=99 percent) of selecting MLFQ level 0
+    /// within the chosen group and business priority.
+    pub mlfq_level0_percent: u32,
 }
 
 #[derive(Debug, Default)]

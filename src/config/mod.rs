@@ -84,7 +84,7 @@ use tikv_util::{
         self,
         fair_queue::{
             CPU_BURST_WINDOW, DEFAULT_CPU_REFILL_INTERVAL, DEFAULT_IDLE_SERVICE_LAG_HALF_LIFE,
-            DEFAULT_MAX_IDLE_SERVICE_LAG,
+            DEFAULT_MAX_IDLE_SERVICE_LAG, DEFAULT_MLFQ_LEVEL0_PERCENT,
         },
     },
 };
@@ -2549,6 +2549,10 @@ pub struct UnifiedReadPoolConfig {
     /// Zero disables decay without changing the service lag limit.
     #[online_config(skip)]
     pub idle_service_lag_half_life: ReadableDuration,
+    /// Initial level-0 selection probability within a group-fair MLFQ.
+    /// Levels 1 and 2 split the remaining probability in a 4:1 ratio.
+    #[online_config(skip)]
+    pub mlfq_level0_percent: u32,
     /// Adjust worker count unless group-fair uses the shared CPU budget.
     pub auto_adjust_pool_size: bool,
     /// Maximum CPU usage percentage for the unified read pool (0.0-1.0).
@@ -2620,6 +2624,9 @@ impl UnifiedReadPoolConfig {
                     .into(),
             );
         }
+        if !(1..100).contains(&self.mlfq_level0_percent) {
+            return Err("readpool.unified.mlfq-level0-percent must be between 1 and 99".into());
+        }
         if !self.cpu_threshold.is_finite() || self.cpu_threshold < 0.0 || self.cpu_threshold > 1.0 {
             return Err("readpool.unified.cpu-threshold should be between 0.0 and 1.0".into());
         }
@@ -2647,6 +2654,7 @@ impl Default for UnifiedReadPoolConfig {
             slice_precharge: ReadableDuration::micros(500),
             max_idle_service_lag: ReadableDuration(DEFAULT_MAX_IDLE_SERVICE_LAG),
             idle_service_lag_half_life: ReadableDuration(DEFAULT_IDLE_SERVICE_LAG_HALF_LIFE),
+            mlfq_level0_percent: DEFAULT_MLFQ_LEVEL0_PERCENT,
             auto_adjust_pool_size: false,
             cpu_threshold: 0.0, // 0 means no threshold (disabled)
         }
@@ -2686,6 +2694,18 @@ mod unified_read_pool_tests {
                 toml::from_str(&format!("max-idle-service-lag = '{ms}ms'")).unwrap();
             assert_eq!(cfg.max_idle_service_lag, ReadableDuration::millis(ms));
             cfg.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_mlfq_level0_percent() {
+        let omitted: UnifiedReadPoolConfig = toml::from_str("").unwrap();
+        assert_eq!(omitted.mlfq_level0_percent, 80);
+        for (percent, valid) in [(0, false), (1, true), (90, true), (99, true), (100, false)] {
+            let cfg: UnifiedReadPoolConfig =
+                toml::from_str(&format!("mlfq-level0-percent = {percent}")).unwrap();
+            assert_eq!(cfg.mlfq_level0_percent, percent);
+            assert_eq!(cfg.validate().is_ok(), valid);
         }
     }
 
@@ -6244,6 +6264,10 @@ mod tests {
             (
                 "readpool.unified.idle-service-lag-half-life".to_owned(),
                 "5s".to_owned(),
+            ),
+            (
+                "readpool.unified.mlfq-level0-percent".to_owned(),
+                "90".to_owned(),
             ),
         ];
         for (name, value) in cases {

@@ -19,12 +19,50 @@ pub(super) const PRIORITY_SLOTS: usize = MAX_PRIORITY as usize + 1;
 pub(super) const LEVEL_TIME_THRESHOLDS: [Duration; LEVEL_NUM - 1] =
     [Duration::from_millis(5), Duration::from_millis(100)];
 
-// This policy has exactly three levels; the threshold array's length checks
-// that contract against YATP's LEVEL_NUM at compile time.
-const LEVEL_SELECTION_TOTAL: u32 = 100;
-const LEVEL0_CHANCE: u32 = 80;
-const LEVEL1_CHANCE: u32 = 16;
-const LEVEL1_CUMULATIVE_CHANCE: u32 = LEVEL0_CHANCE + LEVEL1_CHANCE;
+pub const DEFAULT_MLFQ_LEVEL0_PERCENT: u32 = 80;
+
+// Five tickets per percent keep the 4:1 split between levels 1 and 2 exact,
+// even when only one percent remains.
+const TICKETS_PER_PERCENT: u32 = 5;
+const TOTAL_TICKETS: u32 = 100 * TICKETS_PER_PERCENT;
+
+/// Initial level probabilities within one RG and business priority. Compute
+/// the cutoffs once per pool so a dispatch only needs one draw and comparisons.
+pub(super) struct LevelSelector {
+    level0_end: u32,
+    level1_end: u32,
+}
+
+impl LevelSelector {
+    pub(super) fn new(level0_percent: u32) -> Self {
+        assert!((1..100).contains(&level0_percent));
+        let level0_end = level0_percent * TICKETS_PER_PERCENT;
+        Self {
+            level0_end,
+            level1_end: level0_end + (100 - level0_percent) * 4,
+        }
+    }
+
+    pub(super) fn choose(&self, queued: &[usize; LEVEL_NUM]) -> usize {
+        if queued[1] == 0 && queued[2] == 0 {
+            debug_assert!(queued[0] > 0);
+            return 0;
+        }
+        let first = self.level_for_roll(rand::thread_rng().gen_range(0..TOTAL_TICKETS));
+        TaskQueues::choose_from(first, queued).unwrap()
+    }
+
+    fn level_for_roll(&self, roll: u32) -> usize {
+        debug_assert!(roll < TOTAL_TICKETS);
+        if roll < self.level0_end {
+            0
+        } else if roll < self.level1_end {
+            1
+        } else {
+            2
+        }
+    }
+}
 
 /// Physical queues and exact cancellation positions belong to one RG. The
 /// scheduler only needs per-level counts to issue a dequeue claim.
@@ -87,19 +125,6 @@ impl GroupTasks {
             .sequence
             .iter()
             .sum()
-    }
-
-    /// Picks an initial level with probabilities 80%, 16%, and 4%, then
-    /// searches subsequent levels cyclically when the selected level is
-    /// empty. These probabilities do not specify CPU shares or a wait bound.
-    pub(super) fn choose_level(queued: &[usize; LEVEL_NUM]) -> usize {
-        if queued[1] == 0 && queued[2] == 0 {
-            debug_assert!(queued[0] > 0);
-            return 0;
-        }
-        let first =
-            TaskQueues::level_for_roll(rand::thread_rng().gen_range(0..LEVEL_SELECTION_TOTAL));
-        TaskQueues::choose_from(first, queued).unwrap()
     }
 }
 
@@ -165,17 +190,6 @@ impl TaskQueues {
         std::mem::take(&mut self.levels)
             .into_iter()
             .flat_map(BTreeMap::into_values)
-    }
-
-    fn level_for_roll(roll: u32) -> usize {
-        debug_assert!(roll < LEVEL_SELECTION_TOTAL);
-        if roll < LEVEL0_CHANCE {
-            0
-        } else if roll < LEVEL1_CUMULATIVE_CHANCE {
-            1
-        } else {
-            LEVEL_NUM - 1
-        }
     }
 }
 
@@ -269,15 +283,25 @@ mod tests {
     }
 
     #[test]
-    fn selection_probabilities_are_80_16_4() {
-        let mut counts = [0; LEVEL_NUM];
-        for roll in 0..LEVEL_SELECTION_TOTAL {
-            counts[TaskQueues::level_for_roll(roll)] += 1;
+    fn selection_probabilities_and_cyclic_fallback() {
+        fn counts(percent: u32, queued: [usize; LEVEL_NUM]) -> [u32; LEVEL_NUM] {
+            let selector = LevelSelector::new(percent);
+            let mut counts = [0; LEVEL_NUM];
+            for roll in 0..TOTAL_TICKETS {
+                let first = selector.level_for_roll(roll);
+                counts[TaskQueues::choose_from(first, &queued).unwrap()] += 1;
+            }
+            counts
         }
-        assert_eq!(counts, [80, 16, 4]);
-        for (roll, level) in [(0, 0), (79, 0), (80, 1), (95, 1), (96, 2), (99, 2)] {
-            assert_eq!(TaskQueues::level_for_roll(roll), level);
-        }
+        let all = [1, 1, 1];
+        assert_eq!(counts(DEFAULT_MLFQ_LEVEL0_PERCENT, all), [400, 80, 20]);
+        assert_eq!(counts(1, all), [5, 396, 99]);
+        assert_eq!(counts(90, all), [450, 40, 10]);
+        assert_eq!(counts(95, all), [475, 20, 5]);
+        assert_eq!(counts(99, all), [495, 4, 1]);
+        assert_eq!(counts(90, [1, 0, 1]), [450, 0, 50]);
+        assert_eq!(counts(90, [1, 1, 0]), [460, 40, 0]);
+        assert_eq!(counts(90, [0, 1, 1]), [0, 490, 10]);
     }
 
     #[test]

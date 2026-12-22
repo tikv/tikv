@@ -337,9 +337,15 @@ Group-fair read admission and accounting:
 - The internal scheduler task ID identifies one live task for lookup and
   cancellation. The reusable MLFQ history task ID tracks accumulated task time
   across priorities of the same group.
-- CPU ratio, per-RG base capacity, precharge, lag and half-life are startup
-  settings. Global capacity follows configured workers times tasks per worker, and
-  online changes update the queue shared by existing handles.
+- After selecting a group and business priority, group-fair draws the first
+  MLFQ level using `readpool.unified.mlfq-level0-percent` (1–99, default 80).
+  Levels 1 and 2 split the rest 4:1. Empty levels are skipped cyclically.
+  Raising this value favors new and short tasks at the expense of longer
+  tasks when levels compete. It changes neither group rank nor the 5 ms
+  and 100 ms demotion thresholds. Inline repolls do not draw a new level.
+- CPU ratio, per-RG base capacity, precharge, lag, half-life and MLFQ selection
+  are startup settings. Global capacity follows configured workers times tasks
+  per worker, and online changes update the queue shared by existing handles.
 - `has_ready_task` reads only the atomic queued-nonempty hint. It may request
   preemption even when the CPU budget or dispatch slots are exhausted. Publish
   the hint under the scheduler lock after queue changes, without exposing the
