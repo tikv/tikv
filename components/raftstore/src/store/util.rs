@@ -659,16 +659,16 @@ impl Lease {
             _ => 0,
         };
         let remote = RemoteLease {
-            ptp_grant: self.ptp_grant.clone(),
-            expired_time: Arc::new(AtomicU64::new(expired_time)),
-            renewing: Arc::new(AtomicBool::new(false)),
+            state: Arc::new(RemoteLeaseState {
+                expired_time: AtomicU64::new(expired_time),
+                renewing: AtomicBool::new(false),
+                ptp_grant: self.ptp_grant.clone(),
+            }),
             term,
             advance_renew_lease: self.advance_renew_lease,
         };
-        // Clone the remote.
-        let remote_clone = remote.clone();
-        self.remote = Some(remote);
-        Some(remote_clone)
+        self.remote = Some(remote.clone());
+        Some(remote)
     }
 
     /// Check if the lease will be expired in near future, if so return a
@@ -700,16 +700,19 @@ impl fmt::Debug for Lease {
     }
 }
 
-/// A remote lease, it can only be derived by `Lease`. It will be sent
-/// to the local read thread, so name it remote. If Lease expires, the remote
-/// must expire too.
+/// A lease shared by the peer and its local readers. Expiring the peer's
+/// lease invalidates all clones of the remote lease.
 #[derive(Clone)]
 pub struct RemoteLease {
-    ptp_grant: Option<PtpGrant>,
-    expired_time: Arc<AtomicU64>,
-    renewing: Arc<AtomicBool>,
+    state: Arc<RemoteLeaseState>,
     advance_renew_lease: Duration,
     term: u64,
+}
+
+struct RemoteLeaseState {
+    expired_time: AtomicU64,
+    renewing: AtomicBool,
+    ptp_grant: Option<PtpGrant>,
 }
 
 pub(super) enum LeaseReadError {
@@ -719,17 +722,19 @@ pub(super) enum LeaseReadError {
 
 impl RemoteLease {
     pub(super) fn ptp_fenced(&self) -> bool {
-        self.ptp_grant
+        self.state
+            .ptp_grant
             .as_ref()
             .is_some_and(PtpGrant::is_lease_fenced)
     }
 
     pub(super) fn read_rejection(&self, ts: Option<Timespec>) -> Option<LeaseReadError> {
-        let expired_time = self.expired_time.load(AtomicOrdering::Acquire);
+        let expired_time = self.state.expired_time.load(AtomicOrdering::Acquire);
         let ts = ts.unwrap_or_else(monotonic_raw_now);
         // The peer clears expired_time on the first fenced read. The grant
         // still identifies why subsequent reads must fall back to ReadIndex.
         if self
+            .state
             .ptp_grant
             .as_ref()
             .is_some_and(|g| !g.allows_read_at(ts))
@@ -751,18 +756,21 @@ impl RemoteLease {
     }
 
     fn renew(&self, bound: Timespec) {
-        self.expired_time
+        self.state
+            .expired_time
             .store(timespec_to_u64(bound), AtomicOrdering::Release);
-        self.renewing.store(false, AtomicOrdering::Release);
+        self.state.renewing.store(false, AtomicOrdering::Release);
     }
 
     pub fn need_renew(&self, ts: Timespec) -> bool {
-        self.inspect(Some(ts + self.advance_renew_lease)) == LeaseState::Expired
-            && !self.renewing.swap(true, AtomicOrdering::Relaxed)
+        // LocalReader has already rechecked the PTP grant for this read.
+        let expired_time = self.state.expired_time.load(AtomicOrdering::Acquire);
+        ts + self.advance_renew_lease >= u64_to_timespec(expired_time)
+            && !self.state.renewing.swap(true, AtomicOrdering::Relaxed)
     }
 
     fn expire(&self) {
-        self.expired_time.store(0, AtomicOrdering::Release);
+        self.state.expired_time.store(0, AtomicOrdering::Release);
     }
 
     pub fn term(&self) -> u64 {
@@ -772,11 +780,9 @@ impl RemoteLease {
 
 impl fmt::Debug for RemoteLease {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let expired_time = self.state.expired_time.load(AtomicOrdering::Relaxed);
         fmt.debug_struct("RemoteLease")
-            .field(
-                "expired_time",
-                &u64_to_timespec(self.expired_time.load(AtomicOrdering::Relaxed)),
-            )
+            .field("expired_time", &u64_to_timespec(expired_time))
             .field("term", &self.term)
             .finish()
     }
