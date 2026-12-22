@@ -331,7 +331,7 @@ where
         tracing_active_tree::frame!("on_fatal_error_of_task"; f; %err, %task)
     }
 
-    fn on_fatal_error(&self, select: TaskSelector, err: &Error) {
+    fn on_fatal_error(&mut self, select: TaskSelector, err: &Error) {
         err.report_fatal();
         let tasks = self.range_router.select_task(select.reference());
         warn!("fatal error reporting"; "selector" => ?select, "selected" => ?tasks, "err" => %err);
@@ -607,7 +607,7 @@ where
         }; from_idx, to_idx, region, current_term = term));
     }
 
-    pub fn handle_watch_task(&self, op: TaskOp) {
+    pub fn handle_watch_task(&mut self, op: TaskOp) {
         match op {
             TaskOp::AddTask(task) => {
                 self.on_register(task);
@@ -804,7 +804,7 @@ where
         ReadableDuration::hours(CHECKPOINT_SAFEPOINT_TTL_IF_ERROR).0
     }
 
-    pub fn on_pause(&self, task: &str) {
+    pub fn on_pause(&mut self, task: &str) {
         self.unload_task(task);
 
         metrics::update_task_status(TaskStatus::Paused, task);
@@ -830,7 +830,7 @@ where
         }
     }
 
-    pub fn on_unregister(&self, task_name: &str) -> Option<StreamBackupTaskInfo> {
+    pub fn on_unregister(&mut self, task_name: &str) -> Option<StreamBackupTaskInfo> {
         let info = self.unload_task(task_name);
         self.clean_pause_guard_id_for_task(task_name);
         self.pool.block_on(remove_flush_safe_point(
@@ -856,13 +856,18 @@ where
 
     /// unload a task from memory: this would stop observe the changes required
     /// by the task temporarily.
-    fn unload_task(&self, task: &str) -> Option<StreamBackupTaskInfo> {
+    fn unload_task(&mut self, task: &str) -> Option<StreamBackupTaskInfo> {
         self.observer.ranges.wl().clear();
         // Remove the ranges first so begin_observe cannot add a pending
         // subscription for this task after clear has passed its region.
         let info = self.range_router.unregister_task(task);
         // Only one task can be active at a time.
         self.subs.clear();
+        // Periodic resolves may cover files discarded with this task. Keep
+        // only the checkpoints already published by a completed flush.
+        drop(self.checkpoint_mgr.freeze());
+        // A waiter added while retrying a fatal pause has no flush in flight.
+        self.flush_done_subscribers.remove(task);
         info
     }
 
@@ -1016,7 +1021,8 @@ where
                     )))),
                 };
                 handler.set_flushing_status(false);
-                self.notify_flush_done(handler.instance_id(), result);
+                let waiter = self.take_flush_waiter(&handler.instance_id(), &result.task);
+                self.notify_flush_done(waiter, result);
                 return;
             }
         };
@@ -1038,7 +1044,8 @@ where
         flush_ts: TimeStamp,
     ) {
         let Some(handler) = self.range_router.handler_if_registered(&instance_id) else {
-            // The task was unloaded while resolving, so no completion will follow.
+            // Registration can replace a handler without an intervening unload.
+            // No completion will follow for the old instance.
             self.flush_done_subscribers
                 .retain(|_, (waiting, _)| *waiting != instance_id);
             return;
@@ -1228,6 +1235,9 @@ where
         result: FlushResult,
         checkpoints: Option<RegionCheckpoints>,
     ) {
+        // A fatal error may unload the task below. Preserve the result for
+        // the waiter of the flush that actually completed.
+        let waiter = self.take_flush_waiter(&instance_id, &result.task);
         if let Some(handler) = self.range_router.handler_if_registered(&instance_id) {
             if let Some(checkpoints) = checkpoints {
                 self.checkpoint_mgr.flush_and_notify(checkpoints);
@@ -1237,23 +1247,29 @@ where
                     // Keep admission closed even if reporting the fatal error
                     // fails and the endpoint must retry pausing the task.
                     self.on_fatal_error(TaskSelector::ByName(result.task.clone()), error);
-                    return self.notify_flush_done(instance_id, result);
+                    return self.notify_flush_done(waiter, result);
                 }
             }
             // Keep admission closed until this batch has been published.
             handler.set_flushing_status(false);
         }
-        self.notify_flush_done(instance_id, result);
+        self.notify_flush_done(waiter, result);
     }
 
-    fn notify_flush_done(&mut self, instance_id: TaskInstanceId, result: FlushResult) {
-        let Some((waiting, _)) = self.flush_done_subscribers.get(&result.task) else {
-            return;
-        };
-        if *waiting != instance_id {
-            return;
+    fn take_flush_waiter(
+        &mut self,
+        instance_id: &TaskInstanceId,
+        task: &str,
+    ) -> Option<Sender<FlushResult>> {
+        let (waiting, _) = self.flush_done_subscribers.get(task)?;
+        if waiting != instance_id {
+            return None;
         }
-        let (_, sender) = self.flush_done_subscribers.remove(&result.task).unwrap();
+        self.flush_done_subscribers.remove(task).map(|(_, tx)| tx)
+    }
+
+    fn notify_flush_done(&mut self, waiter: Option<Sender<FlushResult>>, result: FlushResult) {
+        let Some(sender) = waiter else { return };
         // Notify the waiter after subscribers have been offered the checkpoint.
         self.checkpoint_mgr.sync_with_subs_mgr(move |_| {
             if let Err(err) = sender.try_send(result) {
@@ -1280,9 +1296,19 @@ where
     pub fn handle_region_checkpoints_op(&mut self, op: RegionCheckpointOperation) {
         match op {
             RegionCheckpointOperation::Resolved {
+                instance_id,
                 checkpoints,
                 start_time,
             } => {
+                // A periodic resolve can arrive after unload, even after a
+                // task with the same name has resumed.
+                if self
+                    .range_router
+                    .handler_if_registered(&instance_id)
+                    .is_none()
+                {
+                    return;
+                }
                 self.checkpoint_mgr.resolve_regions(checkpoints);
                 metrics::MIN_TS_RESOLVE_DURATION.observe(start_time.saturating_elapsed_secs());
             }
@@ -1359,6 +1385,15 @@ where
             }
             #[allow(clippy::blocks_in_conditions)]
             RegionCheckpointOperation::Resolve { min_ts, start_time } => {
+                // Periodic resolves cover the single active task.
+                let Some(handler) = self
+                    .range_router
+                    .select_task_handler(TaskSelectorRef::All)
+                    .next()
+                else {
+                    return;
+                };
+                let instance_id = handler.instance_id();
                 let sched = self.scheduler.clone();
                 try_send!(
                     self.scheduler,
@@ -1366,6 +1401,7 @@ where
                         callback: Box::new(move |mut resolved| {
                             let t =
                                 Task::RegionCheckpointsOp(RegionCheckpointOperation::Resolved {
+                                    instance_id,
                                     checkpoints: resolved.take_resolve_result(),
                                     start_time,
                                 });
@@ -1453,6 +1489,7 @@ pub enum RegionCheckpointOperation {
         start_time: Instant,
     },
     Resolved {
+        instance_id: TaskInstanceId,
         checkpoints: Vec<ResolveResult>,
         start_time: Instant,
     },

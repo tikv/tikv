@@ -12,7 +12,7 @@ mod all {
     use core::panic;
     use std::{
         sync::{
-            Arc, Mutex,
+            Arc, Mutex, Weak,
             atomic::{AtomicBool, Ordering},
             mpsc::sync_channel,
         },
@@ -27,7 +27,7 @@ mod all {
             keys::{KeyValue, MetaKey},
             store::{Keys, MetaStore},
         },
-        router::TaskSelector,
+        router::{StreamTaskHandler, TaskSelector},
     };
     use encryption::{FileConfig, MasterKeyConfig};
     use futures::executor::block_on;
@@ -39,6 +39,7 @@ mod all {
         config::{ReadableDuration, ReadableSize},
         defer,
         thread_name_prefix::BACKUP_STREAM_THREAD,
+        time::Instant,
     };
     use txn_types::{Key, TimeStamp};
     use walkdir::WalkDir;
@@ -513,15 +514,33 @@ mod all {
         );
     }
 
+    fn task_handler(suite: &Suite, task: &'static str) -> Arc<StreamTaskHandler> {
+        let (tx, rx) = sync_channel(1);
+        suite.wait_with_router(move |router| {
+            tx.send(router.get_task_handler(task).unwrap()).unwrap();
+            true
+        });
+        rx.recv().unwrap()
+    }
+
     #[test]
-    fn pause_during_checkpoint_lookup() {
-        let task = "pause_during_checkpoint_lookup";
+    fn pause_and_resume() {
+        let task = "pause_and_resume";
         // The endpoint gets half the threads. The checkpoint failpoint blocks
         // one worker, so the pause watcher needs a second worker.
         let mut suite = SuiteBuilder::new_named(task)
             .nodes(1)
-            .cfg(|cfg| cfg.num_threads = 4)
+            .cfg(|cfg| {
+                cfg.num_threads = 4;
+                // Drive resolves explicitly so we can replay one after resume.
+                cfg.min_ts_interval = ReadableDuration::minutes(5);
+            })
             .build();
+        pause_during_checkpoint_lookup(&mut suite, task);
+        pause_during_flush_retry(&mut suite, task);
+    }
+
+    fn pause_during_checkpoint_lookup(suite: &mut Suite, task: &'static str) {
         let keys = run_async_test(suite.write_records(0, 8, 1));
         let cli = suite.get_meta_cli();
         let timeout = Duration::from_secs(10);
@@ -564,18 +583,95 @@ mod all {
         suite.check_for_write_records(suite.flushed_files.path(), keys.iter().map(Vec::as_slice));
     }
 
-    #[test]
-    fn failed_to_get_task_when_pausing() {
-        let suite = SuiteBuilder::new_named("resume_error").nodes(1).build();
-        suite.must_register_task(1, "resume_error");
-        let mcli = suite.get_meta_cli();
-        run_async_test(mcli.pause("resume_error")).unwrap();
+    fn pause_during_flush_retry(suite: &mut Suite, task: &'static str) {
+        let published = suite.global_checkpoint();
+        assert!(published > 0);
+        run_async_test(suite.write_records(8, 2, 1));
+        fail::cfg("log_backup_lost_metadata_ack", "31*return->off").unwrap();
+        defer! { fail::remove("log_backup_lost_metadata_ack") }
+        fail::cfg("log-backup-upload-error", "1*return->off").unwrap();
+        defer! { fail::remove("log-backup-upload-error") }
+
+        let force_flush = |suite: &Suite| {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            suite.run(|| Task::ForceFlush(TaskSelector::ByName(task.into()), tx.clone()));
+            rx
+        };
+        let fail_flush = |suite: &Suite| {
+            let mut rx = force_flush(suite);
+            let result = run_async_test(async {
+                tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            });
+            assert!(result.error.is_some());
+        };
+        fail_flush(suite);
+        // These writes are outside the retained batch.
+        let unflushed = run_async_test(suite.write_records(10, 2, 1));
+        // Deliver the same resolve on either side of pause/resume to exercise
+        // both the accumulated progress and an old callback still in flight.
+        let old = task_handler(suite, task);
+        let (tx, rx) = sync_channel(1);
+        suite.run(|| {
+            let tx = tx.clone();
+            Task::ModifyObserve(backup_stream::ObserveOp::ResolveRegions {
+                min_ts: suite.tso(),
+                callback: Box::new(move |mut res| tx.send(res.take_resolve_result()).unwrap()),
+            })
+        });
+        let checkpoints = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let resolved = || {
+            Task::RegionCheckpointsOp(RegionCheckpointOperation::Resolved {
+                instance_id: old.instance_id(),
+                checkpoints: checkpoints.clone(),
+                start_time: Instant::now(),
+            })
+        };
+        suite.run(resolved);
+        assert!(suite.wait_with_timeout(
+            move |ep| {
+                ep.checkpoint_mgr
+                    .get_resolved_ts()
+                    .is_some_and(|ts| ts.into_inner() > published)
+            },
+            Duration::from_secs(5),
+        ));
+
+        // The 31st failure triggers a fatal pause. Reporting fails once,
+        // leaving admission closed until the scheduled retry unloads the task.
+        for _ in 0..30 {
+            fail_flush(suite);
+        }
+        assert!(old.is_flushing());
+        let mut rx = force_flush(suite);
         suite.sync();
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        let timeout = Duration::from_secs(15);
+        assert!(suite.wait_with_router_timeout(move |router| !router.has_task(task), timeout));
+        assert!(rx.is_closed());
+
+        // Resume must retry the failed lookup and ignore the old resolve.
         fail::cfg("failed_to_get_task", "1*return").unwrap();
-        run_async_test(mcli.resume("resume_error")).unwrap();
-        suite.sync();
-        // Make sure our suite doesn't panic.
-        suite.sync();
+        defer! { fail::remove("failed_to_get_task") }
+        run_async_test(suite.get_meta_cli().resume(task)).unwrap();
+        assert!(suite.wait_with_router_timeout(move |router| router.has_task(task), timeout));
+        suite.run(resolved);
+        assert!(suite.wait_with_timeout(
+            |ep| ep.checkpoint_mgr.get_resolved_ts().is_none(),
+            Duration::from_secs(5),
+        ));
+        assert_eq!(suite.global_checkpoint(), published);
+        drop(old);
+        run_async_test(suite.force_flush_files_and_wait(task));
+        suite.check_for_write_records(
+            suite.flushed_files.path(),
+            unflushed.iter().map(Vec::as_slice),
+        );
     }
 
     #[test]
@@ -814,6 +910,13 @@ mod all {
         );
     }
 
+    // Unload releases the waiter before an in-flight upload finishes. The
+    // upload drops its handler after scheduling cleanup and completion.
+    fn wait_for_old_flush(suite: &Suite, old: Weak<StreamTaskHandler>) {
+        assert!(suite.wait_with_timeout(move |_| old.strong_count() == 0, Duration::from_secs(30)));
+        suite.sync();
+    }
+
     #[test]
     fn unregister_during_flush_cleans_flush_safe_point() {
         let mut suite = SuiteBuilder::new_named("unregister_during_flush")
@@ -838,9 +941,8 @@ mod all {
         suite.sync();
         run_async_test(suite.write_records(0, 1, 1));
 
-        let (flush_tx, mut flush_rx) = tokio::sync::mpsc::channel(1);
-        suite.run(|| Task::ForceFlush(TaskSelector::ByName(task.to_owned()), flush_tx.clone()));
-        drop(flush_tx);
+        let old = Arc::downgrade(&task_handler(&suite, task));
+        suite.force_flush_files(task);
         paused_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("flush should reach the safe point update");
@@ -849,14 +951,7 @@ mod all {
         suite.wait_with_router(|router| !router.has_task(task));
 
         resume_tx.send(()).unwrap();
-        run_async_test(async {
-            while let Some(result) = tokio::time::timeout(Duration::from_secs(30), flush_rx.recv())
-                .await
-                .expect("flush should finish after releasing failpoint")
-            {
-                assert!(result.error.is_none(), "{:?}", result.error);
-            }
-        });
+        wait_for_old_flush(&suite, old);
 
         let safepoints = suite.cluster.pd_client.gc_safepoints.rl();
         assert!(
@@ -903,9 +998,8 @@ mod all {
         suite.sync();
         run_async_test(suite.write_records(0, 1, 1));
 
-        let (flush_tx, mut flush_rx) = tokio::sync::mpsc::channel(1);
-        suite.run(|| Task::ForceFlush(TaskSelector::ByName(task.to_owned()), flush_tx.clone()));
-        drop(flush_tx);
+        let old = Arc::downgrade(&task_handler(&suite, task));
+        suite.force_flush_files(task);
         update_paused_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("flush should reach the safe point update");
@@ -921,15 +1015,7 @@ mod all {
         suite.must_register_task(1, task);
         let checkpoint_before_completion = suite.global_checkpoint();
         cleanup_resume_tx.send(()).unwrap();
-        run_async_test(async {
-            while let Some(result) = tokio::time::timeout(Duration::from_secs(30), flush_rx.recv())
-                .await
-                .expect("flush should finish after releasing failpoint")
-            {
-                assert!(result.error.is_none(), "{:?}", result.error);
-            }
-        });
-        suite.sync();
+        wait_for_old_flush(&suite, old);
 
         // The old flush must not publish its checkpoints for the replacement task.
         assert_eq!(suite.global_checkpoint(), checkpoint_before_completion);
