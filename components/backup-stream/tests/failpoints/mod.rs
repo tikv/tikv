@@ -577,6 +577,12 @@ mod all {
             })
         });
         rx.recv_timeout(timeout).unwrap();
+        // An earlier resume retry must not restart a task paused again since.
+        suite.wait_with(move |ep| {
+            ep.on_resume(task.to_owned());
+            true
+        });
+        assert!(suite.wait_with_router_timeout(move |router| !router.has_task(task), timeout));
         run_async_test(cli.resume(task)).unwrap();
         assert!(suite.wait_with_router_timeout(move |router| router.has_task(task), timeout));
         run_async_test(suite.force_flush_files_and_wait(task));
@@ -639,6 +645,18 @@ mod all {
             Duration::from_secs(5),
         ));
 
+        // Deliver a delayed resume and a replayed AddTask while this handler
+        // owns both a retained batch and newer unflushed writes.
+        let definition = run_async_test(suite.get_meta_cli().get_task(task))
+            .unwrap()
+            .unwrap();
+        suite.wait_with(move |ep| {
+            ep.on_resume(task.to_owned());
+            ep.on_register(definition.clone());
+            true
+        });
+        assert!(Arc::ptr_eq(&old, &task_handler(suite, task)));
+
         // The 31st failure triggers a fatal pause. Reporting fails once,
         // leaving admission closed until the scheduled retry unloads the task.
         for _ in 0..30 {
@@ -647,25 +665,32 @@ mod all {
         assert!(old.is_flushing());
         let mut rx = force_flush(suite);
         suite.sync();
-        assert!(matches!(
-            rx.try_recv(),
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-        ));
+        // No flush can complete while the pause report is pending.
+        let error = rx.try_recv().unwrap().error.unwrap();
+        assert!(error.to_string().contains("waiting to be paused"));
+        assert!(rx.is_closed());
         let timeout = Duration::from_secs(15);
         assert!(suite.wait_with_router_timeout(move |router| !router.has_task(task), timeout));
-        assert!(rx.is_closed());
 
         // Resume must retry the failed lookup and ignore the old resolve.
         fail::cfg("failed_to_get_task", "1*return").unwrap();
         defer! { fail::remove("failed_to_get_task") }
         run_async_test(suite.get_meta_cli().resume(task)).unwrap();
         assert!(suite.wait_with_router_timeout(move |router| router.has_task(task), timeout));
+        // A retry from the old instance must not pause the resumed task.
+        suite.run(|| {
+            Task::FatalError(
+                old.instance_id(),
+                Box::new(Error::Other(box_err!("stale retry"))),
+            )
+        });
         suite.run(resolved);
         assert!(suite.wait_with_timeout(
             |ep| ep.checkpoint_mgr.get_resolved_ts().is_none(),
             Duration::from_secs(5),
         ));
         assert_eq!(suite.global_checkpoint(), published);
+        assert!(!run_async_test(suite.get_meta_cli().check_task_paused(task)).unwrap());
         drop(old);
         run_async_test(suite.force_flush_files_and_wait(task));
         suite.check_for_write_records(
@@ -687,9 +712,20 @@ mod all {
         let (victim, endpoint) = suite.endpoints.iter().next().unwrap();
         endpoint
             .scheduler()
-            .schedule(Task::FatalError(
-                TaskSelector::ByName("test_fatal_error".to_owned()),
-                Box::new(Error::Other(box_err!("everything is alright"))),
+            .schedule(Task::Sync(
+                Box::new(|| ()),
+                Box::new(|ep| {
+                    let ep = ep.downcast_mut::<super::TestEndpoint>().unwrap();
+                    let handler = ep
+                        .range_router
+                        .get_task_handler("test_fatal_error")
+                        .unwrap();
+                    ep.run_task(Task::FatalError(
+                        handler.instance_id(),
+                        Box::new(Error::Other(box_err!("everything is alright"))),
+                    ));
+                    true
+                }),
             ))
             .unwrap();
         suite.sync();

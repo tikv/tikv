@@ -137,6 +137,9 @@ pub struct Endpoint<S, R, E: KvEngine, PDC> {
     pub abort_last_storage_save: Option<AbortHandle>,
     pub initial_scan_semaphore: Arc<Semaphore>,
     flush_done_subscribers: HashMap<String, (TaskInstanceId, Sender<FlushResult>)>,
+    /// A fatal flush keeps admission closed while pause reporting is retried.
+    /// Unlike an in-flight flush, it has no future completion to wait for.
+    pending_flush_pause: Option<TaskInstanceId>,
     /// Tracks the last issued `flush_ts` to guarantee monotonicity across
     last_flush_ts: u64,
 }
@@ -245,6 +248,7 @@ where
             checkpoint_mgr,
             abort_last_storage_save: None,
             flush_done_subscribers: Default::default(),
+            pending_flush_pause: None,
             last_flush_ts: 0,
         };
         ep.pool.spawn(root!(ep.min_ts_worker()));
@@ -263,7 +267,12 @@ where
         self.meta_client.clone()
     }
 
-    fn on_fatal_error_of_task(&self, task: &str, err: &Error) -> future![bool] {
+    fn on_fatal_error_of_task(
+        &self,
+        task: &str,
+        instance_id: Option<TaskInstanceId>,
+        err: &Error,
+    ) -> future![bool] {
         metrics::update_task_status(TaskStatus::Error, task);
         error!(?err; "Task encounters fatal error, will pause this task."; "task" => %task,);
 
@@ -313,14 +322,18 @@ where
 
             if let Err(err_report) = res {
                 err_report.report(format_args!("failed to upload error {}", err_report));
-                let name = t.to_owned();
+                // Registration can fail before a handler exists. A future
+                // registration under the same name must not inherit this error.
+                let Some(instance_id) = instance_id else {
+                    return false;
+                };
                 // Let's retry reporting after 5s.
                 tokio::task::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     try_send!(
                         sched,
                         Task::FatalError(
-                            TaskSelector::ByName(name),
+                            instance_id,
                             Box::new(annotate!(err_report, "origin error: {}", msg))
                         )
                     );
@@ -331,17 +344,15 @@ where
         tracing_active_tree::frame!("on_fatal_error_of_task"; f; %err, %task)
     }
 
-    fn on_fatal_error(&mut self, select: TaskSelector, err: &Error) {
+    fn on_fatal_error(&mut self, handler: &Arc<StreamTaskHandler>, err: &Error) {
         err.report_fatal();
-        let tasks = self.range_router.select_task(select.reference());
-        warn!("fatal error reporting"; "selector" => ?select, "selected" => ?tasks, "err" => %err);
-        for task in tasks {
-            if self.pool.block_on(self.on_fatal_error_of_task(&task, err)) {
-                // It is necessary to notify all other stores before pausing the task locally.
-                // Or once uploading error failed, we cannot upload it because the task cannot
-                // be found.
-                self.unload_task(&task);
-            }
+        let task = &handler.task.info.name;
+        // Keep the instance registered until the pause is visible to other stores.
+        if self
+            .pool
+            .block_on(self.on_fatal_error_of_task(task, Some(handler.instance_id()), err))
+        {
+            self.unload_task(task);
         }
     }
 
@@ -546,7 +557,6 @@ where
         let mut sw = StopWatch::by_now();
 
         let router = self.range_router.clone();
-        let sched = self.scheduler.clone();
         let subs = self.subs.clone();
         let region_op = self.region_operator.clone();
         let region = batch.region_id;
@@ -593,7 +603,7 @@ where
                 fail::fail_point!("log_backup_batch_delay", |val| val.and_then( |x| x.parse::<u64>().ok()).unwrap_or(0));
                 0
             })())).await;
-            utils::handle_on_event_result(&sched, router.on_events(kvs).await);
+            router.on_events(kvs).await;
             metrics::HEAP_MEMORY
                 .sub(total_size as _);
             let time_cost = sw.lap().as_secs_f64();
@@ -717,8 +727,20 @@ where
     }
 
     // register task ranges
-    pub fn on_register(&self, task: StreamTask) {
+    pub fn on_register(&mut self, task: StreamTask) {
         let name = task.info.name.clone();
+        if self.range_router.has_task(&name) {
+            // A metadata put can replay an AddTask or replace its definition.
+            // A replacement must discard the old subscriptions and progress.
+            if self
+                .range_router
+                .get_task_handler(&name)
+                .is_ok_and(|h| h.task.info == task.info)
+            {
+                return;
+            }
+            self.unload_task(&name);
+        }
         let start_ts = task.info.start_ts;
         self.register_stream_task(task);
 
@@ -774,7 +796,7 @@ where
                 Ok(())
             };
             if let Err(e) = run.await {
-                self.on_fatal_error_of_task(&task_name_clone, &Box::new(e))
+                self.on_fatal_error_of_task(&task_name_clone, None, &e)
                     .await;
             }
         });
@@ -811,8 +833,15 @@ where
     }
 
     pub fn on_resume(&self, task_name: String) {
+        // A delayed retry can arrive after another resume has already loaded
+        // the task. Replacing that handler would discard its unflushed files.
+        if self.range_router.has_task(&task_name) {
+            return;
+        }
         let task = self.pool.block_on(self.meta_client.get_task(&task_name));
         match task {
+            // A newer pause can also precede the retry.
+            Ok(Some(task)) if task.is_paused => (),
             Ok(Some(stream_task)) => self.register_stream_task(stream_task),
             Ok(None) => {
                 info!("backup stream task not existed"; "task" => %task_name);
@@ -857,6 +886,11 @@ where
     /// unload a task from memory: this would stop observe the changes required
     /// by the task temporarily.
     fn unload_task(&mut self, task: &str) -> Option<StreamBackupTaskInfo> {
+        // A delayed pause or removal for another task must not clear the
+        // current task's subscriptions, pending progress or fatal flush state.
+        if !self.range_router.has_task(task) {
+            return None;
+        }
         self.observer.ranges.wl().clear();
         // Remove the ranges first so begin_observe cannot add a pending
         // subscription for this task after clear has passed its region.
@@ -866,8 +900,8 @@ where
         // Periodic resolves may cover files discarded with this task. Keep
         // only the checkpoints already published by a completed flush.
         drop(self.checkpoint_mgr.freeze());
-        // A waiter added while retrying a fatal pause has no flush in flight.
         self.flush_done_subscribers.remove(task);
+        self.pending_flush_pause = None;
         info
     }
 
@@ -942,18 +976,29 @@ where
         let store_id = self.store_id;
         self.pool.spawn(root!("flush"; async move {
             let task = handler.task.info.name.clone();
+            let instance_id = handler.instance_id();
             fail::fail_point!("delay_on_flush");
             let global_checkpoint = Self::prepare_flush_checkpoint(&meta_client, &task, &mut request).await;
+            // The task can be unloaded during the lookup, before upload starts.
+            if router.handler_if_registered(&instance_id).is_none() {
+                return;
+            }
             let (checkpoints, error) = match handler.do_flush(request).await {
                 Err(err) => (None, Some(Box::new(err))),
                 Ok((0, _)) => (None, None),
                 Ok((_, checkpoints)) => {
                     fail::fail_point!("before_update_flush_safe_point");
                     // A retry or a failed pre-upload lookup needs a fresh read.
-                    // The files are durable even if this lookup fails.
+                    // Report lookup failures here because on_flushed still publishes
+                    // the durable batch and an automatic retry may have no waiter.
                     let checkpoint = match global_checkpoint {
                         Some(ts) => Ok(ts),
-                        None => meta_client.global_progress_of_task(&task).await,
+                        None => meta_client
+                            .global_progress_of_task(&task)
+                            .await
+                            .inspect_err(|err| {
+                                err.report("failed to get global checkpoint for flush safe point")
+                            }),
                     };
                     if let Ok(ts) = checkpoint {
                         update_flush_safe_point(pd_client.as_ref(), store_id, &task, ts).await;
@@ -968,7 +1013,7 @@ where
                 }
             };
             let result = FlushResult { task, error };
-            try_send!(sched, Task::Flushed(handler.instance_id(), result, checkpoints));
+            try_send!(sched, Task::Flushed(instance_id, result, checkpoints));
         }));
     }
 
@@ -995,6 +1040,15 @@ where
     pub fn on_force_flush(&mut self, task: TaskSelectorRef<'_>, sender: Sender<FlushResult>) {
         let handlers: Vec<_> = self.range_router.select_task_handler(task).collect();
         for handler in handlers {
+            if self.pending_flush_pause.as_ref() == Some(&handler.instance_id()) {
+                let _ = sender.try_send(FlushResult {
+                    task: handler.task.info.name.clone(),
+                    error: Some(Box::new(Error::Other(box_err!(
+                        "flush failed and the task is waiting to be paused"
+                    )))),
+                });
+                continue;
+            }
             self.subscribe_flush_done(&handler, sender.clone());
             if handler.set_flushing_status_cas(false, true).is_ok() {
                 self.start_flush(handler);
@@ -1190,7 +1244,11 @@ where
             }
             Task::ModifyObserve(op) => self.on_modify_observe(op),
             Task::ForceFlush(sel, cb) => self.on_force_flush(sel.reference(), cb),
-            Task::FatalError(task, err) => self.on_fatal_error(task, &err),
+            Task::FatalError(instance_id, err) => {
+                if let Some(handler) = self.range_router.handler_if_registered(&instance_id) {
+                    self.on_fatal_error(&handler, &err);
+                }
+            }
             Task::ChangeConfig(cfg) => {
                 self.on_update_change_config(cfg);
             }
@@ -1246,7 +1304,8 @@ where
                 if handler.should_pause_after_failure() {
                     // Keep admission closed even if reporting the fatal error
                     // fails and the endpoint must retry pausing the task.
-                    self.on_fatal_error(TaskSelector::ByName(result.task.clone()), error);
+                    self.pending_flush_pause = Some(instance_id);
+                    self.on_fatal_error(&handler, error);
                     return self.notify_flush_done(waiter, result);
                 }
             }
@@ -1528,8 +1587,8 @@ pub enum Task {
     ModifyObserve(ObserveOp),
     /// Convert status of some task into `flushing` and do flush then.
     ForceFlush(TaskSelector, Sender<FlushResult>),
-    /// FatalError pauses the task and set the error.
-    FatalError(TaskSelector, Box<Error>),
+    /// Pause only the instance that encountered the error, including on retry.
+    FatalError(TaskInstanceId, Box<Error>),
     /// Run the callback when see this message.
     Sync(
         // Run the closure if ...

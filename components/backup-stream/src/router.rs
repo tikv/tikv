@@ -61,6 +61,7 @@ use crate::{
     subscription_manager::ResolvedRegions,
     subscription_track::TwoPhaseResolver,
     tempfiles::{self, ForRead, TempFilePool},
+    try_send,
     utils::{self, CompressionWriter, FilesReader, SegmentMap, SlotMap, StopWatch},
 };
 
@@ -730,9 +731,21 @@ impl RouterInner {
     }
 
     #[instrument(skip_all, fields(task))]
-    async fn on_events_by_task(&self, task: String, events: ApplyEvents) -> Result<()> {
-        let task_handler = self.get_task_handler(&task)?;
-        task_handler.on_events(events).await?;
+    async fn on_events_by_task(&self, task: String, events: ApplyEvents) {
+        // The task can be unloaded after the events were partitioned.
+        let Ok(task_handler) = self.get_task_handler(&task) else {
+            return;
+        };
+        if let Err(err) = task_handler.on_events(events).await {
+            try_send!(
+                self.scheduler,
+                Task::FatalError(
+                    task_handler.instance_id(),
+                    Box::new(err.context("failed to record event to local temporary files"))
+                )
+            );
+            return;
+        }
         let file_size_limit = self.temp_file_size_limit.load(Ordering::SeqCst);
 
         // When this event make the size of temporary files exceeds the size limit, make
@@ -757,18 +770,15 @@ impl RouterInner {
                 }
             }
         }
-        Ok(())
     }
 
-    pub async fn on_events(&self, kv: ApplyEvents) -> Vec<(String, Result<()>)> {
-        use futures::FutureExt;
+    pub async fn on_events(&self, kv: ApplyEvents) {
         HANDLE_KV_HISTOGRAM.observe(kv.len() as _);
         let partitioned_events = kv.partition_by_range(&self.ranges.rl());
-        let tasks = partitioned_events.into_iter().map(|(task, events)| {
-            self.on_events_by_task(task.clone(), events)
-                .map(move |r| (task, r))
-        });
-        futures::future::join_all(tasks).await
+        let tasks = partitioned_events
+            .into_iter()
+            .map(|(task, events)| self.on_events_by_task(task, events));
+        futures::future::join_all(tasks).await;
     }
 
     // A task can be removed and registered again under the same name while
@@ -2199,14 +2209,6 @@ mod tests {
             .expect("failed to register task")
     }
 
-    fn check_on_events_result(item: &Vec<(String, Result<()>)>) {
-        for (task, r) in item {
-            if let Err(err) = r {
-                warn!("task {} failed: {}", task, err);
-            }
-        }
-    }
-
     async fn write_simple_data(router: &RouterInner) -> u64 {
         let now = TimeStamp::physical_now();
         let mut region1 = KvEventsBuilder::new(1, now);
@@ -2219,7 +2221,7 @@ mod tests {
         region1.put_table(CF_WRITE, 1, b"hello", b"still isn't a write record :3");
         region1.delete_table(CF_DEFAULT, 1, b"hello");
         let events = region1.finish();
-        check_on_events_result(&router.on_events(events).await);
+        router.on_events(events).await;
         start_ts
     }
 
@@ -2486,7 +2488,7 @@ mod tests {
         });
         let handler = router.get_task_handler("error_prone")?;
         let first = build_kv_event(0, 10);
-        check_on_events_result(&router.on_events(first.clone()).await);
+        router.on_events(first.clone()).await;
         let mut cx = flush_context(TimeStamp::new(100), 121);
         // The final resolve supplies both the region bounds for the manifest
         // and the per-region progress published after the retry.
@@ -2502,7 +2504,7 @@ mod tests {
             }],
         );
         handler.do_flush(FlushRequest::New(cx)).await.unwrap_err();
-        check_on_events_result(&router.on_events(build_kv_event(10, 10)).await);
+        router.on_events(build_kv_event(10, 10)).await;
         let batch = handler.take_retry().unwrap();
         let (_, checkpoints) = handler.do_flush(FlushRequest::Retry(batch)).await?;
         assert_eq!(checkpoints[&42].checkpoint, TimeStamp::new(120));
@@ -2677,7 +2679,7 @@ mod tests {
         let handler = router.get_task_handler("flush_failure")?;
         let mut request = FlushRequest::New(flush_context(TimeStamp::zero(), 1));
         for i in 0..=FLUSH_FAILURE_BECOME_FATAL_THRESHOLD {
-            check_on_events_result(&router.on_events(build_kv_event((i * 10) as _, 10)).await);
+            router.on_events(build_kv_event((i * 10) as _, 10)).await;
             handler.do_flush(request).await.unwrap_err();
             assert_eq!(
                 handler.should_pause_after_failure(),
@@ -3036,7 +3038,7 @@ mod tests {
         let fp_rx = std::sync::Mutex::new(fp_rx);
 
         let t = router.get_task_handler("race").unwrap();
-        let _ = router.on_events(events_before_flush).await;
+        router.on_events(events_before_flush).await;
 
         // make generate temp files ***happen after*** moving files to flushing_files
         // and read flush file ***happen between*** genenrate file name and
