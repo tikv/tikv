@@ -389,6 +389,17 @@ impl<E: Engine> GcRunnerCore<E> {
             write_size += txn.write_size();
             modifies.insert(id, txn.into_modifies());
         }
+        Self::flush_modifies(limiter, engine, gc_range, write_size, modifies)
+    }
+
+    // Keep transactional and RawKV writes under the same post-limiter check.
+    fn flush_modifies(
+        limiter: &Limiter,
+        engine: &E,
+        gc_range: Option<&GcRangeGuard>,
+        write_size: usize,
+        modifies: HashMap<u64, Vec<Modify>>,
+    ) -> Result<()> {
         if write_size > 0 {
             limiter.blocking_consume(write_size);
             fail_point!("gc_keys_before_write");
@@ -472,16 +483,7 @@ impl<E: Engine> GcRunnerCore<E> {
 
         // Classic RaftKv writes directly into one shared engine. Track the
         // physical range across all Region readers and intermediate flushes.
-        let gc_range = if let Some(engine) = self.engine.kv_engine() {
-            let start = keys::data_key(range_start_key.as_encoded());
-            let end = keys::data_key(range_end_key.as_encoded());
-            let Some(guard) = engine.gc_ranges().track_gc(start..end) else {
-                return Err(box_err!("GC overlaps snapshot apply"));
-            };
-            Some(guard)
-        } else {
-            None
-        };
+        let gc_range = self.track_gc_range(&range_start_key, &range_end_key)?;
         let mut txns = HashMap::default();
         let mut gc_info = GcInfo::default();
         let mut keys = keys.into_iter().peekable();
@@ -551,6 +553,19 @@ impl<E: Engine> GcRunnerCore<E> {
         Ok((handled_keys, wasted_keys))
     }
 
+    fn track_gc_range(&self, start: &Key, end: &Key) -> Result<Option<GcRangeGuard>> {
+        let Some(engine) = self.engine.kv_engine() else {
+            return Ok(None);
+        };
+        let Some(guard) = engine
+            .gc_ranges()
+            .track_gc(keys::data_key(start.as_encoded())..keys::data_key(end.as_encoded()))
+        else {
+            return Err(box_err!("GC overlaps snapshot apply"));
+        };
+        Ok(Some(guard))
+    }
+
     fn create_reader(
         &mut self,
         key_count: usize,
@@ -593,6 +608,9 @@ impl<E: Engine> GcRunnerCore<E> {
             return Ok((handled_keys, wasted_keys));
         }
 
+        // Register before the first snapshot, and retain this guard for every
+        // Region and intermediate flush in the batch, just like transactional GC.
+        let gc_range = self.track_gc_range(&range_start_key, &range_end_key)?;
         let mut region_modifies = HashMap::default();
         let mut gc_info = GcInfo::default();
         let mut keys = keys.into_iter().peekable();
@@ -639,7 +657,12 @@ impl<E: Engine> GcRunnerCore<E> {
                 } else {
                     region_modifies.insert(region.id, raw_modifies);
                     // Flush writeBatch to engine.
-                    Self::flush_raw_gc(&self.limiter, &self.engine, &mut region_modifies)?;
+                    Self::flush_raw_gc(
+                        &self.limiter,
+                        &self.engine,
+                        gc_range.as_ref(),
+                        &mut region_modifies,
+                    )?;
                     // After flush, reset raw_modifies.
                     raw_modifies = MvccRaw::new();
                     region_modifies.clear();
@@ -649,7 +672,12 @@ impl<E: Engine> GcRunnerCore<E> {
             region_modifies.insert(region.id, raw_modifies);
         }
 
-        Self::flush_raw_gc(&self.limiter, &self.engine, &mut region_modifies)?;
+        Self::flush_raw_gc(
+            &self.limiter,
+            &self.engine,
+            gc_range.as_ref(),
+            &mut region_modifies,
+        )?;
 
         Ok((handled_keys, wasted_keys))
     }
@@ -729,6 +757,7 @@ impl<E: Engine> GcRunnerCore<E> {
     fn flush_raw_gc(
         limiter: &Limiter,
         engine: &E,
+        gc_range: Option<&GcRangeGuard>,
         region_modifies: &mut HashMap<u64, MvccRaw>,
     ) -> Result<()> {
         let mut modifies = HashMap::default();
@@ -737,12 +766,7 @@ impl<E: Engine> GcRunnerCore<E> {
             write_size += m.write_size();
             modifies.insert(id, m.into_modifies());
         }
-        if write_size > 0 {
-            // rate limiter
-            limiter.blocking_consume(write_size);
-            engine.modify_on_kv_engine(modifies)?;
-        }
-        Ok(())
+        Self::flush_modifies(limiter, engine, gc_range, write_size, modifies)
     }
 
     fn unsafe_destroy_range(
