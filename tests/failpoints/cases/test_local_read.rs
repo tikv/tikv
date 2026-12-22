@@ -84,11 +84,12 @@ fn test_consistency_after_lease_pass() {
 fn test_ptp_lease_quorum_fallback_and_recovery() {
     use std::{collections::HashSet, time::Instant};
 
+    use raftstore::store::metrics::{PTP_FENCE, RAFT_READ_INDEX_PENDING_COUNT};
     use test_raftstore::{
         CloneFilterFactory, Cluster, LeaseReadFilter, configure_for_lease_read, must_get_value,
         new_get_cmd, new_node_cluster, new_request,
     };
-    use tikv_util::{config::ReadableDuration, future::block_on_timeout};
+    use tikv_util::{DeferContext, config::ReadableDuration, future::block_on_timeout};
 
     let timeout = Duration::from_secs(5);
     let point = "mock_ptp_offset_ns";
@@ -120,12 +121,12 @@ fn test_ptp_lease_quorum_fallback_and_recovery() {
         assert_eq!(must_get_value(&response), expected);
         !detector.ctx.rl().is_empty()
     };
-    let wait_route = |cluster: &Cluster<_>, expected: &[u8], quorum| {
+    let wait_for_local_read = |cluster: &Cluster<_>, expected: &[u8]| {
         test_util::eventually(Duration::from_millis(10), timeout, || {
-            check_read(cluster, None, expected) == quorum
+            !check_read(cluster, None, expected)
         });
     };
-    wait_route(&cluster, b"v", false);
+    wait_for_local_read(&cluster, b"v");
     let check_batch = |cluster: &Cluster<_>, expected: &[u8]| {
         fail::cfg("reading_from_leader", "panic").unwrap();
         check_read(cluster, Some(batch.clone()), expected);
@@ -168,26 +169,41 @@ fn test_ptp_lease_quorum_fallback_and_recovery() {
     inject_read_error();
     assert!(!check_read(&cluster, None, b"v"));
 
-    // Let the lease expire, then queue both reads before the first quorum
-    // round starts. The Store window is still open, so one round suffices.
+    // Let the lease expire. Both reads can share one round until a fence
+    // forces the appended read to get a fresh quorum confirmation.
     thread::sleep(Duration::from_secs(1));
-    fail::cfg("before_propose_readindex", "pause").unwrap();
-    let reads = [(); 2].map(|_| cluster.async_request(request.clone()).unwrap());
-    fail::remove("before_propose_readindex");
-    for read in reads {
-        let response = block_on_timeout(read, timeout).unwrap();
-        assert_eq!(must_get_value(&response), b"v");
+    for fence in [false, true] {
+        let mut req = request.clone();
+        // The first round renews the lease. Force ReadIndex on the second pass.
+        req.mut_header().set_read_quorum(fence);
+        let pending = RAFT_READ_INDEX_PENDING_COUNT.get();
+        fail::cfg("raft_before_follower_send", "pause").unwrap();
+        let resume = DeferContext::new(|| fail::remove("raft_before_follower_send"));
+        let reads = [(); 2].map(|_| cluster.async_request(req.clone()).unwrap());
+        test_util::eventually(Duration::from_millis(10), timeout, || {
+            RAFT_READ_INDEX_PENDING_COUNT.get() == pending + 2 && detector.ctx.rl().len() == 1
+        });
+        if fence {
+            let before = PTP_FENCE.clock_backward.get();
+            fail::cfg(point, "return(stalled)").unwrap();
+            test_util::eventually(Duration::from_millis(10), timeout, || {
+                PTP_FENCE.clock_backward.get() == before + store_count as u64
+            });
+        }
+        drop(resume);
+        for read in reads {
+            let response = block_on_timeout(read, timeout).unwrap();
+            assert_eq!(must_get_value(&response), b"v");
+        }
+        assert_eq!(detector.ctx.rl().len(), if fence { 2 } else { 1 });
+        assert_eq!(check_read(&cluster, None, b"v"), fence);
     }
-    assert_eq!(detector.ctx.rl().len(), 1);
-    assert!(!check_read(&cluster, None, b"v"));
 
-    fail::cfg(point, "return(stalled)").unwrap();
-    wait_route(&cluster, b"v", true);
     inject_read_error();
     cluster.must_put(b"k", b"new");
     assert!(check_read(&cluster, None, b"new"));
     fail::cfg(point, "return(0)").unwrap();
-    wait_route(&cluster, b"new", false);
+    wait_for_local_read(&cluster, b"new");
     // Reuse the batch that cached the old value before the fence.
     check_batch(&cluster, b"new");
     fail::remove(point);

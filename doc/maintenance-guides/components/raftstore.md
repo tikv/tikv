@@ -188,6 +188,8 @@ High-risk contracts:
 - Local reads must only bypass raft when lease and read-progress guarantees are
   valid. With [PTP fencing](ptp-lease-fencing.md) enabled, the lease cap
   reserves twice the fence threshold for clock drift and measurement error.
+  If a fence invalidates a pending ReadIndex round, only the original read
+  can use its quorum confirmation. The peer resubmits appended reads.
 - Resolved-ts `RegionReadProgress` has split ownership: region metadata paths
   may refresh epoch/peers, but leader ID and term must be published by Raft
   Ready leader/term transitions.

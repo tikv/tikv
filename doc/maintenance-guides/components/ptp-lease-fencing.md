@@ -34,21 +34,25 @@ Each Region recovers independently.
 ## Lease Recovery After a VM Freeze
 
 In this example, a leader starts a ReadIndex round at RAW time 120 ms.
-The VM freezes before the leader processes the replies.
+The VM freezes before the leader processes the replies. On resume, a
+second read joins the round before the sampler detects the freeze.
 
 1. **Detection.** The sampler detects a clock anomaly and sets `since` to
    zero. This revokes all grants with one atomic write. Both `LocalReader`
    and the peer recheck the grant before returning a lease read. They
    discard the result if the grant no longer matches the Store's window.
-2. **Fallback.** The peer skips background ReadIndex rounds used solely for
-   renewal. Foreground reads still use ReadIndex and can complete without
-   waiting for PTP to recover.
+2. **Fallback.** The quorum replies still cover the original read. Before
+   returning the second read, the peer rechecks the round's start time
+   against `since`. The fence invalidates the round for the second read,
+   so the peer discards its result and resubmits the request. Foreground
+   reads can use ReadIndex while the Store is fenced. The peer skips
+   background rounds used solely for renewal.
 3. **Store recovery.** The sampler uses the sample that triggered the fence
    as its new baseline. At 150 ms, the next usable sample passes the clock
-   checks and the sampler sets `since` to 150 ms. The 120 ms round
-   can still complete the original read, but it cannot renew the lease or
-   accept new reads. The peer treats the revoked lease as `Expired`, so
-   concurrent reads can share a ReadIndex round started after 150 ms.
+   checks and the sampler sets `since` to 150 ms. The 120 ms round remains
+   ineligible for batching or lease renewal. The peer treats the revoked
+   lease as `Expired`, so concurrent reads can share a ReadIndex round
+   started after 150 ms.
    A lease marked `Suspect` during leader transfer still prevents batching.
 4. **Region recovery.** A write proposed at 160 ms can renew this Region's lease
    once committed. The peer expires the old `RemoteLease` and publishes a new

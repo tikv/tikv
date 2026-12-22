@@ -3711,7 +3711,7 @@ where
         );
         RAFT_READ_INDEX_PENDING_COUNT.sub(read.cmds().len() as i64);
         let time = monotonic_raw_now();
-        for (req, cb, mut read_index) in read.take_cmds().drain(..) {
+        for (req, cb, local_index) in read.take_cmds().drain(..) {
             cb.read_tracker().map(|tracker| {
                 GLOBAL_TRACKERS.with_tracker(tracker, |t| {
                     t.metrics.read_index_confirm_wait_nanos =
@@ -3733,33 +3733,31 @@ where
                 });
                 continue;
             }
-            if !replica_read {
-                match (read_index, read.read_index) {
-                    (Some(local_responsed_index), Some(batch_index)) => {
-                        // `read_index` could be less than `read.read_index` because the former is
-                        // filled with `committed index` when proposed, and the latter is filled
-                        // after a read-index procedure finished.
-                        read_index = Some(cmp::max(local_responsed_index, batch_index));
-                    }
-                    (None, _) => {
-                        // Actually, the read_index is none if and only if it's the first one in
-                        // read.cmds. Starting from the second, all the following ones' read_index
-                        // is not none.
-                        read_index = read.read_index;
-                    }
-                    _ => {}
-                }
-                cb.invoke_read(self.handle_read(ctx, &req, true, read_index));
+            if replica_read && !req.get_header().get_replica_read() {
+                // The request could be proposed when the peer was leader.
+                apply::notify_stale_req(self.term(), cb);
                 continue;
             }
-            if req.get_header().get_replica_read() {
-                // We should check epoch since the range could be changed.
-                cb.invoke_read(self.handle_read(ctx, &req, true, read.read_index));
+
+            // Only appended reads record the local commit index at batching time.
+            let read_index = if replica_read {
+                read.read_index
             } else {
-                // The request could be proposed when the peer was leader.
-                // TODO: figure out that it's necessary to notify stale or not.
-                let term = self.term();
-                apply::notify_stale_req(term, cb);
+                local_index.max(read.read_index)
+            };
+            let response = self.handle_read(ctx, &req, true, read_index);
+            // A fence after batching invalidates the round for appended reads.
+            // The original read still has its own quorum confirmation.
+            if local_index.is_some()
+                && ctx
+                    .ptp_clock
+                    .as_ref()
+                    .is_some_and(|clock| clock.check_proposal_time(read.propose_time).is_none())
+            {
+                drop(response);
+                self.send_read_command(ctx, RaftCommand::new(req, cb));
+            } else {
+                cb.invoke_read(response);
             }
         }
     }
