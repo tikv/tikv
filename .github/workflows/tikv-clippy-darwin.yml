@@ -86,10 +86,20 @@ jobs:
           /usr/local/bin/cmake --version
           echo "CMake ${CMAKE_VERSION} installed to ${CMAKE_INSTALL_DIR}"
 
+      - name: Select repository Rust toolchain
+        id: rust-toolchain
+        run: |
+          # CMake prepends /usr/local/bin, which can shadow rustup's proxies
+          # with Homebrew's standalone cargo on Intel runners.
+          echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+          channel=$(awk -F '"' '/^channel[[:space:]]*=/ { print $2; exit }' rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: nightly-2025-02-28
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           components: rustfmt,clippy,rust-src,rust-analyzer
 
       - name: Cache Cargo registry
@@ -104,5 +114,9 @@ jobs:
             ${{ runner.os }}-${{ matrix.arch }}-cargo-
 
       - name: Run Clippy
+        env:
+          RUST_TOOLCHAIN: ${{ steps.rust-toolchain.outputs.channel }}
         run: |
+          cargo +"$RUST_TOOLCHAIN" --version
+          rustc --version
           make clippy
