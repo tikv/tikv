@@ -9,8 +9,8 @@ use crate::storage::mvcc::{
     metrics::{MVCC_CONFLICT_COUNTER, RowVersionCheckKind, TLS_ROW_VERSION_CHECKS},
 };
 
-/// Compare the latest visible Put with the client's input. A deleted or
-/// missing row has version zero, even if a Delete record is still present.
+/// Callers must resolve the Write CF head first: Some is a visible Put,
+/// None means deleted or absent and compares as version zero.
 pub(super) fn check_row_version(
     kind: RowVersionCheckKind,
     start_ts: TimeStamp,

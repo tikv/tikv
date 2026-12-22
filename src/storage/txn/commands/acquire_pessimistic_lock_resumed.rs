@@ -146,21 +146,10 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLockR
             let result = match acquire_pessimistic_lock(
                 txn,
                 reader,
-                key.clone(),
-                &params.primary,
-                should_not_exist,
-                params.lock_ttl,
-                params.for_update_ts,
-                params.return_values,
-                params.check_existence,
-                params.min_commit_ts,
+                (key.clone(), should_not_exist, false),
+                &params,
                 need_old_value,
-                params.lock_only_if_exists,
-                true,
                 false,
-                params.is_shared_lock_upgrade,
-                false,
-                params.expected_commit_ts,
             ) {
                 Ok((key_res, old_value, key_locked)) => {
                     // When `lock_only_if_exists` succeeds on an absent, unlocked row
@@ -399,9 +388,6 @@ mod tests {
         let for_update_ts = for_update_ts.into();
         assert!(for_update_ts >= start_ts);
         let parameters = PessimisticLockParameters {
-            expected_commit_ts: None,
-            return_value_commit_ts: false,
-            pb_ctx: Context::default(),
             primary: key.to_vec(),
             start_ts,
             lock_ttl: 1000,
@@ -410,10 +396,8 @@ mod tests {
             return_values,
             min_commit_ts: for_update_ts.next(),
             check_existence,
-            is_first_lock: false,
-            lock_only_if_exists: false,
             allow_lock_with_conflict: true,
-            is_shared_lock_upgrade: false,
+            ..Default::default()
         };
 
         let key = Key::from_raw(key);
@@ -472,15 +456,18 @@ mod tests {
         must_prewrite_put(&mut engine, b"k2", b"v2", b"k1", 30);
         must_prewrite_put(&mut engine, b"k3", b"v3", b"k3", 28);
         must_commit(&mut engine, b"k3", 28, 29);
-        // Only k2 requests a version. It must retain that flag when it waits again.
-        let mut waiting = make_lock_waiting(b"k2", 32, 32, true, false);
-        waiting.parameters.return_value_commit_ts = true;
+        // k2 waits again, while k3 returns its committed value in this batch.
+        let with_version = |key: &[u8], ts| {
+            let mut item = make_lock_waiting(key, ts, ts, true, false);
+            item.parameters.return_value_commit_ts = true;
+            item
+        };
         let res = must_success(
             &mut engine,
             vec![
                 make_lock_waiting(b"k1", 31, 31, false, false),
-                waiting,
-                make_lock_waiting(b"k3", 33, 33, true, false),
+                with_version(b"k2", 32),
+                with_version(b"k3", 33),
                 make_lock_waiting(b"k4", 34, 34, false, true),
                 make_lock_waiting(b"k5", 35, 35, false, false),
             ],
@@ -488,7 +475,10 @@ mod tests {
         assert_eq!(res.0.len(), 5);
         res.0[0].assert_locked_with_conflict(Some(b"v1"), 35);
         res.0[1].assert_waiting();
-        res.0[2].assert_value(Some(b"v3"));
+        assert_eq!(
+            res.0[2],
+            PessimisticLockKeyResult::Value(Some(b"v3".to_vec()), 29.into())
+        );
         res.0[3].assert_existence(false);
         res.0[4].assert_empty();
         must_pessimistic_locked(&mut engine, b"k1", 31, 35);

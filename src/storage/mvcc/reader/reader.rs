@@ -575,9 +575,8 @@ impl<S: EngineSnapshot> MvccReader<S> {
             .map(|(w, _)| w))
     }
 
-    /// Gets the write record of the specified key's latest version before
-    /// specified `ts` (i.e. a PUT or a DELETE), and additionally the write
-    /// record's `commit_ts`, if any.
+    /// Returns the visible Put and its commit timestamp at `ts`.
+    /// A Delete or an absent key yields None.
     ///
     /// See also [`MvccReader::get_write`].
     pub fn get_write_with_commit_ts(
@@ -1197,21 +1196,14 @@ pub mod tests {
             acquire_pessimistic_lock(
                 &mut txn,
                 &mut reader,
-                k,
-                pk,
-                false,
-                0,
-                for_update_ts,
-                false,
-                false,
-                TimeStamp::zero(),
+                (k, false, false),
+                &crate::storage::types::PessimisticLockParameters {
+                    primary: pk.to_vec(),
+                    for_update_ts,
+                    ..Default::default()
+                },
                 true,
                 false,
-                false,
-                false,
-                false,
-                false,
-                None,
             )
             .unwrap();
             self.write(txn.into_modifies());

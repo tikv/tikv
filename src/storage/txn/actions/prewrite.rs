@@ -11,7 +11,7 @@ use kvproto::kvrpcpb::{
 };
 use tikv_util::Either;
 use txn_types::{
-    ExpectedRowVersion, Key, LastChange, Mutation, MutationType, OldValue, SharedLocks, TimeStamp,
+    Key, LastChange, Mutation, MutationChecks, MutationType, OldValue, SharedLocks, TimeStamp,
     Value, Write, WriteType, is_short_value,
 };
 
@@ -222,14 +222,22 @@ pub fn prewrite_with_generation<S: Snapshot>(
         (None, false)
     };
 
-    if let Some(expected) = mutation.expected_row_version {
-        if expected.skip_if_locked && lock_status.has_pessimistic_lock() {
+    if let MutationChecks::RowVersion {
+        commit_ts,
+        skip_if_locked,
+        ..
+    } = mutation.checks
+    {
+        if skip_if_locked && lock_status.has_pessimistic_lock() {
             TLS_ROW_VERSION_CHECKS.with(|checks| checks.skip_locked.inc());
         } else {
-            prev_write = if prev_write_loaded {
-                reader.data_write_from(&mutation.key, prev_write)?
-            } else {
+            prev_write = if !prev_write_loaded {
                 reader.get_write_with_commit_ts(&mutation.key, TimeStamp::max())?
+            } else if mutation.should_not_exist && !lock_amended {
+                // check_for_newer_version already verified absence, even below Lock/Rollback.
+                None
+            } else {
+                reader.data_write_from(&mutation.key, prev_write)?
             };
             prev_write_loaded = true;
             let kind = if lock_amended {
@@ -242,7 +250,7 @@ pub fn prewrite_with_generation<S: Snapshot>(
                 reader.start_ts,
                 &mutation.key,
                 txn_props.primary,
-                expected.commit_ts,
+                commit_ts,
                 prev_write.as_ref(),
             )?;
         }
@@ -418,8 +426,7 @@ struct PrewriteMutation<'a> {
 
     should_not_exist: bool,
     should_not_write: bool,
-    assertion: Assertion,
-    expected_row_version: Option<ExpectedRowVersion>,
+    checks: MutationChecks,
     txn_props: &'a TransactionProperties<'a>,
 }
 
@@ -466,8 +473,7 @@ impl<'a> PrewriteMutation<'a> {
 
             should_not_exist,
             should_not_write,
-            assertion: checks.assertion,
-            expected_row_version: checks.expected_row_version,
+            checks,
             txn_props,
         })
     }
@@ -819,7 +825,7 @@ impl<'a> PrewriteMutation<'a> {
         write: &Option<(Write, TimeStamp)>,
         write_loaded: bool,
     ) -> Result<(Option<(Write, TimeStamp)>, bool)> {
-        if self.assertion == Assertion::None
+        if self.checks.assertion() == Assertion::None
             || self.txn_props.assertion_level == AssertionLevel::Off
         {
             MVCC_PREWRITE_ASSERTION_PERF_COUNTER_VEC.none.inc();
@@ -874,7 +880,7 @@ impl<'a> PrewriteMutation<'a> {
             MVCC_PREWRITE_ASSERTION_PERF_COUNTER_VEC.write_loaded.inc();
         }
 
-        let assertion_err = match (self.assertion, write) {
+        let assertion_err = match (self.checks.assertion(), write) {
             (Assertion::Exist, None) => {
                 self.assertion_failed_error(TimeStamp::zero(), TimeStamp::zero())
             }
@@ -897,7 +903,7 @@ impl<'a> PrewriteMutation<'a> {
                 .as_ref()
                 .map(|(w, ts)| (Some(w), Some(ts)))
                 .unwrap_or((None, None));
-            error!("assertion failure"; "assertion" => ?self.assertion, "write" => ?write,
+            error!("assertion failure"; "assertion" => ?self.checks.assertion(), "write" => ?write,
             "commit_ts" => commit_ts, "mutation" => ?self);
             assertion_err?;
         }
@@ -913,7 +919,7 @@ impl<'a> PrewriteMutation<'a> {
         Err(ErrorInner::AssertionFailed {
             start_ts: self.txn_props.start_ts,
             key: self.key.to_raw()?,
-            assertion: self.assertion,
+            assertion: self.checks.assertion(),
             existing_start_ts,
             existing_commit_ts,
         }
@@ -2873,12 +2879,10 @@ pub mod tests {
             let mut txn = MvccTxn::new(start_ts, ConcurrencyManager::new_for_test(start_ts));
             let mutation = Mutation::Put(
                 (Key::from_raw(key), b"updated".to_vec()),
-                txn_types::MutationChecks {
+                MutationChecks::RowVersion {
                     assertion: Assertion::None,
-                    expected_row_version: Some(ExpectedRowVersion {
-                        commit_ts: expected.into(),
-                        skip_if_locked: skip,
-                    }),
+                    commit_ts: expected.into(),
+                    skip_if_locked: skip,
                 },
             );
             let res = prewrite(

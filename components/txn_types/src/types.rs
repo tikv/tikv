@@ -325,30 +325,31 @@ pub enum MutationType {
     Other,
 }
 
-/// The committed table row the client used to build a mutation.
+/// Keep the optional version and the independent assertion in one enum so
+/// mutations without a version do not pay for a second discriminant.
 #[derive(Clone, Copy, Debug)]
-pub struct ExpectedRowVersion {
-    /// Zero means the client observed that the row was absent.
-    pub commit_ts: TimeStamp,
-    /// Prewrite may reuse the lock result only while this transaction still
-    /// holds the pessimistic lock. Amending a missing lock always rechecks.
-    pub skip_if_locked: bool,
+pub enum MutationChecks {
+    Assertion(Assertion),
+    RowVersion {
+        assertion: Assertion,
+        /// Zero means the client observed an absent row.
+        commit_ts: TimeStamp,
+        /// Reuse the check only while the transaction still holds its lock.
+        skip_if_locked: bool,
+    },
 }
 
-/// Existence assertions and row version checks are independent.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct MutationChecks {
-    pub assertion: Assertion,
-    /// None means the client supplied no version to check.
-    pub expected_row_version: Option<ExpectedRowVersion>,
+impl MutationChecks {
+    pub fn assertion(self) -> Assertion {
+        match self {
+            Self::Assertion(a) | Self::RowVersion { assertion: a, .. } => a,
+        }
+    }
 }
 
 impl From<Assertion> for MutationChecks {
     fn from(assertion: Assertion) -> Self {
-        Self {
-            assertion,
-            expected_row_version: None,
-        }
+        Self::Assertion(assertion)
     }
 }
 
@@ -397,7 +398,7 @@ impl Debug for Mutation {
 impl Display for Mutation {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let key = self.key();
-        let assertion = self.checks().assertion;
+        let assertion = self.checks().assertion();
         match self {
             // Preserve the existing log format without printing values.
             Self::Put(..) | Self::Insert(..) => {
@@ -470,58 +471,63 @@ impl Mutation {
     }
 
     pub fn set_assertion(&mut self, assertion: Assertion) {
-        match self {
+        let checks = match self {
             Mutation::Put(_, checks)
             | Mutation::Delete(_, checks)
             | Mutation::Lock(_, checks)
             | Mutation::SharedLock(_, checks)
             | Mutation::Insert(_, checks)
-            | Mutation::CheckNotExists(_, checks) => checks.assertion = assertion,
+            | Mutation::CheckNotExists(_, checks) => checks,
+        };
+        match checks {
+            MutationChecks::Assertion(a) | MutationChecks::RowVersion { assertion: a, .. } => {
+                *a = assertion
+            }
         }
     }
 
     /// Creates a Put mutation with none assertion.
     pub fn make_put(key: Key, value: Value) -> Self {
-        Mutation::Put((key, value), MutationChecks::default())
+        Mutation::Put((key, value), Assertion::None.into())
     }
 
     /// Creates a Delete mutation with none assertion.
     pub fn make_delete(key: Key) -> Self {
-        Mutation::Delete(key, MutationChecks::default())
+        Mutation::Delete(key, Assertion::None.into())
     }
 
     /// Creates a Lock mutation with none assertion.
     pub fn make_lock(key: Key) -> Self {
-        Mutation::Lock(key, MutationChecks::default())
+        Mutation::Lock(key, Assertion::None.into())
     }
 
     /// Creates a SharedLock mutation with none assertion.
     pub fn make_shared_lock(key: Key) -> Self {
-        Mutation::SharedLock(key, MutationChecks::default())
+        Mutation::SharedLock(key, Assertion::None.into())
     }
 
     /// Creates a Insert mutation with none assertion.
     pub fn make_insert(key: Key, value: Value) -> Self {
-        Mutation::Insert((key, value), MutationChecks::default())
+        Mutation::Insert((key, value), Assertion::None.into())
     }
 
     /// Creates a CheckNotExists mutation with none assertion.
     pub fn make_check_not_exists(key: Key) -> Self {
-        Mutation::CheckNotExists(key, MutationChecks::default())
+        Mutation::CheckNotExists(key, Assertion::None.into())
     }
 }
 
 impl From<kvrpcpb::Mutation> for Mutation {
     fn from(mut m: kvrpcpb::Mutation) -> Mutation {
-        let checks = MutationChecks {
-            assertion: m.get_assertion(),
-            expected_row_version: m.has_expected_row_version().then(|| {
-                let expected = m.get_expected_row_version();
-                ExpectedRowVersion {
-                    commit_ts: expected.get_commit_ts().into(),
-                    skip_if_locked: expected.get_skip_if_locked(),
-                }
-            }),
+        let checks = if m.has_expected_row_version() {
+            let expected = m.get_expected_row_version();
+            MutationChecks::RowVersion {
+                assertion: m.get_assertion(),
+                commit_ts: expected.get_commit_ts().into(),
+                skip_if_locked: expected.get_skip_if_locked(),
+            }
+        } else {
+            m.get_assertion().into()
         };
         let key = Key::from_raw(m.get_key());
         match m.get_op() {

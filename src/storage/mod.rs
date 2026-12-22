@@ -116,8 +116,6 @@ use tracker::{
 use txn_types::{Key, KvPair, KvPairEntry, Lock, LockType, TimeStamp, TsSet, Value, ValueEntry};
 
 use self::kv::SnapContext;
-#[cfg(feature = "testexport")]
-pub use self::types::PessimisticLockParameters;
 pub use self::{
     errors::{Error, ErrorHeaderKind, ErrorInner, get_error_kind_from_header, get_tag_from_header},
     kv::{
@@ -128,8 +126,8 @@ pub use self::{
     read_pool::{build_read_pool, build_read_pool_for_test},
     txn::{Latches, Lock as LatchLock, ProcessResult, Scanner, SnapshotStore, Store},
     types::{
-        PessimisticLockKeyResult, PessimisticLockResults, PrewriteResult, SecondaryLocksStatus,
-        StorageCallback, TxnStatus,
+        PessimisticLockKeyResult, PessimisticLockParameters, PessimisticLockResults,
+        PrewriteResult, SecondaryLocksStatus, StorageCallback, TxnStatus,
     },
 };
 use crate::{
@@ -3997,11 +3995,7 @@ pub mod test_util {
     use kvproto::kvrpcpb::Op;
 
     use super::*;
-    use crate::storage::{
-        lock_manager::WaitTimeout,
-        txn::commands,
-        types::{PessimisticLockKeyResult, PessimisticLockResults},
-    };
+    use crate::storage::{lock_manager::WaitTimeout, txn::commands};
 
     pub fn expect_none<T: PartialEq + Debug>(x: Option<T>) {
         assert_eq!(x, None);
@@ -4083,59 +4077,19 @@ pub mod test_util {
         })
     }
 
+    #[cfg(any(test, feature = "testexport"))]
     pub fn expect_pessimistic_lock_res_callback(
         done: Sender<i32>,
-        pessimistic_lock_res: PessimisticLockResults,
+        expected: PessimisticLockResults,
     ) -> Callback<Result<PessimisticLockResults>> {
-        fn key_res_matches_ignoring_error_content(
-            lhs: &PessimisticLockKeyResult,
-            rhs: &PessimisticLockKeyResult,
-        ) -> bool {
-            match (lhs, rhs) {
-                (PessimisticLockKeyResult::Empty, PessimisticLockKeyResult::Empty) => true,
-                (
-                    PessimisticLockKeyResult::Value(l, lt),
-                    PessimisticLockKeyResult::Value(r, rt),
-                ) => l == r && lt == rt,
-                (
-                    PessimisticLockKeyResult::Existence(l),
-                    PessimisticLockKeyResult::Existence(r),
-                ) => l == r,
-                (
-                    PessimisticLockKeyResult::LockedWithConflict {
-                        value: value1,
-                        conflict_ts: ts1,
-                        value_commit_ts: v1,
-                    },
-                    PessimisticLockKeyResult::LockedWithConflict {
-                        value: value2,
-                        conflict_ts: ts2,
-                        value_commit_ts: v2,
-                    },
-                ) => value1 == value2 && ts1 == ts2 && v1 == v2,
-                (PessimisticLockKeyResult::Waiting, PessimisticLockKeyResult::Waiting) => true,
-                (PessimisticLockKeyResult::Failed(_), PessimisticLockKeyResult::Failed(_)) => false,
-                _ => false,
-            }
-        }
-
         Box::new(move |res: Result<Result<PessimisticLockResults>>| {
-            let res = res.unwrap().unwrap();
-            assert_eq!(
-                res.0.len(),
-                pessimistic_lock_res.0.len(),
-                "pessimistic lock result length not match, expected: {:?}, got: {:?}",
-                pessimistic_lock_res,
-                res
+            let got = res.unwrap().unwrap();
+            assert!(
+                !got.0
+                    .iter()
+                    .any(|r| matches!(r, PessimisticLockKeyResult::Failed(_)))
             );
-            for (expected, got) in pessimistic_lock_res.0.iter().zip(res.0.iter()) {
-                assert!(
-                    key_res_matches_ignoring_error_content(expected, got),
-                    "pessimistic lock result not match, expected: {:?}, got: {:?}",
-                    pessimistic_lock_res,
-                    res
-                );
-            }
+            assert_eq!(got.0, expected.0);
             done.send(0).unwrap();
         })
     }

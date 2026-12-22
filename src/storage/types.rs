@@ -153,8 +153,7 @@ pub struct PrewriteResult {
     pub one_pc_commit_ts: TimeStamp,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(test, derive(Default))]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PessimisticLockParameters {
     /// None skips validation. Some(0) requires an absent row.
     pub expected_commit_ts: Option<TimeStamp>,
@@ -186,6 +185,13 @@ pub struct PessimisticLockParameters {
     pub is_shared_lock_upgrade: bool,
 }
 
+impl PessimisticLockParameters {
+    /// An existence check and the old value can share a single read.
+    pub(crate) fn need_load_value(&self, need_old_value: bool) -> bool {
+        self.return_values || (self.check_existence && need_old_value)
+    }
+}
+
 /// Represents the result of pessimistic lock on a single key.
 #[derive(Debug, Clone)]
 pub enum PessimisticLockKeyResult {
@@ -215,6 +221,32 @@ pub enum PessimisticLockKeyResult {
     Failed(SharedError),
 }
 
+#[cfg(any(test, feature = "testexport"))]
+impl PartialEq for PessimisticLockKeyResult {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Empty, Self::Empty) => true,
+            (Self::Value(a, ta), Self::Value(b, tb)) => a == b && ta == tb,
+            (Self::Existence(a), Self::Existence(b)) => a == b,
+            (
+                Self::LockedWithConflict {
+                    value: v1,
+                    conflict_ts: ts1,
+                    value_commit_ts: vt1,
+                },
+                Self::LockedWithConflict {
+                    value: v2,
+                    conflict_ts: ts2,
+                    value_commit_ts: vt2,
+                },
+            ) => v1 == v2 && ts1 == ts2 && vt1 == vt2,
+            (Self::Waiting, Self::Waiting) => true,
+            (Self::Failed(a), Self::Failed(b)) => format!("{:?}", a) == format!("{:?}", b),
+            _ => false,
+        }
+    }
+}
+
 impl PessimisticLockKeyResult {
     pub(crate) fn estimate_resp_size(&self, return_value_commit_ts: bool) -> u64 {
         let version_bytes = if return_value_commit_ts { 8 } else { 0 };
@@ -232,8 +264,7 @@ impl PessimisticLockKeyResult {
     }
 
     pub fn new_success(
-        need_value: bool,
-        need_check_existence: bool,
+        params: &PessimisticLockParameters,
         locked_with_conflict_ts: Option<TimeStamp>,
         value: Option<Value>,
         value_commit_ts: TimeStamp,
@@ -244,9 +275,9 @@ impl PessimisticLockKeyResult {
                 conflict_ts,
                 value_commit_ts,
             }
-        } else if need_value {
+        } else if params.return_values {
             Self::Value(value, value_commit_ts)
-        } else if need_check_existence {
+        } else if params.check_existence {
             Self::Existence(value.is_some())
         } else {
             Self::Empty
