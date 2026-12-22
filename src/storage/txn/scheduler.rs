@@ -1053,7 +1053,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             let queues = &self.inner.lock_wait_queues;
             let has_upgrade_state = queues.has_upgrade_state();
             if !released_lock_keys.is_empty() {
-                queues.clear_upgrade_state_for_released_keys(&released_lock_keys);
+                queues.clear_admission_state_for_released_keys(&released_lock_keys);
             }
             if !deferred_releases.is_empty() {
                 tctx.woken_up_resumable_lock_requests
@@ -1152,7 +1152,9 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         lock_info: WriteResultLockInfo,
         tracker: TrackerToken,
     ) {
-        let upgrader_blocked_key = lock_info.blocked_by_upgrader.then(|| lock_info.key.clone());
+        let admission_blocked_key = lock_info
+            .blocked_by_admission_gate
+            .then(|| lock_info.key.clone());
         let key = lock_info.key.clone();
         let lock_digest = lock_info.lock_digest;
         let start_ts = lock_info.parameters.start_ts;
@@ -1212,10 +1214,10 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             lock_req_ctx.get_callback_for_cancellation(),
             diag_ctx,
         );
-        if let Some(key) = upgrader_blocked_key {
+        if let Some(key) = admission_blocked_key {
             self.inner
                 .lock_wait_queues
-                .register_upgrader_blocked_reader(&key, wait_token);
+                .register_admission_blocked_reader(&key, wait_token);
         }
     }
 
@@ -1676,14 +1678,14 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         // release the remaining waiters. Synthetic releases stay on the fast path.
         let queues = &txn_scheduler.inner.lock_wait_queues;
         let mut deleted = HashMap::default();
-        if queues.has_upgrade_state() {
+        if queues.has_admission_state() {
             for modify in &to_be_write.modifies {
                 let Modify::Delete(CF_LOCK, key) = modify else {
                     continue;
                 };
-                if queues.has_upgrade_state_for_key(key) {
+                if queues.needs_admission_cleanup(key) {
                     // Without a normal release (e.g. flashback), clearing the
-                    // upgrade state must also wake blocked readers.
+                    // admission state must also wake blocked readers.
                     deleted.insert(key.clone(), true);
                 }
             }

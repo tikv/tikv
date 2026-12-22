@@ -122,7 +122,6 @@ impl AcquirePessimisticLock {
         let total_keys = keys.len();
         let mut res = PessimisticLockResults::with_capacity(total_keys);
         let mut encountered_locks = vec![];
-        let mut shrink_error = None;
         let need_old_value = context.extra_op == ExtraOp::ReadOldValue;
         let mut old_values = OldValues::default();
         let release_upgrade_keys: Vec<Key> = if self.is_shared_lock_upgrade
@@ -134,8 +133,7 @@ impl AcquirePessimisticLock {
         };
         let mut non_writing_upgrade_keys = Vec::new();
         for (k, should_not_exist, is_shared_lock) in keys {
-            let blocks_shared_admission = is_shared_lock
-                && lock_wait_queues.is_some_and(|queues| queues.blocks_shared_admission(&k));
+            let mut blocked_by_admission_gate = false;
             match acquire_pessimistic_lock(
                 &mut txn,
                 &mut reader,
@@ -152,7 +150,11 @@ impl AcquirePessimisticLock {
                 self.allow_lock_with_conflict,
                 is_shared_lock,
                 self.is_shared_lock_upgrade,
-                blocks_shared_admission,
+                |key| {
+                    blocked_by_admission_gate =
+                        lock_wait_queues.is_some_and(|queues| queues.blocks_shared_admission(key));
+                    blocked_by_admission_gate
+                },
             ) {
                 Ok((key_res, old_value, key_locked)) => {
                     if !key_locked && !release_upgrade_keys.is_empty() {
@@ -178,8 +180,6 @@ impl AcquirePessimisticLock {
                         allow_lock_with_conflict: self.allow_lock_with_conflict,
                         is_shared_lock_upgrade: self.is_shared_lock_upgrade,
                     };
-                    let blocked_by_upgrader =
-                        blocks_shared_admission && !lock_info.get_shared_lock_infos().is_empty();
                     let mut lock_info = WriteResultLockInfo::new(
                         lock_info,
                         request_parameters,
@@ -187,30 +187,12 @@ impl AcquirePessimisticLock {
                         should_not_exist,
                         is_shared_lock,
                     );
-                    lock_info.blocked_by_upgrader = blocked_by_upgrader;
+                    lock_info.blocked_by_admission_gate = blocked_by_admission_gate;
                     encountered_locks.push(lock_info);
                     // Do not lock previously succeeded keys.
                     txn.clear();
                     res.0.clear();
                     res.push(PessimisticLockKeyResult::Waiting);
-                    break;
-                }
-                Err(MvccError(box MvccErrorInner::NotInShrinkMode(mut shared_locks))) => {
-                    // Clear previous mutations; for waiting requests, mark `shared_locks`
-                    // as shrink-only and write it back. A failed NOWAIT must not close an
-                    // otherwise open wrapper.
-                    let locked_raw_key = k.to_raw()?;
-                    debug_assert!(!self.is_shared_lock_upgrade);
-                    txn.clear();
-                    old_values.clear();
-                    res.0.clear();
-                    if self.wait_timeout.is_some() {
-                        shared_locks.set_shrink_only();
-                        txn.put_shared_locks(k, &shared_locks, false);
-                    }
-                    shrink_error = Some(MvccErrorInner::KeyIsLocked(
-                        shared_locks.into_lock_info(locked_raw_key),
-                    ));
                     break;
                 }
                 Err(e) => {
@@ -229,7 +211,7 @@ impl AcquirePessimisticLock {
                 for key in &release_upgrade_keys {
                     queues.release_upgrade_reservation_if_owner(key, start_ts);
                 }
-            } else if encountered_locks.is_empty() && shrink_error.is_none() {
+            } else if encountered_locks.is_empty() {
                 for key in &non_writing_upgrade_keys {
                     queues.release_upgrade_reservation_if_owner(key, start_ts);
                 }
@@ -257,11 +239,6 @@ impl AcquirePessimisticLock {
             } else {
                 res = Err(err)
             }
-        }
-        // Return KeyIsLocked when xlock encounters slock and tries to convert it to
-        // shrink-only.
-        if let Some(err) = shrink_error {
-            res = Err(StorageError::from(Error::from(MvccError::from(err))));
         }
 
         let rows = if res.is_ok() { total_keys } else { 0 };
@@ -540,8 +517,7 @@ mod tests {
         assert!(nowait_res.pr.get_key_lock_info().unwrap().is_shared_lock());
         assert!(!must_load_shared_lock(&mut engine, key).is_shrink_only());
 
-        // Acquire xlock on the same key, which should persist updated slock and return
-        // KeyIsLocked.
+        // The first conflict queues the writer without changing the wrapper.
         let res = must_process_acquire_pessimistic_cmd(
             &mut engine,
             &mut statistics,
@@ -552,31 +528,11 @@ mod tests {
             key,
             false,
         );
-        assert!(res.lock_info.is_empty());
-        assert!(!res.to_be_write.modifies.is_empty());
-        let lock_info = res
-            .pr
-            .get_key_lock_info()
-            .expect("expected shared lock info");
-        assert!(lock_info.is_shared_lock());
-
-        // Write updated slock back to engine.
-        engine.write(&ctx, res.to_be_write).unwrap();
-        let shared_locks = must_load_shared_lock(&mut engine, key);
-        assert!(shared_locks.is_shrink_only());
-
-        // Acquire xlock again on the same key, which should trigger lock waiting.
-        let res = must_process_acquire_pessimistic_cmd(
-            &mut engine,
-            &mut statistics,
-            ctx.clone(),
-            12,
-            12,
-            pk,
-            key,
-            false,
+        assert_eq!(res.lock_info.len(), 1);
+        assert_eq!(
+            res.lock_info[0].lock_info_pb.get_shared_lock_infos().len(),
+            2
         );
-        assert!(!res.lock_info.is_empty());
         assert!(res.to_be_write.modifies.is_empty());
         match &res.pr {
             ProcessResult::PessimisticLockRes { res } => {
@@ -587,7 +543,7 @@ mod tests {
             _ => panic!("unexpected process result"),
         }
 
-        // Acquire slock on the same key, which should also trigger lock waiting.
+        // Without a queued writer the wrapper is still open to readers.
         let res = must_process_acquire_pessimistic_cmd(
             &mut engine,
             &mut statistics,
@@ -598,16 +554,9 @@ mod tests {
             key,
             true,
         );
-        assert!(!res.lock_info.is_empty());
-        assert!(res.to_be_write.modifies.is_empty());
-        match &res.pr {
-            ProcessResult::PessimisticLockRes { res } => {
-                let res = res.as_ref().unwrap();
-                assert_eq!(res.0.len(), 1);
-                assert_eq!(res.0[0], PessimisticLockKeyResult::Waiting);
-            }
-            _ => panic!("unexpected process result"),
-        }
+        assert!(res.lock_info.is_empty());
+        engine.write(&ctx, res.to_be_write).unwrap();
+        assert_eq!(must_load_shared_lock(&mut engine, key).len(), 3);
     }
 
     #[test]

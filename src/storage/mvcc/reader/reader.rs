@@ -1201,7 +1201,7 @@ pub mod tests {
                 false,
                 false,
                 false,
-                false,
+                |_| false,
             )
             .unwrap();
             self.write(txn.into_modifies());
