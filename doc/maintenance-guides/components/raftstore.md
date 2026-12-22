@@ -15,6 +15,16 @@
   precedes the snapshot's Step1 notification. An independently destroyed source
   can release a `need_atomic` dependency only while its readiness flag is false;
   a ready source must finish through the atomic snapshot protocol.
+- Before snapshot cleanup, invalidate overlapping transactional and API V2
+  RawKV GC reads and exclude new ones until apply exits. Track physical key
+  ranges to cover Region merges, SST ingestion, and WriteBatch apply.
+  Drain overlapping GC writes before taking the compaction filter's ingest
+  latch so a stalled write can wait for compaction.
+- GC workers register the range before reading versions and validate it after
+  rate limiting while holding the guard through each direct write. RawKV GC
+  resumes at the first unprocessed version after an intermediate flush and
+  keeps the latest tombstone or expired version until its older versions
+  have been collected.
 
 ## Log Volume And Observability
 

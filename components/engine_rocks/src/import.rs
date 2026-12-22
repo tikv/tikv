@@ -1,6 +1,6 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
-use engine_traits::{ImportExt, IngestExternalFileOptions, Range, Result};
+use engine_traits::{GcRanges, ImportExt, IngestExternalFileOptions, Range, Result};
 use fail::fail_point;
 use rocksdb::IngestExternalFileOptions as RawIngestExternalFileOptions;
 use tikv_util::{range_latch::RangeLatchGuard, time::Instant};
@@ -23,6 +23,12 @@ impl ImportExt for RocksEngine {
         range: Option<Range<'_>>,
         force_allow_write: bool,
     ) -> Result<()> {
+        // Snapshot cleanup can ingest deletions for pending ranges beyond
+        // the incoming Region. Drain GC writes there before taking the latch.
+        let _gc_guard = range.map(|r| {
+            self.gc_ranges
+                .begin_snapshot_apply(r.start_key.to_vec()..r.end_key.to_vec())
+        });
         // Acquire latch to prevent concurrency with compaction-filter operations
         // when using RocksDB IngestExternalFileOptions.allow_write = true.
         let _region_inject_latch_guard = range.as_ref().map(|r| {
@@ -74,6 +80,10 @@ impl ImportExt for RocksEngine {
                 .observe(time_cost);
         }
         Ok(())
+    }
+
+    fn gc_ranges(&self) -> &GcRanges {
+        &self.gc_ranges
     }
 
     fn acquire_ingest_latch(&self, range: Range<'_>) -> RangeLatchGuard<'_> {

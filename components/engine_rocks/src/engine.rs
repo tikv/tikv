@@ -152,6 +152,7 @@ pub struct RocksEngine {
     // Used to ensure mutual exclusivity between compaction filter writes and the SST ingestion
     // operation.
     pub ingest_latch: Arc<RangeLatch>,
+    pub(crate) gc_ranges: engine_traits::GcRanges,
 }
 
 impl RocksEngine {
@@ -163,6 +164,7 @@ impl RocksEngine {
             _id: trace::TabletTraceId::new(db.path(), &db),
             db,
             ingest_latch: Arc::new(RangeLatch::new()),
+            gc_ranges: Default::default(),
         }
     }
 
