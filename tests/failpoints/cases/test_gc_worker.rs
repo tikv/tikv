@@ -1,7 +1,7 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    sync::{Arc, atomic::AtomicU64, mpsc},
+    sync::{Arc, Mutex, atomic::AtomicU64, mpsc},
     thread,
     time::Duration,
 };
@@ -226,13 +226,17 @@ fn test_gc_keys_racing_apply_snapshot() {
     test_raftstore::must_get_none(&engine, b"z29");
     assert!(engine.get_value_cf(CF_WRITE, &put).unwrap().is_none());
 
-    // Stall the batch after it has read the lone delete mark and before it
-    // writes, long enough for the snapshot to arrive.
-    let fp = "gc_keys_before_flush";
-    let (tx, rx) = mpsc::channel();
-    fail::cfg_callback(fp, move || {
-        tx.send(()).unwrap();
-        thread::sleep(Duration::from_secs(3));
+    // Pause the batch after it has read the lone delete mark and before it writes.
+    let flush_fp = "gc_keys_before_flush";
+    let (flush_tx, flush_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel::<()>();
+    let resume_rx = Mutex::new(resume_rx);
+    fail::cfg_callback(flush_fp, move || {
+        flush_tx.send(()).unwrap();
+        let _ = resume_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(30));
     })
     .unwrap();
     let scheduler = cluster.sim.rl().get_gc_worker(3).scheduler();
@@ -243,12 +247,39 @@ fn test_gc_keys_racing_apply_snapshot() {
             region_info_provider: Arc::new(FixedRegionInfoProvider(region)),
         })
         .unwrap();
-    rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    cluster.clear_send_filters();
+    flush_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
-    // Wait for both the batch to finish and the snapshot to be applied.
-    thread::sleep(Duration::from_secs(5));
-    fail::remove(fp);
+    let (apply_tx, apply_rx) = mpsc::channel();
+    fail::cfg_callback("region_apply_snap", move || {
+        let _ = apply_tx.send(());
+    })
+    .unwrap();
+    let (applied_tx, applied_rx) = mpsc::channel();
+    fail::cfg_callback("apply_snapshot_finished", move || {
+        let _ = applied_tx.send(());
+    })
+    .unwrap();
+    cluster.clear_send_filters();
+    apply_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    // Without the fix the apply finishes here, while the batch is still paused.
+    // With it the apply waits for the batch, so this times out.
+    let applied_early = applied_rx.recv_timeout(Duration::from_secs(3)).is_ok();
+    resume_tx.send(()).unwrap();
+    if !applied_early {
+        applied_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+    // The GC worker runs tasks in order, so the batch has finished once this runs.
+    let (done_tx, done_rx) = mpsc::channel();
+    scheduler
+        .schedule(GcTask::Validate(Box::new(move |_, _| {
+            done_tx.send(()).unwrap();
+        })))
+        .unwrap();
+    done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    fail::remove(flush_fp);
+    fail::remove("region_apply_snap");
+    fail::remove("apply_snapshot_finished");
+
     must_get_equal(&engine, b"z29", b"v");
     // Both versions were restored by the snapshot, so both must survive.
     must_get_cf(&engine, CF_WRITE, &put);
