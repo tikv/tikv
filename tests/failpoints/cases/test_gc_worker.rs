@@ -13,8 +13,8 @@ use api_version::{ApiV2, KvFormat, RawValue};
 use crossbeam::channel::bounded;
 use engine_rocks::RocksEngine;
 use engine_traits::{
-    CF_DEFAULT, CF_WRITE, Mutable, Peekable, RaftEngineReadOnly, SyncMutable, WriteBatch,
-    WriteBatchExt,
+    CF_DEFAULT, CF_WRITE, ImportExt, Mutable, Peekable, RaftEngineReadOnly, SyncMutable,
+    WriteBatch, WriteBatchExt,
 };
 use grpcio::{ChannelBuilder, Environment};
 use keys::data_key;
@@ -107,6 +107,84 @@ fn test_raw_gc_snapshot_apply_after_merge() {
 #[test]
 fn test_raw_gc_snapshot_apply_during_intermediate_flush() {
     test_gc_snapshot_apply(GcSnapshotCase::IntermediateFlush, true);
+}
+
+#[test]
+fn test_raw_gc_single_key_across_flushes() {
+    const TIMEOUT: Duration = Duration::from_secs(30);
+    let mut cluster = new_server_cluster_with_api_ver(0, 1, ApiVersion::V2);
+    cluster.cfg.gc.enable_compaction_filter = false;
+    cluster.cfg.gc.num_threads = 1;
+    cluster.run();
+    cluster.must_put(b"z", b"ready");
+    let db = cluster.get_engine(1);
+    let scheduler = cluster.sim.rl().get_gc_worker(1).scheduler();
+    let provider = cluster.sim.rl().region_info_accessors[&1].clone();
+
+    let key = Key::from_raw(b"r-long-history");
+    let version = |ts: u64| data_key(key.clone().append_ts(ts.into()).as_encoded());
+    let delete_size = Modify::Delete(CF_DEFAULT, key.clone().append_ts(1.into())).size();
+    let batch = MAX_RAW_WRITE_SIZE.div_ceil(delete_size) as u64;
+    // Two full batches of old versions, then one more old version and
+    // the newest version below the safe point.
+    let latest = 2 * batch + 2;
+    let safe_point = latest + 1;
+    for (is_delete, expire_ts) in [(true, None), (false, Some(1)), (false, None)] {
+        let mut wb = db.write_batch();
+        for ts in 1..=safe_point {
+            let value = ApiV2::encode_raw_value(RawValue {
+                user_value: b"v".as_slice(),
+                expire_ts: if ts == latest { expire_ts } else { None },
+                is_delete: ts == latest && is_delete,
+            });
+            wb.put_cf(CF_DEFAULT, &version(ts), &value).unwrap();
+        }
+        wb.write().unwrap();
+
+        let (tx, rx) = bounded(4);
+        let _hook = fail::FailGuard::with_callback("gc_keys_before_write", {
+            let db = db.clone();
+            let marker = version(latest);
+            let flushes = AtomicUsize::new(0);
+            move || {
+                if flushes.fetch_add(1, Ordering::Relaxed) >= 3 {
+                    // Bound the regression even if GC keeps replaying its first batch.
+                    let _apply = db
+                        .gc_ranges()
+                        .begin_snapshot_apply(marker.clone()..keys::next_key(&marker));
+                }
+                let _ = tx.try_send(db.get_value_cf(CF_DEFAULT, &marker).unwrap().is_some());
+            }
+        })
+        .unwrap();
+        scheduler
+            .schedule(GcTask::RawGcKeys {
+                keys: vec![key.clone()],
+                safe_point: safe_point.into(),
+                region_info_provider: Arc::new(provider.clone()),
+            })
+            .unwrap();
+        // Wait for the task to start before queueing a completion barrier on
+        // the single GC worker.
+        assert!(rx.recv_timeout(TIMEOUT).unwrap());
+        let (done_tx, done_rx) = bounded(1);
+        scheduler
+            .schedule(GcTask::Validate(Box::new(move |_, _| {
+                let _ = done_tx.send(());
+            })))
+            .unwrap();
+        done_rx.recv_timeout(TIMEOUT).unwrap();
+        // The newest version must still exist before both remaining writes.
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![true, true]);
+        for ts in 1..=safe_point {
+            let keep = ts == safe_point || (ts == latest && !is_delete && expire_ts.is_none());
+            assert_eq!(
+                db.get_value_cf(CF_DEFAULT, &version(ts)).unwrap().is_some(),
+                keep,
+                "ts={ts}"
+            );
+        }
+    }
 }
 
 // Seed enough versions to fill a GC write batch, and return the first version

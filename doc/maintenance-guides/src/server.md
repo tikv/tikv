@@ -173,6 +173,10 @@ High-risk service contracts:
   validate the registration after rate limiting in the shared direct-write
   helper and hold its per-batch lock through each intermediate or final write.
   Abort the remaining batch if a snapshot invalidated the read.
+- When a RawKV key spans multiple write batches, resume at its first
+  unprocessed version in the same read snapshot. Keep its newest version below
+  the safe point if live. If deleted or expired, remove that version only after
+  collecting all older versions of the key.
 - Auto-compaction must estimate reclaimable default-CF bytes only from stale
   value-bearing MVCC versions. Tombstones and MVCC Delete records do not own
   default-CF values and must not inflate that estimate.

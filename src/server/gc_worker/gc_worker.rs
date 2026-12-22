@@ -242,6 +242,16 @@ impl MvccRaw {
     }
 }
 
+#[derive(Default)]
+struct RawGcKeyState {
+    info: GcInfo,
+    // The first version that has not been processed in this snapshot.
+    resume_key: Option<Key>,
+    // Keep a tombstone or expired latest version until all older versions
+    // have been collected.
+    obsolete_latest: Option<Key>,
+}
+
 // There are two cases:
 // 1. If `keys` has more than two keys, return the regions covered by the range
 // [keys.first(), keys.last()]
@@ -612,11 +622,11 @@ impl<E: Engine> GcRunnerCore<E> {
         // Region and intermediate flush in the batch, just like transactional GC.
         let gc_range = self.track_gc_range(&range_start_key, &range_end_key)?;
         let mut region_modifies = HashMap::default();
-        let mut gc_info = GcInfo::default();
+        let mut state = RawGcKeyState::default();
         let mut keys = keys.into_iter().peekable();
         for region in regions {
             let mut raw_modifies = MvccRaw::new();
-            let mut snapshot = self.get_snapshot(self.store_id, &region)?;
+            let snapshot = self.get_snapshot(self.store_id, &region)?;
 
             let mut keys_in_region = get_keys_in_region(&mut keys, &region).into_iter();
             let mut next_gc_key = keys_in_region.next();
@@ -627,15 +637,16 @@ impl<E: Engine> GcRunnerCore<E> {
                     &range_start_key,
                     &range_end_key,
                     &mut raw_modifies,
-                    &mut snapshot,
-                    &mut gc_info,
+                    &snapshot,
+                    &mut state,
                 ) {
                     GC_KEY_FAILURES.inc();
                     error!(?e; "Raw GC meets failure"; "key" => %key,);
                     // Switch to the next key if meets failure.
-                    gc_info.is_completed = true;
+                    state.info.is_completed = true;
                 }
 
+                let gc_info = &state.info;
                 if gc_info.is_completed {
                     if gc_info.found_versions >= GC_LOG_FOUND_VERSION_THRESHOLD {
                         debug!(
@@ -653,7 +664,7 @@ impl<E: Engine> GcRunnerCore<E> {
                     gc_info.report_metrics(STAT_RAW_KEYMODE);
 
                     next_gc_key = keys_in_region.next();
-                    gc_info = GcInfo::default();
+                    state = RawGcKeyState::default();
                 } else {
                     region_modifies.insert(region.id, raw_modifies);
                     // Flush writeBatch to engine.
@@ -689,54 +700,61 @@ impl<E: Engine> GcRunnerCore<E> {
         range_start_key: &Key,
         range_end_key: &Key,
         raw_modifies: &mut MvccRaw,
-        kv_snapshot: &mut <E as Engine>::Snap,
-        gc_info: &mut GcInfo,
+        kv_snapshot: &<E as Engine>::Snap,
+        state: &mut RawGcKeyState,
     ) -> Result<()> {
-        let start_key = key.clone().append_ts(safe_point.prev());
+        let resume_key = state.resume_key.take();
+        let mut remove_older = resume_key.is_some();
+        let start_key = resume_key.unwrap_or_else(|| key.clone().append_ts(safe_point.prev()));
         let mut cursor = CursorBuilder::new(kv_snapshot, CF_DEFAULT)
             .range(Some(range_start_key.clone()), Some(range_end_key.clone()))
             .build()?;
         let mut statistics = CfStatistics::default();
         cursor.seek(&start_key, &mut statistics)?;
 
-        let mut remove_older = false;
-        let mut latest_version_key = None;
         let current_ts = ttl_current_ts();
 
         while cursor.valid()? {
-            gc_info.found_versions += 1;
             let current_key = cursor.key(&mut statistics);
             if !Key::is_user_key_eq(current_key, key.as_encoded()) {
                 break;
             }
 
             if raw_modifies.write_size >= MAX_RAW_WRITE_SIZE {
+                if remove_older {
+                    state.resume_key = Some(Key::from_encoded_slice(current_key));
+                }
                 let cf_stats = self.mut_stats(GcKeyMode::raw).mut_cf_statistics(CF_DEFAULT);
                 cf_stats.add(&statistics);
                 return Ok(());
             }
 
+            state.info.found_versions += 1;
             if remove_older {
-                self.delete_raws(Key::from_encoded_slice(current_key), raw_modifies, gc_info);
+                self.delete_raws(
+                    Key::from_encoded_slice(current_key),
+                    raw_modifies,
+                    &mut state.info,
+                );
             } else {
                 remove_older = true;
 
                 let value = ApiV2::decode_raw_value(cursor.value(&mut statistics))?;
                 // It's deleted or expired.
                 if !value.is_valid(current_ts) {
-                    latest_version_key = Some(Key::from_encoded_slice(current_key));
+                    state.obsolete_latest = Some(Key::from_encoded_slice(current_key));
                 }
             }
             cursor.next(&mut statistics);
         }
 
-        gc_info.is_completed = true;
+        state.info.is_completed = true;
 
         let cf_stats = self.mut_stats(GcKeyMode::raw).mut_cf_statistics(CF_DEFAULT);
         cf_stats.add(&statistics);
 
-        if let Some(to_del_key) = latest_version_key {
-            self.delete_raws(to_del_key, raw_modifies, gc_info);
+        if let Some(to_del_key) = state.obsolete_latest.take() {
+            self.delete_raws(to_del_key, raw_modifies, &mut state.info);
         }
 
         Ok(())
