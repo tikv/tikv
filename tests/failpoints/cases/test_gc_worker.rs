@@ -249,9 +249,9 @@ fn test_gc_keys_racing_apply_snapshot() {
         .unwrap();
     flush_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
-    let (apply_tx, apply_rx) = mpsc::channel();
-    fail::cfg_callback("region_apply_snap", move || {
-        let _ = apply_tx.send(());
+    let (wait_tx, wait_rx) = mpsc::channel();
+    fail::cfg_callback("range_latch_wait", move || {
+        let _ = wait_tx.send(());
     })
     .unwrap();
     let (applied_tx, applied_rx) = mpsc::channel();
@@ -260,14 +260,11 @@ fn test_gc_keys_racing_apply_snapshot() {
     })
     .unwrap();
     cluster.clear_send_filters();
-    apply_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    // Without the fix the apply finishes here, while the batch is still paused.
-    // With it the apply waits for the batch, so this times out.
-    let applied_early = applied_rx.recv_timeout(Duration::from_secs(3)).is_ok();
+    // Resume the batch only once the snapshot apply is waiting for it. This
+    // times out if the apply does not wait.
+    wait_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     resume_tx.send(()).unwrap();
-    if !applied_early {
-        applied_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    }
+    applied_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     // The GC worker runs tasks in order, so the batch has finished once this runs.
     let (done_tx, done_rx) = mpsc::channel();
     scheduler
@@ -277,7 +274,7 @@ fn test_gc_keys_racing_apply_snapshot() {
         .unwrap();
     done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     fail::remove(flush_fp);
-    fail::remove("region_apply_snap");
+    fail::remove("range_latch_wait");
     fail::remove("apply_snapshot_finished");
 
     must_get_equal(&engine, b"z29", b"v");

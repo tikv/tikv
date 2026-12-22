@@ -117,6 +117,7 @@ impl RangeLatch {
             }
             drop(range_latches);
 
+            fail::fail_point!("range_latch_wait");
             // Wait for all overlapping ranges to be released
             for (_, (mutex, (..))) in overlapping_ranges {
                 let _guard = mutex.lock().unwrap();
