@@ -12,39 +12,39 @@ pub struct GcRanges(Arc<Mutex<Vec<Arc<TrackedRange>>>>);
 
 #[derive(Debug)]
 struct TrackedRange {
-    keys: Range<Vec<u8>>,
+    key_range: Range<Vec<u8>>,
     applying: bool,
     valid: Mutex<bool>,
 }
 
 impl TrackedRange {
     fn overlaps(&self, other: &Range<Vec<u8>>) -> bool {
-        self.keys.start < other.end && other.start < self.keys.end
+        self.key_range.start < other.end && other.start < self.key_range.end
     }
 }
 
 impl GcRanges {
     /// Register before taking the GC read snapshot.
-    pub fn track_gc(&self, keys: Range<Vec<u8>>) -> Option<GcRangeGuard> {
+    pub fn track_gc(&self, key_range: Range<Vec<u8>>) -> Option<GcRangeGuard> {
         let mut ranges = self.0.lock().unwrap();
-        if ranges.iter().any(|r| r.applying && r.overlaps(&keys)) {
+        if ranges.iter().any(|r| r.applying && r.overlaps(&key_range)) {
             return None;
         }
-        Some(self.insert(&mut ranges, keys, false))
+        Some(self.insert(&mut ranges, key_range, false))
     }
 
     /// Exclude new batches and invalidate earlier reads. Wait for writes
     /// already in progress without blocking unrelated ranges. Never hold the
     /// compaction filter's ingest latch while waiting for RocksDB writes,
     /// which may themselves be stalled on compaction.
-    pub fn begin_snapshot_apply(&self, keys: Range<Vec<u8>>) -> impl Drop + use<> {
+    pub fn begin_snapshot_apply(&self, key_range: Range<Vec<u8>>) -> impl Drop + use<> {
         let mut ranges = self.0.lock().unwrap();
         let pending: Vec<_> = ranges
             .iter()
-            .filter(|r| !r.applying && r.overlaps(&keys))
+            .filter(|r| !r.applying && r.overlaps(&key_range))
             .cloned()
             .collect();
-        let guard = self.insert(&mut ranges, keys, true);
+        let guard = self.insert(&mut ranges, key_range, true);
         drop(ranges);
         for batch in pending {
             *batch.valid.lock().unwrap() = false;
@@ -55,11 +55,11 @@ impl GcRanges {
     fn insert(
         &self,
         ranges: &mut Vec<Arc<TrackedRange>>,
-        keys: Range<Vec<u8>>,
+        key_range: Range<Vec<u8>>,
         applying: bool,
     ) -> GcRangeGuard {
         let range = Arc::new(TrackedRange {
-            keys,
+            key_range,
             applying,
             valid: Mutex::new(true),
         });
@@ -106,8 +106,8 @@ mod tests {
         };
 
         let ranges = GcRanges::default();
-        let keys = vec![1]..vec![3];
-        let gc = ranges.track_gc(keys.clone()).unwrap();
+        let key_range = vec![1]..vec![3];
+        let gc = ranges.track_gc(key_range.clone()).unwrap();
         let writing = gc.lock_for_write().unwrap();
         let worker = ranges.clone();
         let apply = thread::spawn(move || worker.begin_snapshot_apply(vec![2]..vec![4]));
@@ -115,7 +115,7 @@ mod tests {
         // Wait until the snapshot has excluded new reads. It must still
         // wait for the outstanding write, while unrelated GC can proceed.
         let deadline = Instant::now() + Duration::from_secs(5);
-        while ranges.track_gc(keys.clone()).is_some() {
+        while ranges.track_gc(key_range.clone()).is_some() {
             assert!(Instant::now() < deadline);
             thread::yield_now();
         }
