@@ -40,6 +40,7 @@ use crossbeam::utils::CachePadded;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use futures::{FutureExt as _, StreamExt, compat::Future01CompatExt};
 use kvproto::{
+    deadlock::RequestedLockMode,
     kvrpcpb::{self, CommandPri, Context, DiskFullOpt},
     pdpb::QueryKind,
 };
@@ -1159,7 +1160,15 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         let wait_timeout = lock_info.parameters.wait_timeout;
         let allow_lock_with_conflict = lock_info.parameters.allow_lock_with_conflict;
 
+        let requested_lock_mode = if lock_info.parameters.is_shared_lock_upgrade {
+            RequestedLockMode::Upgrade
+        } else if lock_info.is_shared_lock_request {
+            RequestedLockMode::Shared
+        } else {
+            RequestedLockMode::Exclusive
+        };
         let diag_ctx = DiagnosticContext {
+            requested_lock_mode,
             key: lock_info.key.to_raw().unwrap(),
             resource_group_tag: ctx.get_resource_group_tag().into(),
             tracker,
