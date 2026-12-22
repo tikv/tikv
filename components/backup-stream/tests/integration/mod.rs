@@ -603,7 +603,7 @@ mod all {
                 .range_router
                 .get_task_handler("flush_status_tso_failure")
                 .unwrap();
-            task.set_flushing_status(true);
+            task.try_start_flush().unwrap();
             ep.run_task(Task::Flush(task.instance_id()));
             true
         });

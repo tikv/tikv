@@ -8,11 +8,12 @@ use std::{
     result,
     sync::{
         Arc, RwLock as SyncRwLock, Weak,
-        atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
+use crossbeam_utils::atomic::AtomicCell;
 use dashmap::DashMap;
 use encryption::{BackupEncryptionManager, EncrypterReader, Iv, MultiMasterKeyBackend};
 use encryption_export::create_async_backend;
@@ -758,16 +759,14 @@ impl RouterInner {
             "size_limit" => file_size_limit,
         );
         let cur_size = task_handler.total_size();
-        if cur_size > file_size_limit && !task_handler.is_flushing() {
+        if cur_size > file_size_limit && task_handler.try_start_flush().is_ok() {
             info!("try flushing task"; "task" => %task, "size" => %cur_size);
-            if task_handler.set_flushing_status_cas(false, true).is_ok() {
-                if let Err(e) = self
-                    .scheduler
-                    .schedule(Task::Flush(task_handler.instance_id()))
-                {
-                    error!("backup stream schedule task failed"; "error" => ?e);
-                    task_handler.set_flushing_status(false);
-                }
+            if let Err(e) = self
+                .scheduler
+                .schedule(Task::Flush(task_handler.instance_id()))
+            {
+                error!("backup stream schedule task failed"; "error" => ?e);
+                task_handler.finish_flush();
             }
         }
     }
@@ -821,9 +820,7 @@ impl RouterInner {
 
             // if stream task need flush this time, schedule Task::Flush, or update time
             // justly.
-            if task_info.should_flush(&max_flush_interval)
-                && task_info.set_flushing_status_cas(false, true).is_ok()
-            {
+            if task_info.should_flush(&max_flush_interval) && task_info.try_start_flush().is_ok() {
                 info!(
                     "backup stream trigger flush task by tick";
                     "task" => ?task_info,
@@ -834,7 +831,7 @@ impl RouterInner {
                     .schedule(Task::Flush(task_info.instance_id()))
                 {
                     error!("backup stream schedule task failed"; "error" => ?e);
-                    task_info.set_flushing_status(false);
+                    task_info.finish_flush();
                 }
             }
         }
@@ -988,6 +985,14 @@ impl PartialEq for TaskInstanceId {
 
 impl Eq for TaskInstanceId {}
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FlushState {
+    Idle,
+    Flushing,
+    /// The flush failed fatally. Only the pause report can be retried.
+    PendingPause,
+}
+
 /// StreamTaskHandler acts on the events for the backup stream task.
 /// It writes the key value pair changes from raft store to local temp files and
 /// flushes it to the external storage.
@@ -1007,13 +1012,7 @@ pub struct StreamTaskHandler {
     min_resolved_ts: TimeStamp,
     /// Total size of all temporary files in byte.
     total_size: AtomicUsize,
-    /// This should only be set to `true` by `compare_and_set(current=false,
-    /// value=true)`. The thread who setting it to `true` takes the
-    /// responsibility of sending the request to the scheduler for flushing
-    /// the files then.
-    ///
-    /// If the request failed, that thread can set it to `false` back then.
-    flushing: AtomicBool,
+    flush_state: AtomicCell<FlushState>,
     /// This counts how many times this task has failed to flush.
     flush_fail_count: AtomicUsize,
     /// global checkpoint ts for this task.
@@ -1046,7 +1045,7 @@ impl std::fmt::Debug for StreamTaskHandler {
             .field("task", &self.task.info.name)
             .field("min_resolved_ts", &self.min_resolved_ts)
             .field("total_size", &self.total_size)
-            .field("flushing", &self.flushing)
+            .field("flush_state", &self.flush_state.load())
             .finish()
     }
 }
@@ -1078,7 +1077,7 @@ impl StreamTaskHandler {
             pending_retry: Default::default(),
             last_flush_time: AtomicPtr::new(Box::into_raw(Box::new(Instant::now()))),
             total_size: AtomicUsize::new(0),
-            flushing: AtomicBool::new(false),
+            flush_state: AtomicCell::new(FlushState::Idle),
             flush_fail_count: AtomicUsize::new(0),
             global_checkpoint_ts: AtomicU64::new(start_ts),
             merged_file_size_limit,
@@ -1109,7 +1108,7 @@ impl StreamTaskHandler {
             pending_retry: Default::default(),
             last_flush_time: AtomicPtr::new(Box::into_raw(Box::new(Instant::now()))),
             total_size: AtomicUsize::new(0),
-            flushing: AtomicBool::new(false),
+            flush_state: AtomicCell::new(FlushState::Idle),
             flush_fail_count: AtomicUsize::new(0),
             global_checkpoint_ts: AtomicU64::new(start_ts),
             merged_file_size_limit,
@@ -1208,13 +1207,20 @@ impl StreamTaskHandler {
         }
     }
 
-    pub fn set_flushing_status_cas(&self, expect: bool, new: bool) -> result::Result<bool, bool> {
-        self.flushing
-            .compare_exchange(expect, new, Ordering::SeqCst, Ordering::SeqCst)
+    /// The caller that claims the flush must schedule it or release it on
+    /// failure.
+    pub fn try_start_flush(&self) -> result::Result<(), FlushState> {
+        self.flush_state
+            .compare_exchange(FlushState::Idle, FlushState::Flushing)
+            .map(|_| ())
     }
 
-    pub fn set_flushing_status(&self, set_flushing: bool) {
-        self.flushing.store(set_flushing, Ordering::SeqCst);
+    pub(crate) fn finish_flush(&self) {
+        self.flush_state.store(FlushState::Idle);
+    }
+
+    pub(crate) fn mark_pending_pause(&self) {
+        self.flush_state.store(FlushState::PendingPause);
     }
 
     pub fn update_flush_time(&self) {
@@ -1235,7 +1241,7 @@ impl StreamTaskHandler {
     }
 
     pub fn is_flushing(&self) -> bool {
-        self.flushing.load(Ordering::SeqCst)
+        self.flush_state.load() == FlushState::Flushing
     }
 
     pub(crate) fn take_retry(&self) -> Option<FlushBatch> {
@@ -2366,7 +2372,7 @@ mod tests {
             task_handler.on_events(kv_events).await.unwrap();
         }
         // do_flush
-        task_handler.set_flushing_status(true);
+        task_handler.try_start_flush().unwrap();
         let cx = flush_context(TimeStamp::new(1), 1);
         task_handler.do_flush(FlushRequest::New(cx)).await.unwrap();
         assert!(task_handler.files.read().await.is_empty());
@@ -2572,7 +2578,7 @@ mod tests {
             .await
             .unwrap();
         let task = router.get_task_handler("nothing").unwrap();
-        task.set_flushing_status_cas(false, true).unwrap();
+        task.try_start_flush().unwrap();
         let ts = TimeStamp::compose(TimeStamp::physical_now(), 42);
         let cx = flush_context(ts, ts.into_inner());
         let (rts, _) = task.do_flush(FlushRequest::New(cx)).await.unwrap();
@@ -3040,12 +3046,8 @@ mod tests {
         let t = router.get_task_handler("race").unwrap();
         router.on_events(events_before_flush).await;
 
-        // make generate temp files ***happen after*** moving files to flushing_files
-        // and read flush file ***happen between*** genenrate file name and
-        // write kv to file. T1 is write thread. T2 is flush thread
-        // The order likes
-        // [T1] generate file name -> [T2] moving files to flushing_files -> [T1] write
-        // kv to file -> [T2] read flush file.
+        // Write to the same file key after the first batch is sealed but
+        // before the uploader opens its files for reading.
         fail::cfg_callback("after_write_to_file", move || {
             fp_tx.send(()).unwrap();
         })
@@ -3064,22 +3066,18 @@ mod tests {
 
         let cx = flush_context(TimeStamp::max(), 1);
         let handler = t.clone();
-        // set flush status to true, because we disabled the auto flush.
-        t.set_flushing_status(true);
-        let _ = tokio::join!(
-            // do flush in another thread
-            tokio::spawn(async move {
-                handler.do_flush(FlushRequest::New(cx)).await.unwrap();
-            }),
-            router.on_events(events_after_flush)
-        );
+        // Keep automatic flushes out of both manual attempts.
+        t.try_start_flush().unwrap();
+        let first_flush =
+            tokio::spawn(async move { handler.do_flush(FlushRequest::New(cx)).await });
+        router.on_events(events_after_flush).await;
+        let result = first_flush.await;
         fail::remove("after_write_to_file");
         fail::remove("before_generate_temp_file");
         fail::remove("after_moving_to_flushing_files");
         fail::remove("temp_file_name_timestamp");
+        result.expect("first flush task panicked")?;
 
-        // set flush status to true, because we disabled the auto flush.
-        t.set_flushing_status(true);
         let cx = flush_context(TimeStamp::max(), 2);
         t.do_flush(FlushRequest::New(cx)).await?;
         assert_eq!(t.files.read().await.len(), 0,);
@@ -3166,7 +3164,7 @@ mod tests {
         //
         let kv_events = build_kv_event(0, 1000000);
         task_handler.on_events(kv_events.clone()).await?;
-        task_handler.set_flushing_status(true);
+        task_handler.try_start_flush().unwrap();
         let start = Instant::now();
         let cx = flush_context(TimeStamp::new(1), 1);
         task_handler.do_flush(FlushRequest::New(cx)).await?;

@@ -66,8 +66,8 @@ use crate::{
     metrics::{self, TaskStatus},
     observer::BackupStreamObserver,
     router::{
-        self, ApplyEvents, FlushContext, FlushRequest, Router, StreamTaskHandler, TaskInstanceId,
-        TaskSelector, TaskSelectorRef,
+        self, ApplyEvents, FlushContext, FlushRequest, FlushState, Router, StreamTaskHandler,
+        TaskInstanceId, TaskSelector, TaskSelectorRef,
     },
     subscription_manager::{RegionSubscriptionManager, ResolvedRegions},
     subscription_track::{Ref, RefMut, ResolveResult, SubscriptionTracer},
@@ -137,9 +137,6 @@ pub struct Endpoint<S, R, E: KvEngine, PDC> {
     pub abort_last_storage_save: Option<AbortHandle>,
     pub initial_scan_semaphore: Arc<Semaphore>,
     flush_done_subscribers: HashMap<String, (TaskInstanceId, Sender<FlushResult>)>,
-    /// A fatal flush keeps admission closed while pause reporting is retried.
-    /// Unlike an in-flight flush, it has no future completion to wait for.
-    pending_flush_pause: Option<TaskInstanceId>,
     /// Tracks the last issued `flush_ts` to guarantee monotonicity across
     last_flush_ts: u64,
 }
@@ -248,7 +245,6 @@ where
             checkpoint_mgr,
             abort_last_storage_save: None,
             flush_done_subscribers: Default::default(),
-            pending_flush_pause: None,
             last_flush_ts: 0,
         };
         ep.pool.spawn(root!(ep.min_ts_worker()));
@@ -887,7 +883,7 @@ where
     /// by the task temporarily.
     fn unload_task(&mut self, task: &str) -> Option<StreamBackupTaskInfo> {
         // A delayed pause or removal for another task must not clear the
-        // current task's subscriptions, pending progress or fatal flush state.
+        // current task's subscriptions or pending progress.
         if !self.range_router.has_task(task) {
             return None;
         }
@@ -901,7 +897,6 @@ where
         // only the checkpoints already published by a completed flush.
         drop(self.checkpoint_mgr.freeze());
         self.flush_done_subscribers.remove(task);
-        self.pending_flush_pause = None;
         info
     }
 
@@ -1040,7 +1035,9 @@ where
     pub fn on_force_flush(&mut self, task: TaskSelectorRef<'_>, sender: Sender<FlushResult>) {
         let handlers: Vec<_> = self.range_router.select_task_handler(task).collect();
         for handler in handlers {
-            if self.pending_flush_pause.as_ref() == Some(&handler.instance_id()) {
+            let admission = handler.try_start_flush();
+            if admission == Err(FlushState::PendingPause) {
+                // A fatal flush has already completed, so no waiter can be notified.
                 let _ = sender.try_send(FlushResult {
                     task: handler.task.info.name.clone(),
                     error: Some(Box::new(Error::Other(box_err!(
@@ -1050,7 +1047,7 @@ where
                 continue;
             }
             self.subscribe_flush_done(&handler, sender.clone());
-            if handler.set_flushing_status_cas(false, true).is_ok() {
+            if admission.is_ok() {
                 self.start_flush(handler);
             }
         }
@@ -1074,7 +1071,7 @@ where
                         handler.task.info.name
                     )))),
                 };
-                handler.set_flushing_status(false);
+                handler.finish_flush();
                 let waiter = self.take_flush_waiter(&handler.instance_id(), &result.task);
                 self.notify_flush_done(waiter, result);
                 return;
@@ -1304,13 +1301,13 @@ where
                 if handler.should_pause_after_failure() {
                     // Keep admission closed even if reporting the fatal error
                     // fails and the endpoint must retry pausing the task.
-                    self.pending_flush_pause = Some(instance_id);
+                    handler.mark_pending_pause();
                     self.on_fatal_error(&handler, error);
                     return self.notify_flush_done(waiter, result);
                 }
             }
             // Keep admission closed until this batch has been published.
-            handler.set_flushing_status(false);
+            handler.finish_flush();
         }
         self.notify_flush_done(waiter, result);
     }

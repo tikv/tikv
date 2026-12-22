@@ -27,7 +27,7 @@ mod all {
             keys::{KeyValue, MetaKey},
             store::{Keys, MetaStore},
         },
-        router::{StreamTaskHandler, TaskSelector},
+        router::{FlushState, StreamTaskHandler, TaskSelector},
     };
     use encryption::{FileConfig, MasterKeyConfig};
     use futures::executor::block_on;
@@ -662,7 +662,7 @@ mod all {
         for _ in 0..30 {
             fail_flush(suite);
         }
-        assert!(old.is_flushing());
+        assert_eq!(old.try_start_flush(), Err(FlushState::PendingPause));
         let mut rx = force_flush(suite);
         suite.sync();
         // No flush can complete while the pause report is pending.
