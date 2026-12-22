@@ -6,7 +6,6 @@ use tipb::FieldType;
 
 use super::{
     Error, Result,
-    collation::{Charset, CharsetUtf8mb4},
     mysql::{DEFAULT_FSP, RoundMode, charset::MULTI_BYTES_CHARSETS},
 };
 // use crate::{self, FieldTypeTp, UNSPECIFIED_LENGTH};
@@ -738,13 +737,19 @@ pub fn produce_str_with_specified_tp<'a>(
     // we need to calculate the char count and truncate to flen chars if it is
     // too long.
     if MULTI_BYTES_CHARSETS.contains(chs) {
-        let (mut char_count, mut offset, mut truncate_pos) = (0, 0, 0);
-        while let Some((_, width)) = CharsetUtf8mb4::decode_one(&s[offset..]) {
-            offset += width;
-            char_count += 1;
-            if char_count == flen {
-                truncate_pos = offset;
-            }
+        // Every character takes at least one byte.
+        if s.len() <= flen {
+            return Ok(s);
+        }
+        let (mut char_count, mut truncate_pos) = (0, 0);
+        // Like TiDB, count every malformed byte as one character.
+        for chunk in s.utf8_chunks() {
+            let (valid, invalid_len) = (chunk.valid().chars(), chunk.invalid().len());
+            let kept = valid.clone().take(flen.saturating_sub(char_count));
+            truncate_pos += kept.map(char::len_utf8).sum::<usize>();
+            char_count += valid.count();
+            truncate_pos += invalid_len.min(flen.saturating_sub(char_count));
+            char_count += invalid_len;
         }
         if char_count <= flen {
             return Ok(s);
@@ -2357,9 +2362,9 @@ mod tests {
             ),
             (
                 vec![0xE2, 0x82, 0x41],
-                1,
+                2,
                 charset::CHARSET_UTF8MB4,
-                vec![0xE2],
+                vec![0xE2, 0x82],
             ),
         ];
 
