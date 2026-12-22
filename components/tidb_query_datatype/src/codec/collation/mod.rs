@@ -14,6 +14,7 @@ use std::{
 use codec::prelude::*;
 use num::Unsigned;
 
+pub(crate) use self::charset::CharsetUtf8mb4;
 use crate::codec::{
     Result,
     data_type::{Bytes, BytesGuard, BytesRef, BytesWriter},

@@ -6,6 +6,7 @@ use tipb::FieldType;
 
 use super::{
     Error, Result,
+    collation::{Charset, CharsetUtf8mb4},
     mysql::{DEFAULT_FSP, RoundMode, charset::MULTI_BYTES_CHARSETS},
 };
 // use crate::{self, FieldTypeTp, UNSPECIFIED_LENGTH};
@@ -737,18 +738,14 @@ pub fn produce_str_with_specified_tp<'a>(
     // we need to calculate the char count and truncate to flen chars if it is
     // too long.
     if MULTI_BYTES_CHARSETS.contains(chs) {
-        let (char_count, truncate_pos) = {
-            let s = &String::from_utf8_lossy(&s);
-            let mut truncate_pos = 0;
-            s.chars().take(flen).for_each(|utf8_char| {
-                if utf8_char == char::REPLACEMENT_CHARACTER {
-                    truncate_pos += 1;
-                } else {
-                    truncate_pos += utf8_char.len_utf8();
-                }
-            });
-            (s.chars().count(), truncate_pos)
-        };
+        let (mut char_count, mut offset, mut truncate_pos) = (0, 0, 0);
+        while let Some((_, width)) = CharsetUtf8mb4::decode_one(&s[offset..]) {
+            offset += width;
+            char_count += 1;
+            if char_count == flen {
+                truncate_pos = offset;
+            }
+        }
         if char_count <= flen {
             return Ok(s);
         }
@@ -2334,6 +2331,36 @@ mod tests {
             ),
             (test_vec.clone(), 4, charset::CHARSET_UTF8, test_vec.clone()),
             (test_vec.clone(), 5, charset::CHARSET_UTF8, test_vec),
+            (
+                vec![0xEF, 0xBF, 0xBD, 0x41],
+                1,
+                charset::CHARSET_UTF8MB4,
+                vec![0xEF, 0xBF, 0xBD],
+            ),
+            (
+                vec![0xEF, 0xBF, 0xBD, 0x41],
+                2,
+                charset::CHARSET_UTF8MB4,
+                vec![0xEF, 0xBF, 0xBD, 0x41],
+            ),
+            (
+                vec![0xEF, 0xBF, 0xBD, 0x80, 0xEF, 0xBF, 0xBD],
+                2,
+                charset::CHARSET_GB18030,
+                vec![0xEF, 0xBF, 0xBD, 0x80],
+            ),
+            (
+                vec![0xE2, 0x82, 0xE4, 0xBD, 0xA0, 0x41],
+                2,
+                charset::CHARSET_UTF8,
+                vec![0xE2, 0x82],
+            ),
+            (
+                vec![0xE2, 0x82, 0x41],
+                1,
+                charset::CHARSET_UTF8MB4,
+                vec![0xE2],
+            ),
         ];
 
         for (s, char_num, cs, result) in cases {
