@@ -236,6 +236,13 @@ High-risk contracts:
 - Shared pessimistic locks, upgrades, and transitions of a shared wrapper
   to shrink-only take effect on Raft apply. Requests that change this state
   bypass in-memory pessimistic locking and pipelined responses.
+- Shared lock admission is limited to 1,024 holders per key and a 1 MiB
+  encoded Lock CF value. Growing a primary also checks the byte limit.
+  Other renewals, preparation and release can proceed at capacity.
+- Shared waits allow at most 1,024 waiters and 16,384 waiter/holder pairs
+  per key. If the holder set grows, retain the oldest registrations that
+  fit. Rejected and evicted waiters receive `SharedLockWaitQueueFull`,
+  reported to clients as `ServerIsBusy`.
 - Region bounds, snapshot context, and flashback/max-ts safety must remain
   enforced.
 - Max-ts relational validation must use the same whole-millisecond precision as
