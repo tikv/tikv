@@ -2152,7 +2152,7 @@ mod tests {
         fail::remove("gc_keys_before_write");
         must_get(&mut engine, b"k", 15, b"v");
         must_get_none(&mut engine, b"k", 30);
-        assert!(result.is_err());
+        result.expect_err("snapshot apply must invalidate the pending GC write");
 
         // A fresh batch can safely collect both versions.
         runner

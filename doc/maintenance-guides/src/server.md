@@ -238,6 +238,11 @@ Start triage with:
   diagnostics modules.
 - Metrics are extensive and often the fastest signal for regressions.
 - Many runtime issues require end-to-end validation with a running node.
+- `tests/failpoints/cases/test_gc_worker.rs::test_gc_snapshot_apply_*` exercises
+  actual Raft snapshot installation across paused GC writes, including small
+  WriteBatch snapshots, a merged target replacing source keys, and intermediate
+  GC flushes. Each case transfers leadership to the recovered peer and checks
+  that deleted MVCC data stays invisible.
 
 ## Common Failure Modes
 
