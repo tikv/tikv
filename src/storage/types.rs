@@ -182,6 +182,8 @@ pub struct PessimisticLockParameters {
     /// continue trying to acquire the lock when it's woken up. Also see:
     /// [`super::lock_manager::lock_waiting_queue`]
     pub allow_lock_with_conflict: bool,
+    /// Preserve the original read dependency across retries after a wait.
+    pub is_shared_lock_upgrade: bool,
 }
 
 /// Represents the result of pessimistic lock on a single key.
@@ -427,31 +429,20 @@ impl PessimisticLockResults {
                 (vec![], not_founds, vec![])
             }
             PessimisticLockKeyResult::Value(..) => {
-                let mut versions = if return_value_commit_ts {
-                    Vec::with_capacity(self.0.len())
-                } else {
-                    Vec::new()
-                };
-                let mut not_founds = Vec::with_capacity(self.0.len());
-                let mut values = Vec::with_capacity(self.0.len());
-                self.0.into_iter().for_each(|x| {
-                    let PessimisticLockKeyResult::Value(v, ts) = x else {
+                let n = self.0.len();
+                let mut versions = Vec::with_capacity(if return_value_commit_ts { n } else { 0 });
+                let mut not_founds = Vec::with_capacity(n);
+                let mut values = Vec::with_capacity(n);
+                for result in self.0 {
+                    let PessimisticLockKeyResult::Value(value, ts) = result else {
                         unreachable!()
                     };
                     if return_value_commit_ts {
                         versions.push(ts.into_inner());
                     }
-                    match v {
-                        Some(v) => {
-                            not_founds.push(false);
-                            values.push(v);
-                        }
-                        None => {
-                            not_founds.push(true);
-                            values.push(vec![]);
-                        }
-                    }
-                });
+                    not_founds.push(value.is_none());
+                    values.push(value.unwrap_or_default());
+                }
                 (values, not_founds, versions)
             }
             _ => unreachable!(),
@@ -546,34 +537,24 @@ mod tests {
                 value_commit_ts: 110.into(),
             },
         ]);
-        let waiting = PessimisticLockResults(vec![PessimisticLockKeyResult::Waiting]);
         for enabled in [false, true] {
-            // Waiting defers the response until the key is resumed.
-            assert_eq!(waiting.estimate_resp_size(enabled), 0);
-            let (values, missing, versions) = normal.clone().into_legacy_values(enabled);
-            assert_eq!(values, vec![vec![1], vec![]]);
-            assert_eq!(missing, vec![false, true]);
-            assert_eq!(versions, if enabled { vec![90, 0] } else { vec![] });
+            let version_bytes = if enabled { 16 } else { 0 };
             assert_eq!(
-                normal.estimate_resp_size(enabled),
-                if enabled { 17 } else { 1 }
+                PessimisticLockKeyResult::Waiting.estimate_resp_size(enabled),
+                0
             );
+            let (values, missing, versions) = normal.clone().into_legacy_values(enabled);
+            assert_eq!(values, [vec![1], vec![]]);
+            assert_eq!(missing, [false, true]);
+            assert_eq!(versions, if enabled { vec![90, 0] } else { vec![] });
+            assert_eq!(normal.estimate_resp_size(enabled), 1 + version_bytes);
             let (results, err) = force.clone().into_pb(enabled);
             assert!(err.is_none());
-            assert_eq!(
-                results[0].get_value_commit_ts(),
-                if enabled { 90 } else { 0 }
-            );
-            assert_eq!(
-                results[1].get_value_commit_ts(),
-                if enabled { 110 } else { 0 }
-            );
+            let timestamps: Vec<_> = results.iter().map(|r| r.get_value_commit_ts()).collect();
+            assert_eq!(timestamps, if enabled { [90, 110] } else { [0, 0] });
             assert_eq!(results[1].get_value(), &[2]);
             assert_eq!(results[1].get_locked_with_conflict_ts(), 120);
-            assert_eq!(
-                force.estimate_resp_size(enabled),
-                if enabled { 28 } else { 12 }
-            );
+            assert_eq!(force.estimate_resp_size(enabled), 12 + version_bytes);
         }
     }
 }

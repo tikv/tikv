@@ -1,6 +1,6 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
-use engine_traits::{ImportExt, IngestExternalFileOptions, Range, Result};
+use engine_traits::{GcRanges, ImportExt, IngestExternalFileOptions, Range, Result};
 use tikv_util::range_latch::RangeLatchGuard;
 
 use crate::engine::PanicEngine;
@@ -15,6 +15,10 @@ impl ImportExt for PanicEngine {
         range: Option<Range<'_>>,
         force_allow_write: bool,
     ) -> Result<()> {
+        panic!()
+    }
+
+    fn gc_ranges(&self) -> &GcRanges {
         panic!()
     }
 

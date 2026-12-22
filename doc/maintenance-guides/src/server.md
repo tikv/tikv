@@ -172,7 +172,16 @@ High-risk service contracts:
 - Engine-specific behavior must stay aligned when a feature spans both
   `raftkv` and `raftkv2`.
 - Status-server actions must match the real runtime control plane.
-- GC worker changes must preserve MVCC and safe-point correctness.
+- GC worker changes must preserve MVCC and safe-point correctness. On classic
+  RaftKv, register the full physical key range before reading versions in
+  `gc_keys` and `raw_gc_keys`. Both transactional and API V2 RawKV GC
+  validate the registration after rate limiting in the shared direct-write
+  helper and hold its per-batch lock through each intermediate or final write.
+  Abort the remaining batch if a snapshot invalidated the read.
+- When a RawKV key spans multiple write batches, resume at its first
+  unprocessed version in the same read snapshot. Keep its newest version below
+  the safe point if live. If deleted or expired, remove that version only after
+  collecting all older versions of the key.
 - Auto-compaction must estimate reclaimable default-CF bytes only from stale
   value-bearing MVCC versions. Tombstones and MVCC Delete records do not own
   default-CF values and must not inflate that estimate.
@@ -239,6 +248,12 @@ Start triage with:
   diagnostics modules.
 - Metrics are extensive and often the fastest signal for regressions.
 - Many runtime issues require end-to-end validation with a running node.
+- `tests/failpoints/cases/test_gc_worker.rs::test_gc_snapshot_apply_*` and
+  `test_raw_gc_snapshot_apply_*` exercise actual Raft snapshot installation
+  across paused transactional and API V2 RawKV GC writes, including small
+  WriteBatch snapshots, a merged target replacing source keys, and intermediate
+  GC flushes. Each case transfers leadership to the recovered peer and checks
+  that deleted transactional and RawKV values stay invisible.
 
 ## Common Failure Modes
 
@@ -247,6 +262,10 @@ Start triage with:
 - startup-time bootstrap edge cases
 - status-server control operations not reaching real runtime owners
 - GC compaction behavior drifting from MVCC rules
+
+Shared-lock waits report a dependency on each other blocking holder. A pending
+upgrade retains its own shared member; exclude that transaction when detecting,
+cleaning, and displaying wait edges. A shrinking wrapper refreshes those edges.
 
 ## Reading Map And Companion Docs
 

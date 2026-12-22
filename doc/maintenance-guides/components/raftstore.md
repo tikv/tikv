@@ -169,6 +169,12 @@ High-risk contracts:
   precedes the snapshot's Step1 notification. An independently destroyed source
   can release a `need_atomic` dependency only while its readiness flag is false;
   a ready source must finish through the atomic snapshot protocol.
+- Before snapshot cleanup, `store/worker/region.rs` must invalidate overlapping
+  transactional and API V2 RawKV GC reads and exclude new ones until apply
+  exits, including on error. Track physical ranges across Region merges and
+  cover both SST ingestion and
+  WriteBatch apply. Keep GC write guards separate from the compaction filter's
+  ingest latch so a stalled GC write can wait for compaction.
 - Region epoch checks must remain strict. Most stale command and split/merge
   safety depends on this.
 - Normal load-based split keys must be validated against the current Region's

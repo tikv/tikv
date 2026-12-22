@@ -1,15 +1,24 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    sync::{Arc, atomic::AtomicU64},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
     thread,
     time::Duration,
 };
 
-use engine_traits::Peekable;
+use api_version::{ApiV2, KvFormat, RawValue};
+use crossbeam::channel::bounded;
+use engine_rocks::RocksEngine;
+use engine_traits::{
+    CF_DEFAULT, CF_WRITE, ImportExt, Mutable, Peekable, RaftEngineReadOnly, SyncMutable,
+    WriteBatch, WriteBatchExt,
+};
 use grpcio::{ChannelBuilder, Environment};
 use keys::data_key;
-use kvproto::{kvrpcpb::*, metapb::Region, tikvpb::TikvClient};
+use kvproto::{kvrpcpb::*, metapb::Region, raft_serverpb::PeerState, tikvpb::TikvClient};
 use raftstore::coprocessor::{
     RegionInfo, RegionInfoCallback, RegionInfoProvider, Result as CopResult, SeekRegionCallback,
 };
@@ -17,16 +26,17 @@ use test_raftstore::*;
 use test_raftstore_macro::test_case;
 use tikv::{
     server::gc_worker::{
-        AutoGcConfig, GcSafePointProvider, GcTask, Result as GcWorkerResult, TestGcRunner, sync_gc,
+        AutoGcConfig, GcSafePointProvider, GcTask, MAX_RAW_WRITE_SIZE, Result as GcWorkerResult,
+        TestGcRunner, sync_gc,
     },
     storage::{
-        kv::TestEngineBuilder,
-        mvcc::tests::must_get_none,
+        kv::{Modify, TestEngineBuilder},
+        mvcc::{MAX_TXN_WRITE_SIZE, tests::must_get_none},
         txn::tests::{must_commit, must_prewrite_delete, must_prewrite_put},
     },
 };
-use tikv_util::HandyRwLock;
-use txn_types::{Key, TimeStamp};
+use tikv_util::{HandyRwLock, config::ReadableSize, store::find_peer};
+use txn_types::{Key, TimeStamp, Write, WriteType};
 
 // Test write CF's compaction filter can call `orphan_versions_handler`
 // correctly.
@@ -60,6 +70,396 @@ fn test_error_in_compaction_filter() {
     must_get_none(&mut engine, b"zkey", 104);
 
     fail::remove(fp);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GcSnapshotCase {
+    SmallSnapshot,
+    Merge,
+    IntermediateFlush,
+}
+
+#[test]
+fn test_gc_snapshot_apply_small_snapshot() {
+    test_gc_snapshot_apply(GcSnapshotCase::SmallSnapshot, false);
+}
+
+#[test]
+fn test_gc_snapshot_apply_after_merge() {
+    test_gc_snapshot_apply(GcSnapshotCase::Merge, false);
+}
+
+#[test]
+fn test_gc_snapshot_apply_during_intermediate_flush() {
+    test_gc_snapshot_apply(GcSnapshotCase::IntermediateFlush, false);
+}
+
+#[test]
+fn test_raw_gc_snapshot_apply_small_snapshot() {
+    test_gc_snapshot_apply(GcSnapshotCase::SmallSnapshot, true);
+}
+
+#[test]
+fn test_raw_gc_snapshot_apply_after_merge() {
+    test_gc_snapshot_apply(GcSnapshotCase::Merge, true);
+}
+
+#[test]
+fn test_raw_gc_snapshot_apply_during_intermediate_flush() {
+    test_gc_snapshot_apply(GcSnapshotCase::IntermediateFlush, true);
+}
+
+#[test]
+fn test_raw_gc_single_key_across_flushes() {
+    const TIMEOUT: Duration = Duration::from_secs(30);
+    let mut cluster = new_server_cluster_with_api_ver(0, 1, ApiVersion::V2);
+    cluster.cfg.gc.enable_compaction_filter = false;
+    cluster.cfg.gc.num_threads = 1;
+    cluster.run();
+    cluster.must_put(b"z", b"ready");
+    let db = cluster.get_engine(1);
+    let scheduler = cluster.sim.rl().get_gc_worker(1).scheduler();
+    let provider = cluster.sim.rl().region_info_accessors[&1].clone();
+
+    let key = Key::from_raw(b"r-long-history");
+    let version = |ts: u64| data_key(key.clone().append_ts(ts.into()).as_encoded());
+    let delete_size = Modify::Delete(CF_DEFAULT, key.clone().append_ts(1.into())).size();
+    let batch = MAX_RAW_WRITE_SIZE.div_ceil(delete_size) as u64;
+    // Two full batches of old versions, then one more old version and
+    // the newest version below the safe point.
+    let latest = 2 * batch + 2;
+    let safe_point = latest + 1;
+    for (is_delete, expire_ts) in [(true, None), (false, Some(1)), (false, None)] {
+        let mut wb = db.write_batch();
+        for ts in 1..=safe_point {
+            let value = ApiV2::encode_raw_value(RawValue {
+                user_value: b"v".as_slice(),
+                expire_ts: if ts == latest { expire_ts } else { None },
+                is_delete: ts == latest && is_delete,
+            });
+            wb.put_cf(CF_DEFAULT, &version(ts), &value).unwrap();
+        }
+        wb.write().unwrap();
+
+        let (tx, rx) = bounded(4);
+        let _hook = fail::FailGuard::with_callback("gc_keys_before_write", {
+            let db = db.clone();
+            let marker = version(latest);
+            let flushes = AtomicUsize::new(0);
+            move || {
+                if flushes.fetch_add(1, Ordering::Relaxed) >= 3 {
+                    // Bound the regression even if GC keeps replaying its first batch.
+                    let _apply = db
+                        .gc_ranges()
+                        .begin_snapshot_apply(marker.clone()..keys::next_key(&marker));
+                }
+                let _ = tx.try_send(db.get_value_cf(CF_DEFAULT, &marker).unwrap().is_some());
+            }
+        })
+        .unwrap();
+        scheduler
+            .schedule(GcTask::RawGcKeys {
+                keys: vec![key.clone()],
+                safe_point: safe_point.into(),
+                region_info_provider: Arc::new(provider.clone()),
+            })
+            .unwrap();
+        // Wait for the task to start before queueing a completion barrier on
+        // the single GC worker.
+        assert!(rx.recv_timeout(TIMEOUT).unwrap());
+        let (done_tx, done_rx) = bounded(1);
+        scheduler
+            .schedule(GcTask::Validate(Box::new(move |_, _| {
+                let _ = done_tx.send(());
+            })))
+            .unwrap();
+        done_rx.recv_timeout(TIMEOUT).unwrap();
+        // The newest version must still exist before both remaining writes.
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![true, true]);
+        for ts in 1..=safe_point {
+            let keep = ts == safe_point || (ts == latest && !is_delete && expire_ts.is_none());
+            assert_eq!(
+                db.get_value_cf(CF_DEFAULT, &version(ts)).unwrap().is_some(),
+                keep,
+                "ts={ts}"
+            );
+        }
+    }
+}
+
+// Seed enough versions to fill a GC write batch, and return the first version
+// that GC can remove (the latest Put is kept).
+fn seed_gc_history(db: &RocksEngine, raw_key: &[u8], is_raw: bool) -> Key {
+    let key = Key::from_raw(raw_key);
+    let cf = if is_raw { CF_DEFAULT } else { CF_WRITE };
+    let delete_size = Modify::Delete(cf, key.clone().append_ts(1.into())).size();
+    let versions = if is_raw {
+        // Two adjacent histories fill a RawKV batch, but each fits in one
+        // batch on its own when GC resumes the partially processed key.
+        (MAX_RAW_WRITE_SIZE / delete_size * 3 / 4 + 2) as u64
+    } else {
+        MAX_TXN_WRITE_SIZE.div_ceil(delete_size) as u64 + 2
+    };
+    let mut wb = db.write_batch();
+    for version in 1..=versions {
+        let commit_ts = version * 2;
+        let value = if is_raw {
+            ApiV2::encode_raw_value(RawValue {
+                user_value: b"v".as_slice(),
+                expire_ts: None,
+                is_delete: false,
+            })
+        } else {
+            Write::new(WriteType::Put, (commit_ts - 1).into(), Some(vec![b'v']))
+                .as_ref()
+                .to_bytes()
+        };
+        let version_key = key.clone().append_ts(commit_ts.into());
+        wb.put_cf(cf, &data_key(version_key.as_encoded()), &value)
+            .unwrap();
+    }
+    wb.write().unwrap();
+    key.append_ts(((versions - 1) * 2).into())
+}
+
+fn test_gc_snapshot_apply(case: GcSnapshotCase, is_raw: bool) {
+    const FOLLOWER: u64 = 3;
+    const SAFE_POINT: u64 = 10_000;
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
+    let api_version = if is_raw {
+        ApiVersion::V2
+    } else {
+        ApiVersion::V1
+    };
+    let mut cluster = new_server_cluster_with_api_ver(0, 3, api_version);
+    configure_for_merge(&mut cluster.cfg);
+    cluster.cfg.gc.enable_compaction_filter = false;
+    cluster.cfg.gc.ratio_threshold = 0.0;
+    // RawGcKeys has no callback. A Validate task queued while its synchronous
+    // worker is paused provides a completion barrier after that task returns.
+    cluster.cfg.gc.num_threads = 1;
+    // Use range deletion for cleanup so the ingest hook only observes the
+    // snapshot data files.
+    cluster.cfg.raft_store.use_delete_range = true;
+    cluster.cfg.server.snap_min_ingest_size = if case == GcSnapshotCase::SmallSnapshot {
+        ReadableSize::mb(2)
+    } else {
+        ReadableSize(0)
+    };
+    cluster.pd_client.disable_default_operator();
+    cluster.run();
+
+    let raw_key: &[u8] = if is_raw { b"rb-deleted" } else { b"b-deleted" };
+    let history_a: &[u8] = if is_raw { b"ra-history" } else { b"a-history" };
+    let history_c: &[u8] = if is_raw { b"rc-history" } else { b"c-history" };
+    let cf = if is_raw { CF_DEFAULT } else { CF_WRITE };
+    let key = Key::from_raw(raw_key);
+    let put_key = key.clone().append_ts(11.into());
+    let delete_key = key.clone().append_ts(21.into());
+    let (put, delete) = if is_raw {
+        let value = |is_delete| {
+            ApiV2::encode_raw_value(RawValue {
+                user_value: b"value".as_slice(),
+                expire_ts: None,
+                is_delete,
+            })
+        };
+        (value(false), value(true))
+    } else {
+        (
+            Write::new(WriteType::Put, 10.into(), Some(b"value".to_vec()))
+                .as_ref()
+                .to_bytes(),
+            Write::new(WriteType::Delete, 20.into(), None)
+                .as_ref()
+                .to_bytes(),
+        )
+    };
+    cluster.must_put_cf(cf, put_key.as_encoded(), &put);
+    cluster.must_put_cf(cf, delete_key.as_encoded(), &delete);
+
+    if case == GcSnapshotCase::Merge {
+        let region = cluster.get_region(key.as_encoded());
+        let split_key = if is_raw {
+            ApiV2::encode_raw_key(b"rm", None).into_encoded()
+        } else {
+            b"m".to_vec()
+        };
+        cluster.must_split(&region, &split_key);
+    }
+    let gc_region = cluster.get_region(key.as_encoded());
+    let mut snap_region = cluster.get_region(b"z");
+    for region in [&gc_region, &snap_region] {
+        cluster.must_transfer_leader(region.id, find_peer(region, 1).unwrap().clone());
+    }
+    let db = cluster.get_engine(FOLLOWER);
+    cluster.must_put(b"z", b"ready");
+    must_get_equal(&db, b"z", b"ready");
+    must_get_cf_equal(&db, cf, delete_key.as_encoded(), &delete);
+    // Simulate the earlier compaction on the follower. The leader's snapshot
+    // still contains the Put, and only the Delete is visible to local GC.
+    db.delete_cf(cf, &data_key(put_key.as_encoded())).unwrap();
+
+    let first_flushed_key = if case == GcSnapshotCase::IntermediateFlush {
+        // GC flushes a-history first. Its next intermediate flush includes
+        // the tombstone for b-deleted when c-history fills the batch.
+        let first_key = seed_gc_history(&db, history_a, is_raw);
+        if is_raw {
+            seed_gc_history(&db, b"ra-history2", true);
+        }
+        seed_gc_history(&db, history_c, is_raw);
+        Some(first_key)
+    } else {
+        None
+    };
+    let pause_on_flush = if first_flushed_key.is_some() { 2 } else { 1 };
+    let follower_index = cluster
+        .apply_state(snap_region.id, FOLLOWER)
+        .get_applied_index();
+    cluster.add_send_filter(IsolationFilterFactory::new(FOLLOWER));
+
+    let (paused_tx, paused_rx) = bounded(1);
+    let (resume_tx, resume_rx) = bounded::<()>(1);
+    let flushes = AtomicUsize::new(0);
+    let _pause = fail::FailGuard::with_callback("gc_keys_before_write", move || {
+        if flushes.fetch_add(1, Ordering::Relaxed) + 1 == pause_on_flush
+            && paused_tx.send(()).is_ok()
+        {
+            // The sender is dropped if the test unwinds.
+            let _ = resume_rx.recv();
+        }
+    })
+    .unwrap();
+    let scheduler = cluster.sim.rl().get_gc_worker(FOLLOWER).scheduler();
+    let (result_tx, result_rx) = bounded(1);
+    if is_raw {
+        let keys = if case == GcSnapshotCase::IntermediateFlush {
+            vec![
+                Key::from_raw(history_a),
+                Key::from_raw(b"ra-history2"),
+                key.clone(),
+                Key::from_raw(history_c),
+            ]
+        } else {
+            vec![key.clone()]
+        };
+        let provider = cluster.sim.rl().region_info_accessors[&FOLLOWER].clone();
+        scheduler
+            .schedule(GcTask::RawGcKeys {
+                keys,
+                safe_point: SAFE_POINT.into(),
+                region_info_provider: Arc::new(provider),
+            })
+            .unwrap();
+    } else {
+        let result_tx = result_tx.clone();
+        scheduler
+            .schedule(GcTask::Gc {
+                region: gc_region.clone(),
+                safe_point: SAFE_POINT.into(),
+                callback: Box::new(move |result| {
+                    let _ = result_tx.send(result);
+                }),
+            })
+            .unwrap();
+    }
+    paused_rx
+        .recv_timeout(TIMEOUT)
+        .expect("GC did not reach the expected flush");
+    if let Some(first_key) = first_flushed_key {
+        assert!(
+            db.get_value_cf(cf, &data_key(first_key.as_encoded()))
+                .unwrap()
+                .is_none(),
+            "the first intermediate flush must have reached RocksDB"
+        );
+    }
+
+    if case == GcSnapshotCase::Merge {
+        assert_ne!(gc_region.id, snap_region.id);
+        cluster.pd_client.must_merge(gc_region.id, snap_region.id);
+        snap_region = cluster.get_region(key.as_encoded());
+        assert_ne!(gc_region.id, snap_region.id);
+    }
+
+    // Advance and truncate the snapshot source's log past the isolated peer.
+    // The follower will have to install a snapshot to catch up.
+    for value in [b"one", b"two", b"end"] {
+        cluster.must_put(b"z", value);
+    }
+    let leader = cluster.leader_of_region(snap_region.id).unwrap();
+    let store_id = leader.get_store_id();
+    let index = cluster
+        .apply_state(snap_region.id, store_id)
+        .get_applied_index();
+    assert!(index > follower_index);
+    let term = cluster
+        .get_raft_engine(store_id)
+        .get_entry(snap_region.id, index)
+        .unwrap()
+        .unwrap()
+        .get_term();
+    let request = new_admin_request(
+        snap_region.id,
+        snap_region.get_region_epoch(),
+        new_compact_log_request(index, term),
+    );
+    let response = cluster.call_command_on_leader(request, TIMEOUT).unwrap();
+    assert!(!is_error_response(&response), "{response:?}");
+    cluster.wait_log_truncated(snap_region.id, store_id, index);
+    let ingested = Arc::new(AtomicBool::new(false));
+    let _ingest = fail::FailGuard::with_callback("after_apply_snapshot_ingest_latch_acquired", {
+        let ingested = ingested.clone();
+        move || ingested.store(true, Ordering::Relaxed)
+    })
+    .unwrap();
+    cluster.clear_send_filters();
+    // This Put had no log entry after follower isolation. Seeing it again
+    // proves that the Raft snapshot restored it before GC was resumed.
+    must_get_cf_equal(&db, cf, put_key.as_encoded(), &put);
+    cluster.wait_peer_state(snap_region.id, FOLLOWER, PeerState::Normal);
+    assert_eq!(
+        ingested.load(Ordering::Relaxed),
+        case != GcSnapshotCase::SmallSnapshot,
+    );
+    if case == GcSnapshotCase::Merge {
+        cluster.must_region_not_exist(gc_region.id, FOLLOWER);
+    }
+
+    if is_raw {
+        scheduler
+            .schedule(GcTask::Validate(Box::new(move |_, _| {
+                let _ = result_tx.send(Ok(()));
+            })))
+            .unwrap();
+    }
+    resume_tx.send(()).unwrap();
+    let gc_result = result_rx.recv_timeout(TIMEOUT).unwrap();
+    must_get_cf_equal(&db, cf, delete_key.as_encoded(), &delete);
+
+    // A read served by the formerly isolated store must still see the deletion.
+    let peer = find_peer(&snap_region, FOLLOWER).unwrap().clone();
+    cluster.must_transfer_leader(snap_region.id, peer.clone());
+    let client = TikvClient::new(
+        ChannelBuilder::new(Arc::new(Environment::new(1))).connect(&cluster.get_addr(FOLLOWER)),
+    );
+    let mut ctx = Context::default();
+    ctx.set_region_id(snap_region.id);
+    ctx.set_region_epoch(snap_region.get_region_epoch().clone());
+    ctx.set_peer(peer);
+    if is_raw {
+        ctx.set_api_version(ApiVersion::V2);
+        assert_eq!(must_raw_get(&client, ctx, raw_key.to_vec()), None);
+        gc_result.unwrap();
+        return;
+    }
+    must_kv_read_not_found(&client, ctx, raw_key.to_vec(), SAFE_POINT + 1);
+    let err = gc_result.expect_err("snapshot apply must invalidate the pending GC write");
+    assert!(
+        err.to_string().contains("GC interrupted by snapshot apply"),
+        "{err}"
+    );
 }
 
 #[derive(Clone)]

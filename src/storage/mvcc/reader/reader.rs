@@ -67,6 +67,14 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
         self.reader.load_lock(key)
     }
 
+    /// The flag is true when the in-memory table supplied the lock.
+    pub(crate) fn load_lock_with_source(
+        &mut self,
+        key: &Key,
+    ) -> Result<(Option<LockOrSharedLocks>, bool)> {
+        self.reader.load_lock_with_source(key)
+    }
+
     #[inline(always)]
     pub fn key_exist(&mut self, key: &Key, ts: TimeStamp) -> Result<bool> {
         Ok(self
@@ -243,8 +251,12 @@ impl<S: EngineSnapshot> MvccReader<S> {
     }
 
     pub fn load_lock(&mut self, key: &Key) -> Result<Option<LockOrSharedLocks>> {
+        self.load_lock_with_source(key).map(|(lock, _)| lock)
+    }
+
+    fn load_lock_with_source(&mut self, key: &Key) -> Result<(Option<LockOrSharedLocks>, bool)> {
         if let Some(pessimistic_lock) = self.load_in_memory_pessimistic_lock(key)? {
-            return Ok(Some(Either::Left(pessimistic_lock)));
+            return Ok((Some(Either::Left(pessimistic_lock)), true));
         }
 
         if self.scan_mode.is_some() {
@@ -264,7 +276,7 @@ impl<S: EngineSnapshot> MvccReader<S> {
             }
         };
 
-        Ok(res)
+        Ok((res, false))
     }
 
     fn check_term_version_status(&self, locks: &PeerPessimisticLocks) -> Result<()> {
@@ -1194,6 +1206,8 @@ pub mod tests {
                 false,
                 TimeStamp::zero(),
                 true,
+                false,
+                false,
                 false,
                 false,
                 false,

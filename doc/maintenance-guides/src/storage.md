@@ -199,9 +199,52 @@ High-risk contracts:
   scheduler.
 - MVCC readers and writers must preserve lock, write, and default-CF
   relationships.
-- `CheckTxnStatus` must check whether a shared lock belongs to the queried
-  transaction before rejecting it as an invalid primary. Unrelated shared
-  holders must not hide that transaction's commit or rollback record.
+- A shared primary belongs to one transaction identified by its start
+  timestamp. Heartbeat, status checks, and TTL rollback update only that
+  member. Resolving an expired pessimistic member for a pessimistic secondary
+  removes the member without deciding the transaction. Resolving a prewritten
+  secondary checks its named primary and protects the rollback on expiry.
+  A terminal write takes precedence over a stale member.
+- Shared pessimistic lock acquisition honors lock-only-if-exists before inserting
+  a holder. Replaying a locking read on its own member returns the requested
+  value or existence at the request's for-update timestamp. A newer for-update
+  timestamp may change the member's primary and preserves its acknowledged
+  TTL and minimum commit timestamp.
+- Flashback rollback reads the full shared wrapper in the prepared region.
+  A partial batch persists remaining holders and resumes at the same key.
+  Its write budget includes the surviving wrapper and rollback records. An
+  indivisible member and its remaining wrapper can exceed the batch target.
+- A shared read on its own exclusive pessimistic lock persists that lock in
+  CF_LOCK and waits for apply to remove any in-memory copy. Shared-lock
+  prewrite accepts either the transaction's shared member or its retained
+  exclusive lock. Reject 1PC and async commit before any mutation can fall
+  back to 2PC. Non-zero generation remains unsupported.
+- An explicit upgrade writes a standard exclusive pessimistic lock without
+  extra CF_LOCK tags. Replay requires a persisted pessimistic lock matching
+  the transaction, `primary`, exact `for_update_ts`, and
+  `!is_locked_with_conflict`. An in-memory X can mask an older persisted X
+  and cannot prove replay. Invalid upgrades return `SharedLockLost` unless
+  a commit record establishes that the transaction committed.
+- A definite write failure restores only the in-memory deletion marks set by
+  that request, under key latches and with matching term and region version.
+  Successful apply evicts every overwritten in-memory lock in that term and
+  version, including marks retained across a split.
+- While an explicit upgrader is queued, its slot closes admission to new
+  shared holders. Removing the upgrader wakes registered shared readers for a
+  client retry. Partial resolutions publish the final holder set under the key
+  latch after apply. When a write deletes the entire shared lock, wait for
+  apply before notifying a pending upgrader of `SharedLockLost`, then wake
+  remaining waiters through the normal release path.
+- Build blocker details only for keys with queue state. Publish shared changes
+  and upgrade transitions before replying. Exclusive refreshes without upgrade
+  state may follow the reply but must still precede latch release.
+- At the sole-holder boundary, the wait queue holds a bounded single-key
+  `UpgradeReservation` grace window (default 200ms) so concurrent readers do
+  not overtake the upgrader's retry; duplicate or competing upgrade waits fail
+  fast and increment `tikv_lock_upgrade_conflict_total`.
+- Shared pessimistic locks, upgrades, and transitions of a shared wrapper
+  to shrink-only take effect on Raft apply. Requests that change this state
+  bypass in-memory pessimistic locking and pipelined responses.
 - Region bounds, snapshot context, and flashback/max-ts safety must remain
   enforced.
 - Max-ts relational validation must use the same whole-millisecond precision as
@@ -314,6 +357,12 @@ Start triage with:
 - dynamic config updated in memory but not applied to runtime objects
 - lock wait wake-up logic causing starvation or missed wake-ups
 - stale memtable/L0 history or starved periodic ticks leaving flow control stuck
+
+Shared lock upgrades keep the requesting transaction's member while waiting.
+There is one pending upgrader per key. Removing another member can make that
+upgrader the sole holder without unlocking the key. After the write succeeds,
+the scheduler notifies the matching wait token while it still owns the key
+latch. The client retries acquire and rechecks the holder state.
 
 ## Reading Map And Companion Docs
 

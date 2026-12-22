@@ -503,6 +503,19 @@ impl<K: PrewriteKind> Prewriter<K> {
         snapshot: impl Snapshot,
         mut context: WriteContext<'_, impl LockManager>,
     ) -> Result<WriteResult> {
+        // A preceding mutation can fall back to 2PC and clear both flags.
+        if (self.try_one_pc || self.secondary_keys.is_some())
+            && self
+                .mutations
+                .iter()
+                .any(|m| matches!(m.mutation(), Mutation::SharedLock(..)))
+        {
+            return Err(MvccError::from(MvccErrorInner::Other(box_err!(
+                "shared lock prewrite does not support 1PC or async commit"
+            )))
+            .into());
+        }
+
         // Handle special cases about retried prewrite requests for pessimistic
         // transactions.
         if let TransactionKind::Pessimistic(_) = self.kind.txn_kind() {
@@ -888,6 +901,7 @@ impl PrewriteKind for Pessimistic {
 trait MutationLock {
     fn pessimistic_action(&self) -> PrewriteRequestPessimisticAction;
     fn pessimistic_expected_for_update_ts(&self) -> Option<TimeStamp>;
+    fn mutation(&self) -> &Mutation;
     fn into_mutation(self) -> Mutation;
 }
 
@@ -898,6 +912,10 @@ impl MutationLock for Mutation {
 
     fn pessimistic_expected_for_update_ts(&self) -> Option<TimeStamp> {
         None
+    }
+
+    fn mutation(&self) -> &Mutation {
+        self
     }
 
     fn into_mutation(self) -> Mutation {
@@ -925,6 +943,10 @@ impl MutationLock for PessimisticMutation {
 
     fn pessimistic_expected_for_update_ts(&self) -> Option<TimeStamp> {
         self.expected_for_update_ts
+    }
+
+    fn mutation(&self) -> &Mutation {
+        &self.mutation
     }
 
     fn into_mutation(self) -> Mutation {
@@ -2991,6 +3013,85 @@ mod tests {
         must_locked(&mut engine, k1, 10);
         must_locked(&mut engine, k2, 10);
         must_locked(&mut engine, k3, 10);
+    }
+
+    #[test]
+    fn test_shared_prewrite_rejects_fast_commit_before_fallback() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let cm = ConcurrencyManager::new_for_test(20.into());
+        must_acquire_pessimistic_lock(&mut engine, b"p", b"p", 10, 20);
+        must_acquire_shared_pessimistic_lock(&mut engine, b"s", b"p", 10, 20, 2000);
+        for one_pc in [true, false] {
+            for shared_first in [false, true] {
+                let mut mutations = vec![
+                    (
+                        Mutation::make_put(Key::from_raw(b"p"), b"v".to_vec()),
+                        DoPessimisticCheck,
+                    ),
+                    (
+                        Mutation::make_shared_lock(Key::from_raw(b"s")),
+                        DoPessimisticCheck,
+                    ),
+                ];
+                if shared_first {
+                    mutations.reverse();
+                }
+                // Put needs min_commit_ts >= 21, forcing fallback if processed first.
+                let cmd = PrewritePessimistic::new(
+                    mutations,
+                    b"p".to_vec(),
+                    10.into(),
+                    0,
+                    20.into(),
+                    0,
+                    TimeStamp::zero(),
+                    20.into(),
+                    (!one_pc).then(Vec::new),
+                    one_pc,
+                    AssertionLevel::Off,
+                    vec![],
+                    Context::default(),
+                );
+                let err =
+                    prewrite_command(&mut engine, cm.clone(), &mut Statistics::default(), cmd)
+                        .unwrap_err();
+                let key_err = crate::storage::errors::extract_key_error(&StorageError::from(err));
+                assert!(!key_err.get_abort().is_empty());
+                must_pessimistic_locked(&mut engine, b"p", 10, 20);
+                assert!(
+                    must_load_shared_lock(&mut engine, b"s")
+                        .get_lock(&10.into())
+                        .unwrap()
+                        .unwrap()
+                        .is_pessimistic_lock()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_shared_prewrite_retry_after_commit() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let cm = ConcurrencyManager::new_for_test(1.into());
+        let mut statistics = Statistics::default();
+        let key = b"shared-prewrite-retry";
+        let prewrite_shared = || {
+            PrewritePessimistic::with_defaults(
+                vec![(
+                    Mutation::make_shared_lock(Key::from_raw(key)),
+                    DoPessimisticCheck,
+                )],
+                key.to_vec(),
+                10.into(),
+                10.into(),
+            )
+        };
+
+        must_acquire_shared_pessimistic_lock(&mut engine, key, key, 10, 10, 2000);
+        prewrite_command(&mut engine, cm.clone(), &mut statistics, prewrite_shared()).unwrap();
+        must_commit(&mut engine, key, 10, 20);
+        prewrite_command(&mut engine, cm, &mut statistics, prewrite_shared()).unwrap();
+        must_unlocked(&mut engine, key);
     }
 
     #[test]
