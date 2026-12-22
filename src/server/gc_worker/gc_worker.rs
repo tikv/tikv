@@ -2152,7 +2152,7 @@ mod tests {
             1,
             engine.clone(),
             tx,
-            Arc::new(VersionTrack::new(cfg.clone())).tracker(GC_WORKER_THREAD.to_owned()),
+            Arc::new(VersionTrack::new(cfg.clone())).tracker("gc-worker".to_owned()),
             cfg,
             CoprocessorHost::default(),
         );
