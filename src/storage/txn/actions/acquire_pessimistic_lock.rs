@@ -404,14 +404,11 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
     // do it when val exists
     let key_locked = if !lock_only_if_exists || val.is_some() {
         if is_shared_lock_req {
-            let (mut shared_locks, is_new) = match current_shared_locks {
-                Some(l) => (l, false),
-                None => (SharedLocks::new(), true),
-            };
-            shared_locks
-                .insert_lock(lock.into_lock())
-                .map_err(MvccError::from)?;
-            txn.put_shared_locks(key, &shared_locks, is_new);
+            txn.insert_shared_lock(
+                key,
+                current_shared_locks.unwrap_or_default(),
+                lock.into_lock(),
+            )?;
         } else {
             txn.put_pessimistic_lock(key, lock, true);
         }
@@ -681,13 +678,18 @@ fn handle_existing_shared_lock<S: Snapshot>(
     )?;
 
     if for_update_ts > sub_lock.for_update_ts {
+        let primary_grew = primary.len() > sub_lock.primary.len();
         let mut refreshed = sub_lock.clone();
         primary.clone_into(&mut refreshed.primary);
         refreshed.for_update_ts = for_update_ts;
         refreshed.ttl = lock_ttl.max(refreshed.ttl);
         refreshed.min_commit_ts = min_commit_ts.max(refreshed.min_commit_ts);
         shared_locks.update_lock(refreshed)?;
-        txn.put_shared_locks(key, &shared_locks, false);
+        if primary_grew {
+            txn.update_shared_locks_checked(key, &shared_locks, false)?;
+        } else {
+            txn.put_shared_locks(key, &shared_locks, false);
+        }
     } else {
         MVCC_DUPLICATE_CMD_COUNTER_VEC
             .acquire_pessimistic_lock_shared
@@ -3666,5 +3668,27 @@ pub mod tests {
             }
             other => panic!("expected KeyIsLocked, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_shared_lock_renewal_primary_growth_respects_size_limit() {
+        use crate::storage::mvcc::txn::MAX_SHARED_LOCK_BYTES;
+
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"shared";
+        let large = vec![b'b'; MAX_SHARED_LOCK_BYTES - 200];
+        must_acquire_shared_pessimistic_lock(&mut engine, key, b"a", 10, 15, 3000);
+        must_acquire_shared_pessimistic_lock(&mut engine, key, &large, 20, 25, 3000);
+
+        let err = must_err_shared_lock(&mut engine, key, &[b'c'; 256], 10, 30);
+        assert!(err.to_string().contains("encoded shared lock exceeds"));
+        must_acquire_shared_pessimistic_lock(&mut engine, key, b"a", 10, 35, 3000);
+        let mut holders = load_shared_locks(&mut engine, key);
+        assert_eq!(
+            holders.get_lock(&10.into()).unwrap().unwrap().for_update_ts,
+            35.into()
+        );
+        pessimistic_rollback::tests::must_success(&mut engine, key, 10, 35);
+        assert_eq!(load_shared_locks(&mut engine, key).len(), 1);
     }
 }
