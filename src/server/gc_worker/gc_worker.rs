@@ -2152,7 +2152,11 @@ mod tests {
             1,
             engine.clone(),
             tx,
+<<<<<<< HEAD
             Arc::new(VersionTrack::new(cfg.clone())).tracker("gc-worker".to_owned()),
+=======
+            Arc::new(VersionTrack::new(cfg.clone())).tracker(GC_WORKER_THREAD.to_owned()),
+>>>>>>> d6fcee31c9 (gc_worker, raftstore: invalidate stale GC deletes during snapshot apply (#20526))
             cfg,
             CoprocessorHost::default(),
         );
