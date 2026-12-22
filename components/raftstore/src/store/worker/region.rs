@@ -357,7 +357,11 @@ where
         let start_key = keys::enc_start_key(&region);
         let end_key = keys::enc_end_key(&region);
         check_abort(&abort)?;
-        self.clean_overlap_ranges(start_key, end_key)?;
+        // The GC worker deletes outside of raft. Keep it out of this range until
+        // the data is fully replaced, or it can delete records restored here.
+        let kv_engine = self.engines.kv.clone();
+        let _apply_latch = kv_engine.acquire_apply_snapshot_latch(Range::new(&start_key, &end_key));
+        self.clean_overlap_ranges(start_key.clone(), end_key.clone())?;
         check_abort(&abort)?;
         fail_point!("apply_snap_cleanup_range", |_| { Ok(()) });
 

@@ -185,6 +185,11 @@ High-risk contracts:
   engine.
 - Snapshot lifecycle must not leak:
   generation, transport, application, and cleanup are all coupled.
+- Snapshot apply replaces a key range outside of raft writes. Any other path
+  that deletes there outside of raft, based on what it has read (the GC worker's
+  `GcKeys` and `RawGcKeys`), must hold `acquire_apply_snapshot_latch` from
+  taking its engine snapshot until its write is done. Do not sleep, including in
+  the rate limiter, while holding it, and acquire it before the ingest latch.
 - Local reads must only bypass raft when lease and read-progress guarantees are
   valid.
 - Resolved-ts `RegionReadProgress` has split ownership: region metadata paths

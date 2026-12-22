@@ -21,6 +21,14 @@ pub trait ImportExt {
     ) -> Result<()>;
 
     fn acquire_ingest_latch(&self, range: Range<'_>) -> RangeLatchGuard<'_>;
+
+    /// Latches `range` against snapshot apply. Snapshot apply holds it while it
+    /// replaces the data. Anyone who deletes data outside of raft, based on
+    /// what it has read, must hold it from the read until the write.
+    ///
+    /// It is a different latch from the ingest latch, which snapshot apply
+    /// acquires again internally. Always acquire this one first.
+    fn acquire_apply_snapshot_latch(&self, range: Range<'_>) -> RangeLatchGuard<'_>;
 }
 
 pub trait IngestExternalFileOptions {

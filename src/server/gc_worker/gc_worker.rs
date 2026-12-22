@@ -29,6 +29,7 @@ use tikv_kv::{CfStatistics, CursorBuilder, Modify, SnapContext};
 use tikv_util::{
     Either,
     config::{Tracker, VersionTrack},
+    range_latch::RangeLatchGuard,
     set_panic_context,
     store::find_peer,
     thread_name_prefix::GC_WORKER_THREAD,
@@ -276,6 +277,18 @@ fn get_regions_for_range_of_keys(
     }
 }
 
+/// `kv_engine` is `None` for raftstore-v2, where snapshot apply does not go
+/// through the region worker.
+fn acquire_apply_snapshot_latch<'a, K: KvEngine>(
+    kv_engine: &'a Option<K>,
+    start_key: &[u8],
+    end_key: &[u8],
+) -> Option<RangeLatchGuard<'a>> {
+    kv_engine
+        .as_ref()
+        .map(|e| e.acquire_apply_snapshot_latch(Range { start_key, end_key }))
+}
+
 fn get_keys_in_region(keys: &mut Peekable<IntoIter<Key>>, region: &Region) -> Vec<Key> {
     let mut keys_in_region = Vec::new();
 
@@ -377,11 +390,12 @@ impl<E: Engine> GcRunnerCore<E> {
         MvccTxn::new(TimeStamp::zero(), concurrency_manager)
     }
 
+    /// Returns the written size. The caller rate limits it after releasing the
+    /// apply snapshot latch, so that snapshot apply never waits on the limiter.
     fn flush_txn(
-        limiter: &Limiter,
         engine: &E,
         txns: &mut HashMap<u64, MvccTxn>, // region id -> MvccTxn for this region
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let mut modifies = HashMap::default();
         let mut write_size = 0;
         for (id, txn) in txns.drain() {
@@ -389,10 +403,10 @@ impl<E: Engine> GcRunnerCore<E> {
             modifies.insert(id, txn.into_modifies());
         }
         if write_size > 0 {
-            limiter.blocking_consume(write_size);
+            fail_point!("gc_keys_before_flush");
             engine.modify_on_kv_engine(modifies)?;
         }
-        Ok(())
+        Ok(write_size)
     }
 
     fn gc(&mut self, region: Region, safe_point: TimeStamp) -> Result<()> {
@@ -460,6 +474,14 @@ impl<E: Engine> GcRunnerCore<E> {
             return Ok((handled_keys, wasted_keys));
         }
 
+        // Held from reading until the deletes are written. A snapshot applied in
+        // between would restore versions that the deletes were not planned for.
+        let kv_engine = self.engine.kv_engine();
+        let latch_start = keys::data_key(range_start_key.as_encoded());
+        let latch_end = keys::data_key(range_end_key.as_encoded());
+        let latch = || acquire_apply_snapshot_latch(&kv_engine, &latch_start, &latch_end);
+        let mut latch_guard = latch();
+
         let mut txns = HashMap::default();
         let mut gc_info = GcInfo::default();
         let mut keys = keys.into_iter().peekable();
@@ -509,8 +531,11 @@ impl<E: Engine> GcRunnerCore<E> {
                     gc_info = GcInfo::default();
                 } else {
                     txns.insert(region.id, txn);
-                    Self::flush_txn(&self.limiter, &self.engine, &mut txns)?;
+                    let write_size = Self::flush_txn(&self.engine, &mut txns)?;
                     txns.clear();
+                    drop(latch_guard);
+                    self.limiter.blocking_consume(write_size);
+                    latch_guard = latch();
 
                     reader = self.create_reader(
                         count,
@@ -525,7 +550,9 @@ impl<E: Engine> GcRunnerCore<E> {
             txns.insert(region.id, txn);
         }
 
-        Self::flush_txn(&self.limiter, &self.engine, &mut txns)?;
+        let write_size = Self::flush_txn(&self.engine, &mut txns)?;
+        drop(latch_guard);
+        self.limiter.blocking_consume(write_size);
         Ok((handled_keys, wasted_keys))
     }
 
@@ -570,6 +597,13 @@ impl<E: Engine> GcRunnerCore<E> {
         if regions.is_empty() {
             return Ok((handled_keys, wasted_keys));
         }
+
+        // See `gc_keys`.
+        let kv_engine = self.engine.kv_engine();
+        let latch_start = keys::data_key(range_start_key.as_encoded());
+        let latch_end = keys::data_key(range_end_key.as_encoded());
+        let latch = || acquire_apply_snapshot_latch(&kv_engine, &latch_start, &latch_end);
+        let mut latch_guard = latch();
 
         let mut region_modifies = HashMap::default();
         let mut gc_info = GcInfo::default();
@@ -617,17 +651,24 @@ impl<E: Engine> GcRunnerCore<E> {
                 } else {
                     region_modifies.insert(region.id, raw_modifies);
                     // Flush writeBatch to engine.
-                    Self::flush_raw_gc(&self.limiter, &self.engine, &mut region_modifies)?;
+                    let write_size = Self::flush_raw_gc(&self.engine, &mut region_modifies)?;
                     // After flush, reset raw_modifies.
                     raw_modifies = MvccRaw::new();
                     region_modifies.clear();
+                    drop(latch_guard);
+                    self.limiter.blocking_consume(write_size);
+                    latch_guard = latch();
+                    // The old snapshot is stale once the latch has been released.
+                    snapshot = self.get_snapshot(self.store_id, &region)?;
                 }
             }
 
             region_modifies.insert(region.id, raw_modifies);
         }
 
-        Self::flush_raw_gc(&self.limiter, &self.engine, &mut region_modifies)?;
+        let write_size = Self::flush_raw_gc(&self.engine, &mut region_modifies)?;
+        drop(latch_guard);
+        self.limiter.blocking_consume(write_size);
 
         Ok((handled_keys, wasted_keys))
     }
@@ -704,11 +745,7 @@ impl<E: Engine> GcRunnerCore<E> {
         gc_info.deleted_versions += 1;
     }
 
-    fn flush_raw_gc(
-        limiter: &Limiter,
-        engine: &E,
-        region_modifies: &mut HashMap<u64, MvccRaw>,
-    ) -> Result<()> {
+    fn flush_raw_gc(engine: &E, region_modifies: &mut HashMap<u64, MvccRaw>) -> Result<usize> {
         let mut modifies = HashMap::default();
         let mut write_size = 0;
         for (id, m) in region_modifies.drain() {
@@ -716,11 +753,9 @@ impl<E: Engine> GcRunnerCore<E> {
             modifies.insert(id, m.into_modifies());
         }
         if write_size > 0 {
-            // rate limiter
-            limiter.blocking_consume(write_size);
             engine.modify_on_kv_engine(modifies)?;
         }
-        Ok(())
+        Ok(write_size)
     }
 
     fn unsafe_destroy_range(

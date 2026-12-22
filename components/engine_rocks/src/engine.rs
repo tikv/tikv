@@ -163,6 +163,8 @@ pub struct RocksEngine {
     // Used to ensure mutual exclusivity between compaction filter writes and the SST ingestion
     // operation.
     pub ingest_latch: Arc<RangeLatch>,
+    // See `ImportExt::acquire_apply_snapshot_latch`.
+    pub(crate) apply_snapshot_latch: Arc<RangeLatch>,
 }
 
 impl RocksEngine {
@@ -176,6 +178,7 @@ impl RocksEngine {
             _id: trace::TabletTraceId::new(db.path(), &db),
             db,
             ingest_latch: Arc::new(RangeLatch::new()),
+            apply_snapshot_latch: Arc::new(RangeLatch::new()),
         }
     }
 

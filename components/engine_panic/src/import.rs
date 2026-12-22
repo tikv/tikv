@@ -21,6 +21,10 @@ impl ImportExt for PanicEngine {
     fn acquire_ingest_latch(&self, range: Range<'_>) -> RangeLatchGuard<'_> {
         panic!()
     }
+
+    fn acquire_apply_snapshot_latch(&self, range: Range<'_>) -> RangeLatchGuard<'_> {
+        panic!()
+    }
 }
 
 pub struct PanicIngestExternalFileOptions;

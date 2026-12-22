@@ -79,6 +79,11 @@ impl ImportExt for RocksEngine {
         self.ingest_latch
             .acquire(range.start_key.to_vec(), range.end_key.to_vec())
     }
+
+    fn acquire_apply_snapshot_latch(&self, range: Range<'_>) -> RangeLatchGuard<'_> {
+        self.apply_snapshot_latch
+            .acquire(range.start_key.to_vec(), range.end_key.to_vec())
+    }
 }
 
 pub struct RocksIngestExternalFileOptions(RawIngestExternalFileOptions);
