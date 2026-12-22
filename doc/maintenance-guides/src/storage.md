@@ -225,7 +225,13 @@ High-risk contracts:
   the local wait queue blocks new shared holders. Existing holders can
   replay. When the last writer or upgrade reservation leaves and shared
   holders remain, retry registered readers outside the queue guard. Recheck
-  admission after waiter registration to cover concurrent cancellation.
+  admission before enqueue and after waiter registration to cover
+  concurrent cancellation. A new open shared wrapper also registers
+  readers queued behind the previous exclusive lock. Keep registrations
+  until dequeue, including across exclusive takeover, so an unpaired
+  deletion can wake readers even when no writer remains.
+  Delayed wake-up skips newer registrations in start-ts order
+  and stops at the first eligible resumable request.
   Ordinary writers have no retry reservation. Their preference ends between
   waits and does not transfer to a new leader. Legacy `SHRINK_ONLY` wrappers
   still reject newcomers until drained, independently of the queue.
@@ -244,6 +250,10 @@ High-risk contracts:
   These writes bypass in-memory pessimistic locking and pipelined responses.
 - Shared lock admission is limited to 1,024 holders per key and a 1 MiB
   encoded Lock CF value. Growing a primary also checks the byte limit.
+  On overflow, immediately return foreign members whose positive TTL
+  elapsed before the later of the request's start and for-update timestamps
+  for client-side status checks. Ignore maximum timestamp sentinels.
+  If none qualify, abort. Only the resolver can confirm primary expiry.
   Other renewals, preparation and release can proceed at capacity.
 - Shared waits allow at most 1,024 waiters and 16,384 waiter/holder pairs
   per key. If the holder set grows, retain the oldest registrations that

@@ -16,7 +16,7 @@ use crate::storage::kv::Modify;
 pub const MAX_TXN_WRITE_SIZE: usize = 32 * 1024;
 
 // Bound new holders and primary growth while allowing renewals and removals.
-const MAX_SHARED_LOCK_HOLDERS: usize = 1024;
+pub(crate) const MAX_SHARED_LOCK_HOLDERS: usize = 1024;
 pub(crate) const MAX_SHARED_LOCK_BYTES: usize = 1024 * 1024;
 
 #[derive(Default, Clone, Copy, Debug)]
@@ -214,7 +214,9 @@ impl MvccTxn {
         mut shared: SharedLocks,
         lock: Lock,
     ) -> super::Result<()> {
+        let for_update_ts = lock.for_update_ts;
         if shared.len() >= MAX_SHARED_LOCK_HOLDERS {
+            self.check_expired_shared_locks(&key, shared, for_update_ts)?;
             return Err(box_err!(
                 "shared lock holder limit ({}) exceeded",
                 MAX_SHARED_LOCK_HOLDERS
@@ -222,7 +224,7 @@ impl MvccTxn {
         }
         let is_new = shared.is_empty();
         shared.insert_lock(lock)?;
-        self.update_shared_locks_checked(key.clone(), &shared, is_new)?;
+        self.update_shared_locks_checked(key.clone(), &shared, is_new, for_update_ts)?;
         if !is_new {
             self.changed_shared_holders.insert(key, shared);
         }
@@ -238,15 +240,46 @@ impl MvccTxn {
         key: Key,
         shared_locks: &SharedLocks,
         is_new: bool,
+        for_update_ts: TimeStamp,
     ) -> super::Result<()> {
         let value = shared_locks.to_bytes();
         if value.len() > MAX_SHARED_LOCK_BYTES {
+            self.check_expired_shared_locks(&key, shared_locks.clone(), for_update_ts)?;
             return Err(box_err!(
                 "encoded shared lock exceeds {} bytes",
                 MAX_SHARED_LOCK_BYTES
             ));
         }
         self.put_shared_lock_value(key, shared_locks, is_new, value);
+        Ok(())
+    }
+
+    // A secondary's TTL can be stale. Only the resolver can check its primary.
+    fn check_expired_shared_locks(
+        &self,
+        key: &Key,
+        mut shared: SharedLocks,
+        for_update_ts: TimeStamp,
+    ) -> super::Result<()> {
+        let observed_ms = [self.start_ts, for_update_ts]
+            .into_iter()
+            .filter(|ts| !ts.is_max())
+            .max()
+            .unwrap_or_default()
+            .physical();
+        // The size check includes our tentative member. A zero TTL would
+        // instruct the client to force resolution even against a live primary.
+        shared.filter_shared_locks(|lock| {
+            lock.ts != self.start_ts
+                && lock.ttl > 0
+                && lock.ts.physical().saturating_add(lock.ttl) < observed_ms
+        })?;
+        if !shared.is_empty() {
+            return Err(super::ErrorInner::SharedLockCapacityExceeded(
+                shared.into_lock_info(key.to_raw()?),
+            )
+            .into());
+        }
         Ok(())
     }
 
@@ -1916,21 +1949,50 @@ pub(crate) mod tests {
         }
 
         {
-            let mut txn = MvccTxn::new(1.into(), ConcurrencyManager::new_for_test(1.into()));
+            let start_ts = TimeStamp::compose(50, 0);
+            let mut txn = MvccTxn::new(start_ts, ConcurrencyManager::new_for_test(start_ts));
             let mut holders = SharedLocks::new();
-            for ts in 1..=MAX_SHARED_LOCK_HOLDERS {
-                holders.insert_lock(make_lock(ts as u64, 1000)).unwrap();
+            let expired = TimeStamp::compose(10, 0);
+            for i in 0..MAX_SHARED_LOCK_HOLDERS {
+                let ts = TimeStamp::compose(10, i as u64);
+                let ttl = match i {
+                    0 => 100,
+                    1 => 0,
+                    _ => 200,
+                };
+                holders
+                    .insert_lock(make_lock(ts.into_inner(), ttl))
+                    .unwrap();
             }
-            let extra = make_lock((MAX_SHARED_LOCK_HOLDERS + 1) as u64, 1000);
+            let mut holders = SharedLocks::parse(&holders.to_bytes()).unwrap();
+            let mut extra = make_lock(start_ts.into_inner(), 1000);
+            // At equality the primary is still live. A sentinel is not an observation.
+            for ts in [TimeStamp::compose(110, 0), TimeStamp::max()] {
+                extra.for_update_ts = ts;
+                let err = txn
+                    .insert_shared_lock(key.clone(), holders.clone(), extra.clone())
+                    .unwrap_err();
+                assert!(err.to_string().contains("holder limit"));
+                assert!(txn.is_empty());
+            }
+            extra.for_update_ts = TimeStamp::compose(111, 0);
             let err = txn
                 .insert_shared_lock(key.clone(), holders.clone(), extra.clone())
                 .unwrap_err();
-            assert!(err.to_string().contains("holder limit"));
+            let Error(box ErrorInner::SharedLockCapacityExceeded(info)) = err else {
+                panic!("expected expired holder")
+            };
+            assert_eq!(
+                info.get_shared_lock_infos(),
+                &[make_lock(expired.into_inner(), 100).into_lock_info(b"key".to_vec())]
+            );
             assert!(txn.is_empty());
-            holders.remove_lock(&1.into()).unwrap();
+            assert!(txn.take_new_locks().is_empty());
+            holders.remove_lock(&expired).unwrap();
             txn.insert_shared_lock(key.clone(), holders, extra).unwrap();
 
-            let mut large = make_lock(1, 1000);
+            let mut large = make_lock(start_ts.into_inner(), 1);
+            large.for_update_ts = TimeStamp::compose(111, 0);
             large.primary = vec![0; MAX_SHARED_LOCK_BYTES];
             txn.clear();
             let err = txn

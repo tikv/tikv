@@ -164,6 +164,13 @@ impl AcquirePessimisticLock {
                     // MutationType is unknown in AcquirePessimisticLock stage.
                     insert_old_value_if_resolved(&mut old_values, k, txn.start_ts, old_value, None);
                 }
+                Err(MvccError(box MvccErrorInner::SharedLockCapacityExceeded(info))) => {
+                    // Let the client resolve expired candidates immediately, even for
+                    // waiting requests. Drop any earlier writes in this batch.
+                    return Err(Error::from(MvccError::from(MvccErrorInner::KeyIsLocked(
+                        info,
+                    ))));
+                }
                 Err(MvccError(box MvccErrorInner::KeyIsLocked(lock_info))) => {
                     let request_parameters = PessimisticLockParameters {
                         pb_ctx: ctx.clone(),
@@ -557,6 +564,126 @@ mod tests {
         assert!(res.lock_info.is_empty());
         engine.write(&ctx, res.to_be_write).unwrap();
         assert_eq!(must_load_shared_lock(&mut engine, key).len(), 3);
+    }
+
+    #[test]
+    fn test_shared_lock_capacity_resolve_and_retry() {
+        use txn_types::{Lock, LockType, SharedLocks};
+
+        use crate::storage::{
+            TxnStatus,
+            errors::extract_key_error,
+            mvcc::{tests::must_unlocked, txn::MAX_SHARED_LOCK_HOLDERS},
+            test_util::new_acquire_pessimistic_lock_command_with_pk_with_shared,
+            txn::commands::check_txn_status,
+        };
+
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let ctx = kvrpcpb::Context::default();
+        let key = b"full";
+        let start_ts = TimeStamp::compose(50, 0);
+        let now = TimeStamp::compose(111, 0);
+        let mut holders = SharedLocks::new();
+        for i in 0..MAX_SHARED_LOCK_HOLDERS {
+            let ts = TimeStamp::compose(10, i as u64);
+            let ttl = if i == 0 { 100 } else { 200 };
+            holders
+                .insert_lock(Lock::new(
+                    LockType::Pessimistic,
+                    key.to_vec(),
+                    ts,
+                    ttl,
+                    None,
+                    ts,
+                    0,
+                    TimeStamp::zero(),
+                    false,
+                ))
+                .unwrap();
+        }
+        let cm = ConcurrencyManager::new_for_test(now);
+        let mut txn = MvccTxn::new(start_ts, cm.clone());
+        txn.put_shared_locks(Key::from_raw(key), &holders, true);
+        engine
+            .write(&ctx, WriteData::from_modifies(txn.into_modifies()))
+            .unwrap();
+
+        let acquire = |snapshot, timeout| {
+            let cmd = new_acquire_pessimistic_lock_command_with_pk_with_shared(
+                vec![
+                    (Key::from_raw(b"free"), false, true),
+                    (Key::from_raw(key), false, true),
+                ],
+                None,
+                start_ts,
+                now,
+                false,
+                false,
+            )
+            .lock_wait_timeout(timeout);
+            cmd.cmd.process_write(
+                snapshot,
+                WriteContext {
+                    lock_mgr: &MockLockManager::new(),
+                    concurrency_manager: cm.clone(),
+                    extra_op: ExtraOp::Noop,
+                    statistics: &mut Statistics::default(),
+                    async_apply_prewrite: false,
+                    raw_ext: None,
+                    txn_status_cache: Arc::new(TxnStatusCache::new_for_test()),
+                },
+            )
+        };
+        let expired = TimeStamp::compose(10, 0);
+        for timeout in [
+            None,
+            Some(WaitTimeout::Default),
+            Some(WaitTimeout::Millis(5000)),
+        ] {
+            // A queued conflict would return Ok(Waiting) instead of an immediate error.
+            let err = acquire(engine.snapshot(Default::default()).unwrap(), timeout)
+                .err()
+                .expect("capacity must bypass lock waiting");
+            let error = extract_key_error(&StorageError::from(err));
+            assert!(error.get_abort().is_empty());
+            let info = error.get_locked();
+            assert!(info.is_shared_lock());
+            assert_eq!(info.get_shared_lock_infos().len(), 1);
+            let peer = &info.get_shared_lock_infos()[0];
+            assert_eq!(peer.get_primary_lock(), key);
+            assert_eq!(peer.lock_version, expired.into_inner());
+        }
+        must_unlocked(&mut engine, b"free");
+        assert_eq!(
+            must_load_shared_lock(&mut engine, key).len(),
+            MAX_SHARED_LOCK_HOLDERS
+        );
+        check_txn_status::tests::must_success(
+            &mut engine,
+            key,
+            expired,
+            0,
+            now,
+            true,
+            false,
+            true,
+            |s| matches!(s, TxnStatus::PessimisticRollBack),
+        );
+        assert_eq!(
+            must_load_shared_lock(&mut engine, key).len(),
+            MAX_SHARED_LOCK_HOLDERS - 1
+        );
+        let result = acquire(
+            engine.snapshot(Default::default()).unwrap(),
+            Some(WaitTimeout::Default),
+        )
+        .unwrap();
+        assert!(result.lock_info.is_empty());
+        engine.write(&ctx, result.to_be_write).unwrap();
+        let holders = must_load_shared_lock(&mut engine, key);
+        assert_eq!(holders.len(), MAX_SHARED_LOCK_HOLDERS);
+        assert!(holders.contains_start_ts(start_ts));
+        assert!(!holders.contains_start_ts(expired));
     }
 
     #[test]

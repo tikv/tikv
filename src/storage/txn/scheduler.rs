@@ -76,7 +76,9 @@ use crate::{
         lock_manager::{
             self, DiagnosticContext, LockManager, LockWaitToken,
             lock_wait_context::{LockWaitContext, PessimisticLockKeyCallback},
-            lock_waiting_queue::{DelayedNotifyAllFuture, LockWaitEntry, LockWaitQueues},
+            lock_waiting_queue::{
+                DelayedNotifyAllFuture, LockWaitEntry, LockWaitQueues, SharedWaitWakeupKind,
+            },
         },
         metrics::*,
         mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, LockWaitUpdate, ReleasedLock},
@@ -1180,6 +1182,17 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         let (lock_req_ctx, lock_wait_entry, lock_info_pb) =
             self.make_lock_waiting(cid, wait_token, lock_info);
 
+        // The last writer may have timed out during quota delay. An open
+        // gate cannot close while we hold the key latch.
+        let queues = &self.inner.lock_wait_queues;
+        if admission_blocked_key.is_some() && !queues.blocks_shared_admission(&key) {
+            LockWaitQueues::<L>::finish_shared_wait(
+                lock_wait_entry,
+                SharedWaitWakeupKind::RetryBeforeEnqueue,
+            );
+            return;
+        }
+
         // The entry must be pushed to the lock waiting queue before sending to
         // `lock_mgr`. When the request is canceled in anywhere outside the lock
         // waiting queue (including `lock_mgr`), it first tries to remove the
@@ -1188,11 +1201,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         // therefore will woken up, thus the canceling operation will be
         // skipped. So pushing the entry to the queue must be done before any
         // possible cancellation.
-        if !self
-            .inner
-            .lock_wait_queues
-            .push_lock_wait(lock_wait_entry, lock_info_pb.clone())
-        {
+        if !queues.push_lock_wait(lock_wait_entry, lock_info_pb.clone()) {
             return;
         }
 
@@ -1215,9 +1224,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             diag_ctx,
         );
         if let Some(key) = admission_blocked_key {
-            self.inner
-                .lock_wait_queues
-                .register_admission_blocked_reader(&key, wait_token);
+            queues.register_admission_blocked_reader(&key, wait_token);
         }
     }
 
@@ -3063,6 +3070,56 @@ mod tests {
             scheduler.pessimistic_lock_mode(),
             PessimisticLockMode::Pipelined
         );
+    }
+
+    #[test]
+    fn test_admission_open_before_wait_for() {
+        use crate::storage::{
+            lock_manager::lock_waiting_queue::tests::expect_write_conflict,
+            test_util::new_acquire_pessimistic_lock_command_with_pk_with_shared,
+            types::PessimisticLockParameters,
+        };
+
+        let (scheduler, _engine) = new_test_scheduler();
+        let inner = &scheduler.inner;
+        let key = Key::from_raw(b"k");
+        let cmd = new_acquire_pessimistic_lock_command_with_pk_with_shared(
+            vec![(key.clone(), false, true)],
+            None,
+            30,
+            30,
+            false,
+            false,
+        );
+        let cid = inner.gen_id();
+        let task = Task::allocate(cid, cmd.cmd, inner.memory_quota.clone()).unwrap();
+        let (cb, result) = paired_future_callback();
+        let cb = SchedulerTaskCallback::NormalRequestCallback(StorageCallback::PessimisticLock(cb));
+        inner
+            .get_task_slot(cid)
+            .insert(cid, inner.new_task_context(task, cb, None));
+
+        // The reader observed a queued writer, but it left before scheduling.
+        let mut info = kvrpcpb::LockInfo::default();
+        info.set_lock_type(kvrpcpb::Op::SharedLock);
+        info.mut_shared_lock_infos()
+            .push(inner.lock_wait_queues.make_lock_info_pb(b"k", 10));
+        let params = PessimisticLockParameters {
+            start_ts: 30.into(),
+            wait_timeout: Some(WaitTimeout::Default),
+            ..Default::default()
+        };
+        let mut wait = WriteResultLockInfo::new(info, params, key, false, true);
+        wait.blocked_by_admission_gate = true;
+        scheduler.on_wait_for_lock(&Context::default(), cid, wait, TrackerToken::default());
+        assert!(inner.lock_mgr.get_all_tokens().is_empty());
+        assert_eq!(
+            inner.lock_mgr.remove_lock_wait_calls.load(Ordering::SeqCst),
+            0
+        );
+        assert!(inner.lock_wait_queues.is_empty());
+        expect_write_conflict(&block_on(result).unwrap().unwrap_err(), 0, 0);
+        inner.dequeue_task_context(cid);
     }
 
     #[test]

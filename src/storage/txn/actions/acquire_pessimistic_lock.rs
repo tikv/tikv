@@ -684,7 +684,7 @@ fn handle_existing_shared_lock<S: Snapshot>(
         refreshed.min_commit_ts = min_commit_ts.max(refreshed.min_commit_ts);
         shared_locks.update_lock(refreshed)?;
         if primary_grew {
-            txn.update_shared_locks_checked(key, &shared_locks, false)?;
+            txn.update_shared_locks_checked(key, &shared_locks, false, for_update_ts)?;
         } else {
             txn.put_shared_locks(key, &shared_locks, false);
         }
@@ -3670,6 +3670,42 @@ pub mod tests {
         pessimistic_rollback::tests::must_success(&mut engine, key, 5, 15);
         must_acquire_shared_pessimistic_lock(&mut engine, key, pk, 20, 20, 3000);
         assert!(!load_shared_locks(&mut engine, key).is_shrink_only());
+    }
+
+    #[test]
+    fn test_shared_lock_capacity_bytes_exclude_requester() {
+        use crate::storage::mvcc::txn::MAX_SHARED_LOCK_BYTES;
+
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"full";
+        let now = TimeStamp::compose(111, 0);
+        let large = vec![b'b'; MAX_SHARED_LOCK_BYTES - 400];
+        let original = [b'a'; 200];
+        must_acquire_shared_pessimistic_lock(&mut engine, key, &original, 10, 15, 100);
+        must_acquire_shared_pessimistic_lock(&mut engine, key, &large, 20, 25, 200);
+        must_acquire_shared_pessimistic_lock(&mut engine, key, b"d", 40, 45, 200);
+        let primary = [b'c'; 256];
+        // Both a new member and an existing member growing its primary need space.
+        for ts in [30, 40] {
+            let err = must_err_shared_lock(&mut engine, key, &primary, ts, now);
+            let MvccError(box ErrorInner::SharedLockCapacityExceeded(info)) = err else {
+                panic!("expected expired peer")
+            };
+            assert_eq!(info.get_shared_lock_infos().len(), 1);
+            assert_eq!(info.get_shared_lock_infos()[0].lock_version, 10);
+        }
+
+        // Growing the only expired member cannot resolve itself.
+        let err = must_err_shared_lock(&mut engine, key, &[b'a'; 512], 10, now);
+        assert!(err.to_string().contains("encoded shared lock exceeds"));
+        let mut holders = load_shared_locks(&mut engine, key);
+        assert_eq!(holders.len(), 3);
+        assert_eq!(
+            holders.get_lock(&10.into()).unwrap().unwrap().primary,
+            original
+        );
+        pessimistic_rollback::tests::must_success(&mut engine, key, 10, 15);
+        must_acquire_shared_pessimistic_lock(&mut engine, key, &primary, 30, now, 200);
     }
 
     #[test]
