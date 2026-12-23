@@ -988,6 +988,12 @@ mod tests {
             (vec![Some(Json::from_str(r#"[]"#).unwrap()).into()], Some(1)),
             (vec![Some(b"2".to_vec()).into()], Some(1)),
             (vec![Some(b"2.5".to_vec()).into()], Some(1)),
+            // The DOUBLE range is checked with correctly rounded parsing.
+            (vec![Some(b"1.7976931348623158e308".to_vec()).into()], Some(1)),
+            (
+                vec![Some(b"1.79769313486231581e308".to_vec()).into()],
+                Some(0),
+            ),
             (vec![Some(b"2019-8-19".to_vec()).into()], Some(0)),
             (vec![Some(b"\"2019-8-19\"".to_vec()).into()], Some(1)),
             (vec![Some(2).into()], Some(0)),
