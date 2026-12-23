@@ -187,7 +187,7 @@ pub fn prewrite_with_generation<S: Snapshot>(
                 }
             }
         },
-        None if txn_props.is_pessimistic() && matches!(pessimistic_action, DoPessimisticCheck) => {
+        None if matches!(pessimistic_action, DoPessimisticCheck) => {
             if mutation.is_shared_lock {
                 return Err(ErrorInner::PessimisticLockNotFound {
                     start_ts: reader.start_ts,
@@ -212,8 +212,9 @@ pub fn prewrite_with_generation<S: Snapshot>(
         }
     }
 
-    // An amendment already reads the latest write. Reuse it for both the
-    // row version and the assertion, just like the optimistic constraint check.
+    // Reuse the write from lock amendment or constraint checking for both
+    // the row version and the assertion. `None` means the row is absent
+    // only when `prev_write_loaded` is true.
     let (mut prev_write, mut prev_write_loaded) = if lock_amended {
         (check_lock_amendment(&mut mutation, reader)?, true)
     } else if !mutation.skip_constraint_check() {
@@ -234,7 +235,9 @@ pub fn prewrite_with_generation<S: Snapshot>(
             prev_write = if !prev_write_loaded {
                 reader.get_write_with_commit_ts(&mutation.key, TimeStamp::max())?
             } else if mutation.should_not_exist && !lock_amended {
-                // check_for_newer_version already verified absence, even below Lock/Rollback.
+                // `check_for_newer_version` verified absence even below Lock/Rollback.
+                // Lock amendment only checks that the latest write predates
+                // `start_ts`, so an older Put may still exist.
                 None
             } else {
                 reader.data_write_from(&mutation.key, prev_write)?
@@ -1235,7 +1238,7 @@ pub mod tests {
             &optimistic_txn_props(pk, ts),
             Mutation::make_check_not_exists(Key::from_raw(key)),
             &None,
-            DoPessimisticCheck,
+            SkipPessimisticCheck,
             None,
         )?;
         assert_eq!(old_value, OldValue::Unspecified);
