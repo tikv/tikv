@@ -14,7 +14,7 @@ async-compression = { version = "0.4.27", features = [
   "zstd",
 ] }
 backup-stream = { workspace = true }
-bytes = { workspace = true }
+bytes = "1.0"
 chrono = { workspace = true }
 cloud = { workspace = true }
 codec = { workspace = true }
