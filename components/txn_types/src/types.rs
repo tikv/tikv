@@ -459,25 +459,25 @@ impl Mutation {
         matches!(self, Mutation::CheckNotExists(_, _))
     }
 
-    pub fn checks(&self) -> &MutationChecks {
-        match self {
-            Mutation::Put(_, checks)
-            | Mutation::Delete(_, checks)
-            | Mutation::Lock(_, checks)
-            | Mutation::SharedLock(_, checks)
-            | Mutation::Insert(_, checks)
-            | Mutation::CheckNotExists(_, checks) => checks,
+    pub fn checks(&self) -> MutationChecks {
+        *match self {
+            Mutation::Put(_, assertion) => assertion,
+            Mutation::Delete(_, assertion) => assertion,
+            Mutation::Lock(_, assertion) => assertion,
+            Mutation::SharedLock(_, assertion) => assertion,
+            Mutation::Insert(_, assertion) => assertion,
+            Mutation::CheckNotExists(_, assertion) => assertion,
         }
     }
 
     pub fn set_assertion(&mut self, assertion: Assertion) {
         let checks = match self {
-            Mutation::Put(_, checks)
-            | Mutation::Delete(_, checks)
-            | Mutation::Lock(_, checks)
-            | Mutation::SharedLock(_, checks)
-            | Mutation::Insert(_, checks)
-            | Mutation::CheckNotExists(_, checks) => checks,
+            Mutation::Put(_, ref mut assertion) => assertion,
+            Mutation::Delete(_, ref mut assertion) => assertion,
+            Mutation::Lock(_, ref mut assertion) => assertion,
+            Mutation::SharedLock(_, ref mut assertion) => assertion,
+            Mutation::Insert(_, ref mut assertion) => assertion,
+            Mutation::CheckNotExists(_, ref mut assertion) => assertion,
         };
         match checks {
             MutationChecks::Assertion(a) | MutationChecks::RowVersion { assertion: a, .. } => {

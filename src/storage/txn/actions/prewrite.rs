@@ -456,7 +456,7 @@ impl<'a> PrewriteMutation<'a> {
         }
         let mutation_type = mutation.mutation_type();
         let lock_type = LockType::from_mutation(&mutation);
-        let checks = *mutation.checks();
+        let checks = mutation.checks();
         let (key, value) = mutation.into_key_value();
         Ok(PrewriteMutation {
             key,
@@ -2869,52 +2869,36 @@ pub mod tests {
         must_commit(&mut engine, key, 100, 110);
         let start_ts = 120.into();
         let props = shared_pessimistic_props(key, start_ts, start_ts, 3000);
-        let check = |engine: &mut RocksEngine,
-                     expected: u64,
-                     skip: bool,
-                     success: bool,
-                     seeks: usize| {
-            let mut reader =
-                SnapshotReader::new(start_ts, engine.snapshot(Default::default()).unwrap(), true);
-            let mut txn = MvccTxn::new(start_ts, ConcurrencyManager::new_for_test(start_ts));
-            let mutation = Mutation::Put(
-                (Key::from_raw(key), b"updated".to_vec()),
-                MutationChecks::RowVersion {
-                    assertion: Assertion::None,
-                    commit_ts: expected.into(),
-                    skip_if_locked: skip,
-                },
-            );
-            let res = prewrite(
-                &mut txn,
-                &mut reader,
-                &props,
-                mutation,
-                &None,
-                DoPessimisticCheck,
-                None,
-            );
-            if success {
-                res.unwrap();
-            } else {
-                assert!(matches!(
-                    *res.unwrap_err().0,
-                    ErrorInner::WriteConflict {
-                        reason: WriteConflictReason::ExpectedCommitTsMismatch,
-                        conflict_commit_ts,
-                        ..
-                    } if conflict_commit_ts == 110.into()
-                ));
-            }
-            let write = reader.take_statistics().write;
-            assert_eq!(write.seek, seeks);
-            assert_eq!(write.get, 0);
-        };
-        // Even the fast-path request must check when the lock is missing.
-        check(&mut engine, 90, true, false, 1);
+        let action = DoPessimisticCheck;
+        // Even with skip_if_locked set, a missing lock requires a comparison.
+        let missing = engine.snapshot(Default::default()).unwrap();
         must_acquire_pessimistic_lock(&mut engine, key, key, 120, 120);
-        check(&mut engine, 110, true, true, 0);
-        check(&mut engine, 90, false, false, 1);
+        let held = engine.snapshot(Default::default()).unwrap();
+        for (snapshot, expected, skip_if_locked, seeks) in [
+            (missing, 90, true, 1),
+            (held.clone(), 110, true, 0),
+            (held, 90, false, 1),
+        ] {
+            let mut reader = SnapshotReader::new(start_ts, snapshot, true);
+            let mut txn = MvccTxn::new(start_ts, ConcurrencyManager::new_for_test(start_ts));
+            let checks = MutationChecks::RowVersion {
+                assertion: Assertion::None,
+                commit_ts: expected.into(),
+                skip_if_locked,
+            };
+            let m = Mutation::Put((Key::from_raw(key), b"updated".to_vec()), checks);
+            let result = prewrite(&mut txn, &mut reader, &props, m, &None, action, None);
+            let write = reader.take_statistics().write;
+            assert_eq!((write.seek, write.get), (seeks, 0));
+            if expected == 110 {
+                result.unwrap();
+            } else {
+                assert!(matches!(*result.unwrap_err().0, ErrorInner::WriteConflict {
+                    reason: WriteConflictReason::ExpectedCommitTsMismatch,
+                    conflict_commit_ts, ..
+                } if conflict_commit_ts == 110.into()));
+            }
+        }
         TLS_ROW_VERSION_CHECKS.with(|checks| {
             assert_eq!(checks.amend_pessimistic_lock.get(), 1);
             assert_eq!(checks.skip_locked.get(), 1);

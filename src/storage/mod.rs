@@ -116,6 +116,8 @@ use tracker::{
 use txn_types::{Key, KvPair, KvPairEntry, Lock, LockType, TimeStamp, TsSet, Value, ValueEntry};
 
 use self::kv::SnapContext;
+#[cfg(feature = "testexport")]
+pub use self::types::PessimisticLockParameters;
 pub use self::{
     errors::{Error, ErrorHeaderKind, ErrorInner, get_error_kind_from_header, get_tag_from_header},
     kv::{
@@ -126,8 +128,8 @@ pub use self::{
     read_pool::{build_read_pool, build_read_pool_for_test},
     txn::{Latches, Lock as LatchLock, ProcessResult, Scanner, SnapshotStore, Store},
     types::{
-        PessimisticLockKeyResult, PessimisticLockParameters, PessimisticLockResults,
-        PrewriteResult, SecondaryLocksStatus, StorageCallback, TxnStatus,
+        PessimisticLockKeyResult, PessimisticLockResults, PrewriteResult, SecondaryLocksStatus,
+        StorageCallback, TxnStatus,
     },
 };
 use crate::{
@@ -3995,7 +3997,11 @@ pub mod test_util {
     use kvproto::kvrpcpb::Op;
 
     use super::*;
-    use crate::storage::{lock_manager::WaitTimeout, txn::commands};
+    use crate::storage::{
+        lock_manager::WaitTimeout,
+        txn::commands,
+        types::{PessimisticLockKeyResult, PessimisticLockResults},
+    };
 
     pub fn expect_none<T: PartialEq + Debug>(x: Option<T>) {
         assert_eq!(x, None);
@@ -4077,19 +4083,54 @@ pub mod test_util {
         })
     }
 
-    #[cfg(any(test, feature = "testexport"))]
     pub fn expect_pessimistic_lock_res_callback(
         done: Sender<i32>,
-        expected: PessimisticLockResults,
+        pessimistic_lock_res: PessimisticLockResults,
     ) -> Callback<Result<PessimisticLockResults>> {
+        fn key_res_matches_ignoring_error_content(
+            lhs: &PessimisticLockKeyResult,
+            rhs: &PessimisticLockKeyResult,
+        ) -> bool {
+            match (lhs, rhs) {
+                (PessimisticLockKeyResult::Empty, PessimisticLockKeyResult::Empty) => true,
+                (PessimisticLockKeyResult::Value(l), PessimisticLockKeyResult::Value(r)) => l == r,
+                (
+                    PessimisticLockKeyResult::Existence(l),
+                    PessimisticLockKeyResult::Existence(r),
+                ) => l == r,
+                (
+                    PessimisticLockKeyResult::LockedWithConflict {
+                        value: value1,
+                        conflict_ts: ts1,
+                    },
+                    PessimisticLockKeyResult::LockedWithConflict {
+                        value: value2,
+                        conflict_ts: ts2,
+                    },
+                ) => value1 == value2 && ts1 == ts2,
+                (PessimisticLockKeyResult::Waiting, PessimisticLockKeyResult::Waiting) => true,
+                (PessimisticLockKeyResult::Failed(_), PessimisticLockKeyResult::Failed(_)) => false,
+                _ => false,
+            }
+        }
+
         Box::new(move |res: Result<Result<PessimisticLockResults>>| {
-            let got = res.unwrap().unwrap();
-            assert!(
-                !got.0
-                    .iter()
-                    .any(|r| matches!(r, PessimisticLockKeyResult::Failed(_)))
+            let res = res.unwrap().unwrap();
+            assert_eq!(
+                res.0.len(),
+                pessimistic_lock_res.0.len(),
+                "pessimistic lock result length not match, expected: {:?}, got: {:?}",
+                pessimistic_lock_res,
+                res
             );
-            assert_eq!(got.0, expected.0);
+            for (expected, got) in pessimistic_lock_res.0.iter().zip(res.0.iter()) {
+                assert!(
+                    key_res_matches_ignoring_error_content(expected, got),
+                    "pessimistic lock result not match, expected: {:?}, got: {:?}",
+                    pessimistic_lock_res,
+                    res
+                );
+            }
             done.send(0).unwrap();
         })
     }
@@ -9561,10 +9602,7 @@ mod tests {
         let results_values = |res: Vec<Option<Value>>| {
             PessimisticLockResults(
                 res.into_iter()
-                    .map(|v| match v {
-                        Some(v) => PessimisticLockKeyResult::Value(Some(v), 20.into()),
-                        None => PessimisticLockKeyResult::Value(None, TimeStamp::zero()),
-                    })
+                    .map(|v| PessimisticLockKeyResult::Value(v.map(|v| (v, 20.into()))))
                     .collect::<Vec<_>>(),
             )
         };
@@ -9963,43 +10001,37 @@ mod tests {
             let key = |i| vec![b'k', case_num, i];
             let expected_results = if return_values {
                 vec![
-                    Res::Value(Some(b"v1".to_vec()), 20.into()),
+                    Res::Value(Some((b"v1".to_vec(), 20.into()))),
                     Res::LockedWithConflict {
-                        value: Some(b"v2".to_vec()),
+                        value: Some((b"v2".to_vec(), 40.into())),
                         conflict_ts: 40.into(),
-                        value_commit_ts: 40.into(),
                     },
-                    Res::Value(None, TimeStamp::zero()),
+                    Res::Value(None),
                     Res::LockedWithConflict {
-                        value: Some(b"v4".to_vec()),
+                        value: Some((b"v4".to_vec(), 40.into())),
                         conflict_ts: 40.into(),
-                        value_commit_ts: 40.into(),
                     },
                     Res::LockedWithConflict {
                         value: None,
                         conflict_ts: 30.into(),
-                        value_commit_ts: TimeStamp::zero(),
                     },
-                    Res::Value(Some(b"v6".to_vec()), 20.into()),
+                    Res::Value(Some((b"v6".to_vec(), 20.into()))),
                 ]
             } else if check_existence {
                 vec![
                     Res::Existence(true),
                     Res::LockedWithConflict {
-                        value: Some(b"v2".to_vec()),
+                        value: Some((b"v2".to_vec(), 40.into())),
                         conflict_ts: 40.into(),
-                        value_commit_ts: 40.into(),
                     },
                     Res::Existence(false),
                     Res::LockedWithConflict {
-                        value: Some(b"v4".to_vec()),
+                        value: Some((b"v4".to_vec(), 40.into())),
                         conflict_ts: 40.into(),
-                        value_commit_ts: 40.into(),
                     },
                     Res::LockedWithConflict {
                         value: None,
                         conflict_ts: 30.into(),
-                        value_commit_ts: TimeStamp::zero(),
                     },
                     Res::Existence(true),
                 ]
@@ -10007,20 +10039,17 @@ mod tests {
                 vec![
                     Res::Empty,
                     Res::LockedWithConflict {
-                        value: Some(b"v2".to_vec()),
+                        value: Some((b"v2".to_vec(), 40.into())),
                         conflict_ts: 40.into(),
-                        value_commit_ts: 40.into(),
                     },
                     Res::Empty,
                     Res::LockedWithConflict {
-                        value: Some(b"v4".to_vec()),
+                        value: Some((b"v4".to_vec(), 40.into())),
                         conflict_ts: 40.into(),
-                        value_commit_ts: 40.into(),
                     },
                     Res::LockedWithConflict {
                         value: None,
                         conflict_ts: 30.into(),
-                        value_commit_ts: TimeStamp::zero(),
                     },
                     Res::Empty,
                 ]
@@ -12377,10 +12406,7 @@ mod tests {
             if let Some(head) = head {
                 let result = head.recv_timeout(timeout).unwrap().unwrap().unwrap();
                 assert!(
-                    matches!(
-                        result.0.as_slice(),
-                        [PessimisticLockKeyResult::Value(None, _)]
-                    ),
+                    matches!(result.0.as_slice(), [PessimisticLockKeyResult::Value(None)]),
                     "{:?}",
                     result
                 );
@@ -12604,7 +12630,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             results.0.as_slice(),
-            [PessimisticLockKeyResult::Value(None, _)]
+            [PessimisticLockKeyResult::Value(None)]
         ));
         UpgradeTestHarness::assert_pessimistic_retry(
             r1_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -12646,7 +12672,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             res_outcome.0.as_slice(),
-            [PessimisticLockKeyResult::Value(None, _)]
+            [PessimisticLockKeyResult::Value(None)]
         ));
         UpgradeTestHarness::assert_pessimistic_retry(
             r2_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -12685,7 +12711,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             res.0.as_slice(),
-            [PessimisticLockKeyResult::Value(None, _)]
+            [PessimisticLockKeyResult::Value(None)]
         ));
         // Latch-serialized probe ensures w2's on_write_finished has completed.
         UpgradeTestHarness::assert_locked(

@@ -1376,21 +1376,12 @@ pub(crate) mod tests {
             );
 
             let parameters = PessimisticLockParameters {
-                expected_commit_ts: None,
-                return_value_commit_ts: false,
-                pb_ctx: Default::default(),
                 primary: key.to_owned(),
                 start_ts,
                 lock_ttl: 1000,
                 for_update_ts: start_ts,
                 wait_timeout: Some(WaitTimeout::Default),
-                return_values: false,
-                min_commit_ts: 0.into(),
-                check_existence: false,
-                is_first_lock: false,
-                lock_only_if_exists: false,
-                allow_lock_with_conflict: false,
-                is_shared_lock_upgrade: false,
+                ..Default::default()
             };
 
             let key = Key::from_raw(key);

@@ -138,26 +138,9 @@ impl AcquirePessimisticLock {
             Vec::new()
         };
         let mut non_writing_upgrade_keys = Vec::new();
-        let mut params = PessimisticLockParameters {
-            expected_commit_ts: None,
-            return_value_commit_ts: self.return_value_commit_ts,
-            pb_ctx: ctx,
-            primary: self.primary,
-            start_ts,
-            lock_ttl: self.lock_ttl,
-            for_update_ts: self.for_update_ts,
-            wait_timeout: self.wait_timeout,
-            return_values: self.return_values,
-            min_commit_ts: self.min_commit_ts,
-            check_existence: self.check_existence,
-            is_first_lock: self.is_first_lock,
-            lock_only_if_exists: self.lock_only_if_exists,
-            allow_lock_with_conflict: self.allow_lock_with_conflict,
-            is_shared_lock_upgrade: self.is_shared_lock_upgrade,
-        };
         let mut expected_versions = self.expected_versions.into_iter().peekable();
         for (i, (k, should_not_exist, is_shared_lock)) in keys.into_iter().enumerate() {
-            params.expected_commit_ts = expected_versions
+            let expected_commit_ts = expected_versions
                 .next_if(|(idx, _)| *idx == i)
                 .map(|(_, ts)| ts);
             let blocks_shared_admission = is_shared_lock
@@ -165,10 +148,21 @@ impl AcquirePessimisticLock {
             match acquire_pessimistic_lock(
                 &mut txn,
                 &mut reader,
-                (k.clone(), should_not_exist, is_shared_lock),
-                &params,
+                k.clone(),
+                &self.primary,
+                should_not_exist,
+                self.lock_ttl,
+                self.for_update_ts,
+                self.return_values,
+                self.check_existence,
+                self.min_commit_ts,
                 need_old_value,
+                self.lock_only_if_exists,
+                self.allow_lock_with_conflict,
+                is_shared_lock,
+                self.is_shared_lock_upgrade,
                 blocks_shared_admission,
+                expected_commit_ts,
             ) {
                 Ok((key_res, old_value, key_locked)) => {
                     if !key_locked && !release_upgrade_keys.is_empty() {
@@ -179,11 +173,28 @@ impl AcquirePessimisticLock {
                     insert_old_value_if_resolved(&mut old_values, k, txn.start_ts, old_value, None);
                 }
                 Err(MvccError(box MvccErrorInner::KeyIsLocked(lock_info))) => {
+                    let request_parameters = PessimisticLockParameters {
+                        expected_commit_ts,
+                        return_value_commit_ts: self.return_value_commit_ts,
+                        pb_ctx: ctx.clone(),
+                        primary: self.primary.clone(),
+                        start_ts,
+                        lock_ttl: self.lock_ttl,
+                        for_update_ts: self.for_update_ts,
+                        wait_timeout: self.wait_timeout,
+                        return_values: self.return_values,
+                        min_commit_ts: self.min_commit_ts,
+                        check_existence: self.check_existence,
+                        is_first_lock: self.is_first_lock,
+                        lock_only_if_exists: self.lock_only_if_exists,
+                        allow_lock_with_conflict: self.allow_lock_with_conflict,
+                        is_shared_lock_upgrade: self.is_shared_lock_upgrade,
+                    };
                     let blocked_by_upgrader =
                         blocks_shared_admission && !lock_info.get_shared_lock_infos().is_empty();
                     let mut lock_info = WriteResultLockInfo::new(
                         lock_info,
-                        params.clone(),
+                        request_parameters,
                         k,
                         should_not_exist,
                         is_shared_lock,
@@ -267,17 +278,16 @@ impl AcquirePessimisticLock {
 
         let rows = if res.is_ok() { total_keys } else { 0 };
 
-        record_network_out_bytes(
-            res.as_ref()
-                .map_or(0, |v| v.estimate_resp_size(self.return_value_commit_ts)),
-        );
+        if let Ok(results) = &res {
+            record_network_out_bytes(results.estimate_resp_size(self.return_value_commit_ts));
+        }
         let pr = ProcessResult::PessimisticLockRes { res };
 
         let response_policy = pessimistic_lock_response_policy(&modifies);
         let to_be_write = make_write_data(modifies, old_values);
 
         Ok(WriteResult {
-            ctx: params.pb_ctx,
+            ctx,
             to_be_write,
             rows,
             pr,
@@ -340,16 +350,38 @@ mod tests {
         },
     };
 
+    impl PartialEq for PessimisticLockKeyResult {
+        fn eq(&self, other: &Self) -> bool {
+            match (self, other) {
+                (Self::Empty, Self::Empty) => true,
+                (Self::Value(a), Self::Value(b)) => a == b,
+                (Self::Existence(a), Self::Existence(b)) => a == b,
+                (
+                    Self::LockedWithConflict {
+                        value: v1,
+                        conflict_ts: ts1,
+                    },
+                    Self::LockedWithConflict {
+                        value: v2,
+                        conflict_ts: ts2,
+                    },
+                ) => v1 == v2 && ts1 == ts2,
+                (Self::Waiting, Self::Waiting) => true,
+                (Self::Failed(a), Self::Failed(b)) => format!("{:?}", a) == format!("{:?}", b),
+                _ => false,
+            }
+        }
+    }
+
     #[test]
     fn test_sparse_expected_versions() {
         let mut req = kvrpcpb::PessimisticLockRequest::default();
         for ts in [None, Some(0), None, Some(110)] {
-            let mut m = kvrpcpb::Mutation::default();
+            let m = req.mut_mutations().push_default();
             m.set_op(kvrpcpb::Op::PessimisticLock);
             if let Some(ts) = ts {
                 m.mut_expected_row_version().set_commit_ts(ts);
             }
-            req.mut_mutations().push(m);
         }
         let Command::AcquirePessimisticLock(cmd) = TypedCommand::from(req).cmd else {
             unreachable!()
@@ -419,10 +451,8 @@ mod tests {
             let for_update_ts = start_ts + 50;
             let pk = k1.to_vec();
             let keys = vec![k1, k2, k3, k4, k5];
-            let expects = [Some(v2), Some(v2), None, None, None].map(|v| match v {
-                Some(v) => PessimisticLockKeyResult::Value(Some(v.to_vec()), 40.into()),
-                None => PessimisticLockKeyResult::Value(None, TimeStamp::zero()),
-            });
+            let expects = [Some(v2), Some(v2), None, None, None]
+                .map(|v| PessimisticLockKeyResult::Value(v.map(|v| (v.to_vec(), 40.into()))));
             let res = pessimistic_lock(
                 &mut engine,
                 &mut statistics,
@@ -799,7 +829,7 @@ mod tests {
                     ProcessResult::PessimisticLockRes { res } => {
                         assert!(matches!(
                             res.unwrap().0.as_slice(),
-                            [PessimisticLockKeyResult::Value(None, _)]
+                            [PessimisticLockKeyResult::Value(None)]
                         ));
                     }
                     other => panic!("unexpected process result: {:?}", other),

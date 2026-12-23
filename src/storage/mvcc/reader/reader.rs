@@ -104,7 +104,7 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
     }
 
     /// Resolve an already loaded Write CF head to its visible Put, skipping
-    /// Lock and Rollback records. Pass None only when the seek found no write.
+    /// Lock and Rollback records. None means the row is known to be absent.
     pub fn data_write_from(
         &mut self,
         key: &Key,
@@ -1196,14 +1196,21 @@ pub mod tests {
             acquire_pessimistic_lock(
                 &mut txn,
                 &mut reader,
-                (k, false, false),
-                &crate::storage::types::PessimisticLockParameters {
-                    primary: pk.to_vec(),
-                    for_update_ts,
-                    ..Default::default()
-                },
+                k,
+                pk,
+                false,
+                0,
+                for_update_ts,
+                false,
+                false,
+                TimeStamp::zero(),
                 true,
                 false,
+                false,
+                false,
+                false,
+                false,
+                None,
             )
             .unwrap();
             self.write(txn.into_modifies());

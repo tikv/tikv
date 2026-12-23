@@ -153,7 +153,8 @@ pub struct PrewriteResult {
     pub one_pc_commit_ts: TimeStamp,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(any(test, feature = "testexport"), derive(Default))]
 pub struct PessimisticLockParameters {
     /// None skips validation. Some(0) requires an absent row.
     pub expected_commit_ts: Option<TimeStamp>,
@@ -185,35 +186,25 @@ pub struct PessimisticLockParameters {
     pub is_shared_lock_upgrade: bool,
 }
 
-impl PessimisticLockParameters {
-    /// An existence check and the old value can share a single read.
-    pub(crate) fn need_load_value(&self, need_old_value: bool) -> bool {
-        self.return_values || (self.check_existence && need_old_value)
-    }
-}
-
 /// Represents the result of pessimistic lock on a single key.
 #[derive(Debug, Clone)]
 pub enum PessimisticLockKeyResult {
     /// The lock is acquired successfully, returning no additional information.
     Empty,
     /// The lock is acquired successfully, and the previous value is read and
-    /// returned with its commit timestamp (zero for an absent key).
-    Value(Option<Value>, TimeStamp),
+    /// returned together with its commit timestamp.
+    Value(Option<(Value, TimeStamp)>),
     /// The lock is acquired successfully, and also checked if the key exists
     /// previously.
     Existence(bool),
     /// There is a write conflict, but the lock is acquired ignoring the write
     /// conflict.
     LockedWithConflict {
-        /// The previous value of the key.
-        value: Option<Value>,
+        /// The returned Put can be older than the conflicting Lock or Rollback.
+        value: Option<(Value, TimeStamp)>,
         /// The `commit_ts` of the latest Write record found on this key. This
         /// is also the actual `for_update_ts` written to the lock.
         conflict_ts: TimeStamp,
-        /// Commit timestamp of the returned Put, or zero for absence.
-        /// The conflicting Write above may itself be a Lock or Rollback.
-        value_commit_ts: TimeStamp,
     },
     /// The key is already locked and lock-waiting is needed.
     Waiting,
@@ -221,72 +212,40 @@ pub enum PessimisticLockKeyResult {
     Failed(SharedError),
 }
 
-#[cfg(any(test, feature = "testexport"))]
-impl PartialEq for PessimisticLockKeyResult {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Empty, Self::Empty) => true,
-            (Self::Value(a, ta), Self::Value(b, tb)) => a == b && ta == tb,
-            (Self::Existence(a), Self::Existence(b)) => a == b,
-            (
-                Self::LockedWithConflict {
-                    value: v1,
-                    conflict_ts: ts1,
-                    value_commit_ts: vt1,
-                },
-                Self::LockedWithConflict {
-                    value: v2,
-                    conflict_ts: ts2,
-                    value_commit_ts: vt2,
-                },
-            ) => v1 == v2 && ts1 == ts2 && vt1 == vt2,
-            (Self::Waiting, Self::Waiting) => true,
-            (Self::Failed(a), Self::Failed(b)) => format!("{:?}", a) == format!("{:?}", b),
-            _ => false,
-        }
-    }
-}
-
 impl PessimisticLockKeyResult {
     pub(crate) fn estimate_resp_size(&self, return_value_commit_ts: bool) -> u64 {
-        let version_bytes = if return_value_commit_ts { 8 } else { 0 };
-        match self {
+        let (row, overhead) = match self {
             // No response is sent until the waiter finishes.
-            Self::Waiting => 0,
-            Self::Empty | Self::Failed(_) => 1, // type only, excluding error text
-            Self::Existence(_) => 2,
-            Self::Value(value, _) => version_bytes + value.as_ref().map_or(0, |v| v.len() as u64),
-            Self::LockedWithConflict { value, .. } => {
-                // Type, existence, conflict timestamp, optional value timestamp and value.
-                10 + version_bytes + value.as_ref().map_or(0, |v| v.len() as u64)
-            }
-        }
+            Self::Waiting => return 0,
+            Self::Empty | Self::Failed(_) => return 1,
+            Self::Existence(_) => return 2,
+            Self::Value(row) => (row, 0),
+            Self::LockedWithConflict { value, .. } => (value, 10), // type, existence, conflict_ts
+        };
+        let version_bytes = if return_value_commit_ts { 8 } else { 0 };
+        overhead + version_bytes + row.as_ref().map_or(0, |(v, _)| v.len() as u64)
     }
 
     pub fn new_success(
-        params: &PessimisticLockParameters,
+        need_value: bool,
+        need_check_existence: bool,
         locked_with_conflict_ts: Option<TimeStamp>,
-        value: Option<Value>,
-        value_commit_ts: TimeStamp,
+        value: Option<(Value, TimeStamp)>,
     ) -> Self {
         if let Some(conflict_ts) = locked_with_conflict_ts {
-            Self::LockedWithConflict {
-                value,
-                conflict_ts,
-                value_commit_ts,
-            }
-        } else if params.return_values {
-            Self::Value(value, value_commit_ts)
-        } else if params.check_existence {
+            Self::LockedWithConflict { value, conflict_ts }
+        } else if need_value {
+            Self::Value(value)
+        } else if need_check_existence {
             Self::Existence(value.is_some())
         } else {
             Self::Empty
         }
     }
 
-    pub fn unwrap_value(self) -> Option<Value> {
+    pub fn unwrap_value(self) -> Option<(Value, TimeStamp)> {
         match self {
-            Self::Value(v, _) => v,
+            Self::Value(v) => v,
             x => panic!(
                 "pessimistic lock key result expected to be a value, got {:?}",
                 x
@@ -317,7 +276,7 @@ impl PessimisticLockKeyResult {
     #[cfg(test)]
     pub fn assert_value(&self, expected_value: Option<&[u8]>) {
         match self {
-            Self::Value(v, _) if v.as_ref().map(|v| v.as_slice()) == expected_value => (),
+            Self::Value(v) if v.as_ref().map(|(v, _)| v.as_slice()) == expected_value => (),
             x => panic!(
                 "pessimistic lock key result not match, expected Value({:?}), got {:?}",
                 expected_value, x
@@ -344,10 +303,9 @@ impl PessimisticLockKeyResult {
     ) {
         let expected_conflict_ts = expected_conflict_ts.into();
         match self {
-            Self::LockedWithConflict {
-                value, conflict_ts, ..
-            } if value.as_ref().map(|v| v.as_slice()) == expected_value
-                && *conflict_ts == expected_conflict_ts => {}
+            Self::LockedWithConflict { value, conflict_ts }
+                if value.as_ref().map(|(v, _)| v.as_slice()) == expected_value
+                    && *conflict_ts == expected_conflict_ts => {}
             x => panic!(
                 "pessimistic lock key result not match, expected LockedWithConflict{{ value: {:?}, conflict_ts: {} }}, got {:?}",
                 expected_value, expected_conflict_ts, x
@@ -397,36 +355,19 @@ impl PessimisticLockResults {
             .into_iter()
             .map(|res| {
                 let mut res_pb = kvrpcpb::PessimisticLockKeyResult::default();
-                match res {
-                    PessimisticLockKeyResult::Empty => {
-                        res_pb.set_type(kvrpcpb::PessimisticLockKeyResultType::LockResultNormal)
-                    }
-                    PessimisticLockKeyResult::Value(v, ts) => {
-                        if return_value_commit_ts {
-                            res_pb.set_value_commit_ts(ts.into_inner());
-                        }
-                        res_pb.set_type(kvrpcpb::PessimisticLockKeyResultType::LockResultNormal);
-                        res_pb.set_existence(v.is_some());
-                        res_pb.set_value(v.unwrap_or_default());
-                    }
+                let row = match res {
+                    PessimisticLockKeyResult::Empty => None,
+                    PessimisticLockKeyResult::Value(v) => v,
                     PessimisticLockKeyResult::Existence(e) => {
-                        res_pb.set_type(kvrpcpb::PessimisticLockKeyResultType::LockResultNormal);
                         res_pb.set_existence(e);
+                        None
                     }
-                    PessimisticLockKeyResult::LockedWithConflict {
-                        value,
-                        conflict_ts,
-                        value_commit_ts,
-                    } => {
-                        if return_value_commit_ts {
-                            res_pb.set_value_commit_ts(value_commit_ts.into_inner());
-                        }
+                    PessimisticLockKeyResult::LockedWithConflict { value, conflict_ts } => {
                         res_pb.set_type(
                             kvrpcpb::PessimisticLockKeyResultType::LockResultLockedWithConflict,
                         );
-                        res_pb.set_existence(value.is_some());
-                        res_pb.set_value(value.unwrap_or_default());
                         res_pb.set_locked_with_conflict_ts(conflict_ts.into_inner());
+                        value
                     }
                     PessimisticLockKeyResult::Waiting => unreachable!(),
                     PessimisticLockKeyResult::Failed(e) => {
@@ -434,6 +375,14 @@ impl PessimisticLockResults {
                             error = Some(e)
                         }
                         res_pb.set_type(kvrpcpb::PessimisticLockKeyResultType::LockResultFailed);
+                        None
+                    }
+                };
+                if let Some((value, ts)) = row {
+                    res_pb.set_existence(true);
+                    res_pb.set_value(value);
+                    if return_value_commit_ts {
+                        res_pb.set_value_commit_ts(ts.into_inner());
                     }
                 }
                 res_pb
@@ -459,20 +408,19 @@ impl PessimisticLockResults {
                 let not_founds = self.0.into_iter().map(|x| !x.unwrap_existence()).collect();
                 (vec![], not_founds, vec![])
             }
-            PessimisticLockKeyResult::Value(..) => {
+            PessimisticLockKeyResult::Value(_) => {
                 let n = self.0.len();
-                let mut versions = Vec::with_capacity(if return_value_commit_ts { n } else { 0 });
                 let mut not_founds = Vec::with_capacity(n);
                 let mut values = Vec::with_capacity(n);
+                let mut versions = Vec::with_capacity(if return_value_commit_ts { n } else { 0 });
                 for result in self.0 {
-                    let PessimisticLockKeyResult::Value(value, ts) = result else {
-                        unreachable!()
-                    };
+                    let row = result.unwrap_value();
+                    not_founds.push(row.is_none());
+                    let (value, ts) = row.unwrap_or_default();
+                    values.push(value);
                     if return_value_commit_ts {
                         versions.push(ts.into_inner());
                     }
-                    not_founds.push(value.is_none());
-                    values.push(value.unwrap_or_default());
                 }
                 (values, not_founds, versions)
             }
@@ -554,26 +502,19 @@ mod tests {
 
     #[test]
     fn test_pessimistic_lock_optional_value_commit_ts() {
-        use PessimisticLockKeyResult::{LockedWithConflict, Value};
-        let normal = PessimisticLockResults(vec![
-            Value(Some(vec![1]), 90.into()),
-            Value(None, TimeStamp::zero()),
-        ]);
+        use PessimisticLockKeyResult::{LockedWithConflict, Value, Waiting};
+        let normal = PessimisticLockResults(vec![Value(Some((vec![1], 90.into()))), Value(None)]);
         // Force Lock can return a value even when return_values was false.
         let force = PessimisticLockResults(vec![
-            Value(Some(vec![1]), 90.into()),
+            Value(Some((vec![1], 90.into()))),
             LockedWithConflict {
-                value: Some(vec![2]),
+                value: Some((vec![2], 110.into())),
                 conflict_ts: 120.into(),
-                value_commit_ts: 110.into(),
             },
         ]);
         for enabled in [false, true] {
             let version_bytes = if enabled { 16 } else { 0 };
-            assert_eq!(
-                PessimisticLockKeyResult::Waiting.estimate_resp_size(enabled),
-                0
-            );
+            assert_eq!(Waiting.estimate_resp_size(enabled), 0);
             let (values, missing, versions) = normal.clone().into_legacy_values(enabled);
             assert_eq!(values, [vec![1], vec![]]);
             assert_eq!(missing, [false, true]);
