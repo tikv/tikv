@@ -154,7 +154,7 @@ pub struct PrewriteResult {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(any(test, feature = "testexport"), derive(Default))]
+#[cfg_attr(test, derive(Default))]
 pub struct PessimisticLockParameters {
     /// None skips validation. Some(0) requires an absent row.
     pub expected_commit_ts: Option<TimeStamp>,

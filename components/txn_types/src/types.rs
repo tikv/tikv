@@ -401,18 +401,33 @@ impl Debug for Mutation {
 
 impl Display for Mutation {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let key = self.key();
         let assertion = self.checks().assertion();
         match self {
-            // TODO: Find a way to log values without producing large log files.
-            Self::Put(..) | Self::Insert(..) => {
-                write!(f, "Put key:{key:?} value:skipped assertion:{assertion:?}")
+            // TODO: find a proper way to print values, debug printing them in the log
+            //       may result in large files.
+            Mutation::Put((key, _), _) => write!(
+                f,
+                "Put key:{:?} value:skipped assertion:{:?}",
+                key, assertion
+            ),
+            Mutation::Delete(key, _) => {
+                write!(f, "Delete key:{:?} assertion:{:?}", key, assertion)
             }
-            Self::Delete(..) => write!(f, "Delete key:{key:?} assertion:{assertion:?}"),
-            Self::Lock(..) => write!(f, "Lock key:{key:?} assertion:{assertion:?}"),
-            Self::SharedLock(..) => write!(f, "SharedLock key:{key:?} assertion:{assertion:?}"),
-            Self::CheckNotExists(..) => {
-                write!(f, "CheckNotExists key:{key:?} assertion:{assertion:?}")
+            Mutation::Lock(key, _) => {
+                write!(f, "Lock key:{:?} assertion:{:?}", key, assertion)
+            }
+            Mutation::SharedLock(key, _) => {
+                write!(f, "SharedLock key:{:?} assertion:{:?}", key, assertion)
+            }
+            // TODO: find a proper way to print values, debug printing them in the log
+            //       may result in large files.
+            Mutation::Insert((key, _), _) => write!(
+                f,
+                "Put key:{:?} value:skipped assertion:{:?}",
+                key, assertion
+            ),
+            Mutation::CheckNotExists(key, _) => {
+                write!(f, "CheckNotExists key:{:?} assertion:{:?}", key, assertion)
             }
         }
     }

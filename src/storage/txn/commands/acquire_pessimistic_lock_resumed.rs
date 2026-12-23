@@ -156,7 +156,7 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLockR
                 params.min_commit_ts,
                 need_old_value,
                 params.lock_only_if_exists,
-                params.allow_lock_with_conflict,
+                true,
                 false,
                 params.is_shared_lock_upgrade,
                 false,
@@ -399,17 +399,21 @@ mod tests {
         let for_update_ts = for_update_ts.into();
         assert!(for_update_ts >= start_ts);
         let parameters = PessimisticLockParameters {
+            expected_commit_ts: None,
+            return_value_commit_ts: return_values,
+            pb_ctx: Context::default(),
             primary: key.to_vec(),
             start_ts,
             lock_ttl: 1000,
             for_update_ts,
             wait_timeout: Some(WaitTimeout::Millis(1000)),
             return_values,
-            return_value_commit_ts: return_values,
             min_commit_ts: for_update_ts.next(),
             check_existence,
+            is_first_lock: false,
+            lock_only_if_exists: false,
             allow_lock_with_conflict: true,
-            ..Default::default()
+            is_shared_lock_upgrade: false,
         };
 
         let key = Key::from_raw(key);
