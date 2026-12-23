@@ -136,8 +136,8 @@ pub struct FairQueueConfig {
     /// seconds. Zero disables decay and leaves the weighted lag limit in
     /// effect.
     pub idle_service_lag_half_life: Duration,
-    /// Level 0 weight (1..=99 percent) when all three MLFQ levels are
-    /// nonempty. Selection normalizes the weights of nonempty levels.
+    /// Initial probability (1..=99 percent) of selecting MLFQ level 0
+    /// within the chosen group and business priority.
     pub mlfq_level0_percent: u32,
 }
 

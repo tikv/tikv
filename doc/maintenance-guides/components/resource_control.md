@@ -337,15 +337,12 @@ Group-fair read admission and accounting:
 - The internal scheduler task ID identifies one live task for lookup and
   cancellation. The reusable MLFQ history task ID tracks accumulated task time
   across priorities of the same group.
-- After selecting a group and business priority, group-fair draws among
-  MLFQ levels with published, unclaimed tasks. The level 0 weight is
-  `readpool.unified.mlfq-level0-percent` (1–99, default 80). Levels 1 and 2
-  split the rest 4:1. Each nonempty level gets its weight divided by the
-  sum of nonempty weights, regardless of queue depth. With default weights
-  80/16/4, levels 0 and 2 compete at 20:1 when level 1 is empty. A single
-  nonempty level wins without a draw. These are dispatch probabilities.
-  Group rank and the 5 ms and 100 ms demotion thresholds are independent.
-  Inline repolls do not draw a new level.
+- After selecting a group and business priority, group-fair draws the first
+  MLFQ level using `readpool.unified.mlfq-level0-percent` (1–99, default 80).
+  Levels 1 and 2 split the rest 4:1. Empty levels are skipped cyclically.
+  Raising this value favors new and short tasks at the expense of longer
+  tasks when levels compete. It changes neither group rank nor the 5 ms
+  and 100 ms demotion thresholds. Inline repolls do not draw a new level.
 - CPU ratio, per-RG base capacity, precharge, lag, half-life and MLFQ selection
   are startup settings. Global capacity follows configured workers times tasks
   per worker, and online changes update the queue shared by existing handles.
