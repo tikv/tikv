@@ -1067,13 +1067,14 @@
 
 ## Extra blob reads for missing sizes. Can be changed online.
 ## "off" keeps known sizes and records new ones without extra reads.
-## "manual" allows reads for operator requests with both key bounds, such as
-## tikv-ctl compact -r <region-id> -b force. Backfill covers all rewritten
-## entries, including keys outside the requested Region in the same SST.
-## "auto" also allows reads during normal compaction and flush.
+## "manual" allows reads in the bottommost rewrite of a bounded operator
+## request. Use tikv-ctl compact -r <region-id> --bottommost=force.
+## "auto" allows reads in any compaction starting at L1 or deeper.
+## Both modes can read blobs during WAL recovery. Normal flush uses the GC cache.
 # blob-raw-size-backfill-mode = "manual"
 
-## Logical backfill reads per second shared by flush and compaction in this CF.
+## Logical backfill reads per second shared by compactions in this CF.
+## Startup recovery skips this limit.
 ## Zero adds no limit. A low rate can stall writes. Can be changed online.
 # blob-raw-size-backfill-rate = 0
 

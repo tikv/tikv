@@ -1547,7 +1547,7 @@ lazy_static! {
         &["state"]
     ).unwrap();
 
-    // Titan tickers count raw-size backfill reads during normal flush/compaction.
+    // Titan counts raw-size backfill reads during recovery and compaction.
     // Metadata/cache hits, ordinary reads and GC relocation reads are excluded.
     pub static ref TITAN_BLOB_RAW_SIZE_BACKFILL_READS: IntCounterVec = register_int_counter_vec!(
         "tikv_engine_titan_blob_raw_size_backfill_reads_total",

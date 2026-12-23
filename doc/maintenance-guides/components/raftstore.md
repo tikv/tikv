@@ -73,21 +73,26 @@ or Region size estimation does not load the list of lengths.
 
 Each input iterator loads the block on its first lookup for a BlobIndex
 retained by compaction. Titan searches the sorted entries by blob address.
-If the length is missing or the format is unknown, Titan checks the GC
-cache. The online `blob-raw-size-backfill-mode` controls extra blob reads.
-Use `off` to keep known lengths without extra reads. The default `manual` mode
-allows backfill only for operator requests with both bounds. All rewritten
-entries qualify, including keys outside the requested Region.
-`auto` also permits ordinary compactions and flushes. A positive online
-`blob-raw-size-backfill-rate` limits logical reads per second across builders
-in the CF. Waiting for this budget blocks the job. Zero adds no limit.
-The engine's read limiter still applies.
+Normal flush looks up GC replacements in the per-CF size cache. A miss
+leaves the length unknown. Compactions starting at L0 carry known sizes
+forward and skip extra reads.
 
-When backfill fails, Titan keeps the BlobIndex and omits its length.
-During early WAL recovery the plain SST builder supplies no size hint.
-With raw sizes enabled, TiKV counts the encoded blob length plus key and
-index bytes in both cases. A later compaction can retry. Existing SSTs need
-a rewrite to update their estimates.
+The online `blob-raw-size-backfill-mode` controls reads for missing lengths.
+`off` disables them. The default `manual` mode allows them in a bottommost
+same-level rewrite above L0 for operator requests with both bounds. Use
+`--bottommost=force` to request that pass. It can cover keys outside the
+requested Region in the same SST. `auto` allows any compaction starting at
+L1 or deeper. The online `blob-raw-size-backfill-rate` limits logical reads
+per second across compactions in this CF. Waiting for this budget blocks
+the job. Zero adds no limit.
+
+Both `manual` and `auto` can recover lengths for GC writes during WAL replay
+or the startup flush. These reads skip the compaction budget. The engine's
+read limiter still applies.
+
+When a length remains unknown, Titan keeps the BlobIndex and omits its
+length. TiKV counts the encoded blob length plus key and index bytes.
+A later rewrite can retry and update the estimate.
 Before downgrading, check the target build. Older RocksDB builds with
 assertions enabled can abort when verifying an SST with this block.
 
@@ -102,8 +107,8 @@ GC keys relocated, encoded blob bytes relocated/read, and raw record bytes
 written (key plus value); these are distinct byte measures.
 
 `tikv_engine_titan_blob_raw_size_backfill_reads_total{db="kv"}` counts logical
-blob-read attempts in `ResolveRawSize` during normal flush/compaction. Early
-recovery flush makes no attempts. Its subset
+blob-read attempts in `ResolveRawSize` during recovery and compaction.
+Its subset
 `tikv_engine_titan_blob_raw_size_backfill_read_failures_total{db="kv"}` counts
 all failed attempts, including NotFound, I/O and corruption errors. Known
 meta block entries and GC size-cache hits do not increment either counter;

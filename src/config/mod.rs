@@ -144,8 +144,8 @@ pub struct TitanCfConfig {
     #[online_config(skip)]
     pub enable_blob_raw_size: bool,
     pub blob_raw_size_backfill_mode: BlobRawSizeBackfillMode,
-    /// Logical blob reads per second shared by builders in this CF. Zero is
-    /// unlimited.
+    /// Logical backfill reads per second across compactions in this CF.
+    /// Zero is unlimited. Startup recovery skips this limit.
     pub blob_raw_size_backfill_rate: u32,
     pub min_blob_size: Option<ReadableSize>,
     pub blob_file_compression: CompressionType,
