@@ -359,14 +359,43 @@ mod all {
 
     #[test]
     fn resolve_during_flushing() {
-        let mut suite = SuiteBuilder::new_named("resolve_during_flushing")
+        use std::sync::mpsc;
+
+        use txn_types::TimeStamp;
+
+        const TASK: &str = "resolve_during_flushing";
+        const TIMEOUT: Duration = Duration::from_secs(10);
+        let resolve_past = |suite: &mut Suite, ts: TimeStamp| {
+            let leader = suite.cluster.leader_of_region(1).unwrap().store_id;
+            assert!(
+                suite.wait_with_timeout(
+                    move |id, ep| {
+                        if id != leader
+                            || ep.checkpoint_mgr.get_resolved_ts().is_some_and(|r| r > ts)
+                        {
+                            return true;
+                        }
+                        ep.handle_region_checkpoints_op(
+                            RegionCheckpointOperation::PrepareMinTsForResolve,
+                        );
+                        false
+                    },
+                    TIMEOUT,
+                ),
+                "store {leader} did not resolve past {ts}"
+            );
+        };
+
+        let mut suite = SuiteBuilder::new_named(TASK)
             .cfg(|cfg| {
                 cfg.min_ts_interval = ReadableDuration::days(1);
-                cfg.initial_scan_concurrency = 1;
             })
             .nodes(2)
             .build();
-        suite.must_register_task(1, "resolve_during_flushing");
+        suite.must_register_task(1, TASK);
+        // Registration can finish while the initial scan still pins resolved_ts at
+        // zero.
+        resolve_past(&mut suite, TimeStamp::zero());
         let key = make_record_key(1, 1);
 
         let start_ts = suite.tso();
@@ -379,21 +408,39 @@ mod all {
             key.clone(),
             start_ts,
         );
-        fail::cfg("after_moving_to_flushing_files", "pause").unwrap();
-        suite.force_flush_files("resolve_during_flushing");
+        // Both stores flush, and the follower may reach the failpoint first.
+        // Keep each batch frozen until the leader has resolved the commit.
+        let (tx, rx) = mpsc::channel();
+        fail::cfg_callback("after_moving_to_flushing_files", move || {
+            let (resume, paused) = mpsc::channel::<()>();
+            // Dropping the sender also releases the worker if the test unwinds.
+            let _ = tx.send(resume);
+            tokio::task::block_in_place(|| {
+                let _ = paused.recv();
+            });
+        })
+        .unwrap();
+        let flush = suite.force_flush_files_and_wait(TASK);
+        let paused = (0..suite.endpoints.len())
+            .map(|_| rx.recv_timeout(TIMEOUT).expect("flush did not freeze"))
+            .collect::<Vec<_>>();
+        fail::remove("after_moving_to_flushing_files");
+
         let commit_ts = suite.tso();
         suite.just_commit_a_key(key.clone(), start_ts, commit_ts);
-        suite.run(|| Task::RegionCheckpointsOp(RegionCheckpointOperation::PrepareMinTsForResolve));
-        // Wait until the resolve done. Sadly for now we don't have good solutions :(
-        std::thread::sleep(Duration::from_secs(2));
-        fail::remove("after_moving_to_flushing_files");
-        suite.wait_for_flush();
+        resolve_past(&mut suite, commit_ts);
+        drop(paused);
+        run_async_test(flush);
         assert_eq!(suite.global_checkpoint(), start_ts.into_inner());
-        // transfer the leader, make sure everything has been flushed.
+
+        // A free scan permit can also mean the new leader hasn't started scanning.
         suite.must_shuffle_leader(1);
-        suite.wait_with(|cfg| cfg.initial_scan_semaphore.available_permits() > 0);
-        suite.force_flush_files("resolve_during_flushing");
-        suite.wait_for_flush();
+        resolve_past(&mut suite, commit_ts);
+        run_async_test(suite.force_flush_files_and_wait(TASK));
+        // Close the queues before a background tick can drop its own runtime.
+        for (_, worker) in suite.endpoints.drain() {
+            worker.stop_worker();
+        }
         let enc_key = Key::from_raw(&key).append_ts(commit_ts);
         suite.check_for_write_records(
             suite.flushed_files.path(),
@@ -570,5 +617,25 @@ mod all {
             "{:?}",
             safepoints
         );
+    }
+
+    #[test]
+    fn pending_flush_when_force_flush() {
+        let mut suite = SuiteBuilder::new_named("pending_flush").nodes(1).build();
+        fail::cfg("delay_on_flush", "sleep(5000)").unwrap();
+        suite.must_register_task(1, "pending_flush");
+        suite.sync();
+        let keyset = run_async_test(suite.write_records(0, 1, 1));
+        suite.force_flush_files("pending_flush");
+        suite.for_each_log_backup_cli(|_id, c| {
+            let res = c.flush_now(Default::default()).unwrap();
+            assert_eq!(res.results.len(), 1, "{:?}", res.results);
+            assert!(res.results[0].error_message.is_empty(), "{:?}", res);
+            assert!(res.results[0].success, "{:?}", res);
+        });
+        suite.check_for_write_records(
+            suite.flushed_files.path(),
+            keyset.iter().map(|v| v.as_slice()),
+        )
     }
 }
