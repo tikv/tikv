@@ -135,6 +135,148 @@ fn start_compaction_filter(cluster: &Cluster<ServerCluster>, store_id: u64) -> J
     })
 }
 
+// Force a RocksDB write stop. The overlapping ingest must wait for GC
+// without taking the latch needed by the compaction that unblocks GC.
+#[test]
+fn test_stalled_gc_write_does_not_block_compaction_filter() {
+    use crossbeam::channel::bounded;
+    use engine_traits::{
+        CF_DEFAULT, CF_WRITE, CfOptionsExt, DeleteStrategy, ImportExt, Range, SyncMutable,
+        WriteOptions,
+    };
+    use keys::data_key;
+    use tikv::server::gc_worker::GcTask;
+    use txn_types::{Key, Write, WriteType};
+
+    const TIMEOUT: Duration = Duration::from_secs(20);
+    let (cluster, ..) = setup_cluster(b"a");
+    let db = cluster.get_engine(1);
+    // setup_cluster has flushed one L0 file with two large versions each
+    // of a and b. A second file stops writes until manual compaction.
+    // RocksDB skips creating new GC filters during a stall, so pause
+    // an existing compaction before it needs the ingest latch.
+    let (ready_tx, ready_rx) = bounded(1);
+    let (resume_tx, resume_rx) = bounded(1);
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let _pause = fail::FailGuard::with_callback("before_compaction_filter", move || {
+        if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            let _ = ready_tx.send(());
+            let _ = resume_rx.recv_timeout(TIMEOUT);
+        }
+    })
+    .unwrap();
+    let compact = start_compaction_filter(&cluster, 1);
+    ready_rx.recv_timeout(TIMEOUT).unwrap();
+
+    let marker = Key::from_raw(b"a").append_ts(21.into());
+    db.put_cf(
+        CF_WRITE,
+        &data_key(marker.as_encoded()),
+        &Write::new(WriteType::Delete, 20.into(), None)
+            .as_ref()
+            .to_bytes(),
+    )
+    .unwrap();
+    db.set_options_cf(
+        CF_WRITE,
+        &[
+            ("disable_write_stall", "false"),
+            ("level0_file_num_compaction_trigger", "2"),
+            ("level0_slowdown_writes_trigger", "2"),
+            ("level0_stop_writes_trigger", "2"),
+        ],
+    )
+    .unwrap();
+    tikv_util::defer!({
+        // Release stalled writers even if an assertion fails.
+        db.set_options_cf(
+            CF_WRITE,
+            &[
+                ("level0_stop_writes_trigger", "36"),
+                ("level0_slowdown_writes_trigger", "20"),
+            ],
+        )
+        .unwrap();
+    });
+    db.flush_cf(CF_WRITE, true).unwrap();
+    let write_cf = db.as_inner().cf_handle(CF_WRITE).unwrap();
+    let stopped = || {
+        db.as_inner()
+            .get_property_int_cf(write_cf, "rocksdb.is-write-stopped")
+            == Some(1)
+    };
+    assert!(stopped());
+
+    let (write_tx, write_rx) = bounded(1);
+    let _write = fail::FailGuard::with_callback("gc_keys_after_write_guard", move || {
+        let _ = write_tx.try_send(());
+    })
+    .unwrap();
+    let provider = cluster.sim.rl().region_info_accessors[&1].clone();
+    cluster
+        .sim
+        .rl()
+        .get_gc_worker(1)
+        .scheduler()
+        .schedule(GcTask::GcKeys {
+            keys: vec![Key::from_raw(b"a")],
+            safe_point: 30.into(),
+            region_info_provider: Arc::new(provider),
+        })
+        .unwrap();
+    write_rx.recv_timeout(TIMEOUT).unwrap();
+
+    let _force = fail::FailGuard::new("manually_set_max_delete_count_by_key", "return").unwrap();
+    let (ingested_tx, ingested_rx) = bounded(1);
+    let ingest = thread::spawn({
+        let db = db.clone();
+        move || {
+            let dir = tempfile::tempdir().unwrap();
+            db.delete_ranges_cf(
+                &WriteOptions::default(),
+                CF_DEFAULT,
+                DeleteStrategy::DeleteByWriter {
+                    sst_path: dir.path().join("del.sst").to_str().unwrap().to_owned(),
+                    allow_write_during_ingestion: true,
+                },
+                &[Range::new(&data_key(b"a"), &data_key(b"c"))],
+            )
+            .unwrap();
+            let _ = ingested_tx.send(());
+        }
+    });
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while db
+        .gc_ranges()
+        .track_gc(data_key(b"a")..data_key(b"b"))
+        .is_some()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "ingest never reached the GC fence"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(stopped() && ingested_rx.is_empty());
+    let (latch_tx, latch_rx) = bounded(1);
+    let _latch = fail::FailGuard::with_callback(
+        "compaction_filter_ingest_latch_acquired_flush",
+        move || {
+            let _ = latch_tx.try_send(());
+        },
+    )
+    .unwrap();
+    resume_tx.send(()).unwrap();
+    latch_rx
+        .recv_timeout(TIMEOUT)
+        .expect("compaction blocked on the ingest latch");
+    ingested_rx.recv_timeout(TIMEOUT).unwrap();
+    compact.join().unwrap();
+    ingest.join().unwrap();
+    assert!(!stopped());
+    must_get_cf_none(&db, CF_WRITE, marker.as_encoded());
+}
+
 fn verify_pending(rx: &Receiver<bool>, duration: u64) {
     assert_eq!(
         rx.recv_timeout(Duration::from_millis(duration)),
