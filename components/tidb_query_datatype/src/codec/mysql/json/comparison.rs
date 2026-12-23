@@ -1,9 +1,6 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    cmp::{Ord, Ordering},
-    f64,
-};
+use std::cmp::{Ord, Ordering};
 
 use super::{super::Result, ERR_CONVERT_FAILED, Json, JsonRef, JsonType, constants::*};
 use crate::codec::convert::ToStringValue;
@@ -20,11 +17,40 @@ fn compare_i64_u64(x: i64, y: u64) -> Ordering {
     }
 }
 
-fn compare_f64_with_epsilon(x: f64, y: f64) -> Option<Ordering> {
-    if (x - y).abs() < f64::EPSILON {
-        Some(Ordering::Equal)
+/// Compares a non-negative `f64` with a `u64` like MySQL does
+/// (`compare_json_double_uint` in `sql-common/json_dom.cc`, and
+/// `compareFloat64Uint64` in TiDB `types/json/binary_functions.go`).
+///
+/// The DOUBLE comparison goes first. It rounds the integer when the integer is
+/// above 2^53, so a tie is broken by the shortest round-trip decimal value of
+/// the DOUBLE, not by its exact binary value: DOUBLE `1.0e18` stands for
+/// `1000000000000000100`, while `1000000000000000128` is the integer stored in
+/// its bits.
+fn compare_f64_u64(x: f64, y: u64) -> Option<Ordering> {
+    if x != y as f64 {
+        return x.partial_cmp(&(y as f64));
+    }
+    if y <= 1 << 53 {
+        // y is exact, and so is the equality.
+        return Some(Ordering::Equal);
+    }
+    if x >= 18446744073709551616.0 {
+        // 2^64. y rounds up to it, so the DOUBLE is greater.
+        return Some(Ordering::Greater);
+    }
+    // x is finite and integral here. Its shortest round-trip decimal is an
+    // integer of at most 20 digits and is below 2^64.
+    let shortest = x.to_string().parse::<u64>().ok()?;
+    Some(shortest.cmp(&y))
+}
+
+/// See `compareFloat64Int64` in TiDB `types/json/binary_functions.go`.
+fn compare_f64_i64(x: f64, y: i64) -> Option<Ordering> {
+    // Compare the magnitudes. `unsigned_abs` also covers i64::MIN.
+    if y < 0 {
+        compare_f64_u64(-x, y.unsigned_abs()).map(Ordering::reverse)
     } else {
-        x.partial_cmp(&y)
+        compare_f64_u64(x, y as u64)
     }
 }
 
@@ -93,7 +119,8 @@ impl PartialOrd for JsonRef<'_> {
                     JsonType::I64 => Some(compare(self.get_i64(), right.get_i64())),
                     JsonType::U64 => Some(compare_i64_u64(self.get_i64(), right.get_u64())),
                     JsonType::Double => {
-                        compare_f64_with_epsilon(self.get_i64() as f64, right.as_f64().unwrap())
+                        compare_f64_i64(right.get_double(), self.get_i64())
+                            .map(Ordering::reverse)
                     }
                     _ => unreachable!(),
                 },
@@ -103,21 +130,49 @@ impl PartialOrd for JsonRef<'_> {
                     }
                     JsonType::U64 => Some(compare(self.get_u64(), right.get_u64())),
                     JsonType::Double => {
-                        compare_f64_with_epsilon(self.get_u64() as f64, right.as_f64().unwrap())
+                        compare_f64_u64(right.get_double(), self.get_u64())
+                            .map(Ordering::reverse)
                     }
                     _ => unreachable!(),
                 },
-                JsonType::Double => {
-                    compare_f64_with_epsilon(self.as_f64().unwrap(), right.as_f64().unwrap())
-                }
+                JsonType::Double => match right.get_type() {
+                    JsonType::I64 => compare_f64_i64(self.get_double(), right.get_i64()),
+                    JsonType::U64 => compare_f64_u64(self.get_double(), right.get_u64()),
+                    // The only type left with the number precedence is DOUBLE. Two
+                    // DOUBLE values are compared exactly, without a tolerance.
+                    _ => self.get_double().partial_cmp(&right.as_f64().unwrap()),
+                },
                 JsonType::Literal => {
                     // false is less than true.
                     self.get_literal().partial_cmp(&right.get_literal())
                 }
                 JsonType::Object => {
-                    // only equal is defined on two json objects.
-                    // larger and smaller are not defined.
-                    self.value().partial_cmp(right.value())
+                    // See `CompareBinaryJSON` in TiDB `types/json/binary_functions.go`.
+                    // The element count goes first, then each key and value in
+                    // key order. The raw bytes would order two objects by the
+                    // size in their headers.
+                    //
+                    // Equal bytes are an equal value, and skip the walk.
+                    if self.value() == right.value() {
+                        return Some(Ordering::Equal);
+                    }
+                    let count_cmp = self.get_elem_count().cmp(&right.get_elem_count());
+                    if count_cmp != Ordering::Equal {
+                        return Some(count_cmp);
+                    }
+                    for i in 0..self.get_elem_count() {
+                        let key_cmp = self.object_get_key(i).cmp(right.object_get_key(i));
+                        if key_cmp != Ordering::Equal {
+                            return Some(key_cmp);
+                        }
+                        let left_val = self.object_get_val(i).ok()?;
+                        let right_val = right.object_get_val(i).ok()?;
+                        let val_cmp = left_val.partial_cmp(&right_val)?;
+                        if val_cmp != Ordering::Equal {
+                            return Some(val_cmp);
+                        }
+                    }
+                    Some(Ordering::Equal)
                 }
                 JsonType::String => {
                     if let (Ok(left), Ok(right)) = (self.get_str_bytes(), right.get_str_bytes()) {
@@ -271,6 +326,118 @@ mod tests {
             let left = left.unwrap();
             let right = right.unwrap();
             assert_eq!(expected, left.partial_cmp(&right).unwrap());
+        }
+    }
+
+    /// Values MySQL considers equal are in the same group, and the groups are
+    /// in increasing order. It mirrors `TestJSONNumberComparisonAndHash` in
+    /// TiDB `types/json_binary_test.go`. Both directions and every pair are
+    /// checked, so that a DOUBLE cannot bridge two distinct integers.
+    #[test]
+    fn test_cmp_json_number_equivalence_classes() {
+        fn i64_json(v: i64) -> Json {
+            Json::from_i64(v).unwrap()
+        }
+        fn u64_json(v: u64) -> Json {
+            Json::from_u64(v).unwrap()
+        }
+        fn f64_json(v: f64) -> Json {
+            Json::from_f64(v).unwrap()
+        }
+        let min_subnormal = f64::from_bits(1);
+        let groups: Vec<Vec<Json>> = vec![
+            vec![f64_json(f64::MIN)],
+            vec![f64_json(i64::MIN as f64)],
+            vec![i64_json(i64::MIN)],
+            vec![i64_json(-1000000000000000128)],
+            vec![i64_json(-1000000000000000100), f64_json(-1.0000000000000001e18)],
+            vec![i64_json(-(1 << 53) - 1)],
+            vec![i64_json(-(1 << 53)), f64_json(-(1i64 << 53) as f64)],
+            vec![i64_json(-1), f64_json(-1.0)],
+            vec![f64_json(-min_subnormal)],
+            vec![i64_json(0), u64_json(0), f64_json(0.0), f64_json(-0.0)],
+            vec![f64_json(min_subnormal)],
+            vec![f64_json(1e-9)],
+            vec![f64_json(1.0f64.next_down())],
+            vec![i64_json(1), u64_json(1), f64_json(1.0)],
+            vec![f64_json(1.0f64.next_up())],
+            vec![f64_json(1.000000001)],
+            vec![i64_json(1 << 53), u64_json(1 << 53), f64_json((1u64 << 53) as f64)],
+            vec![i64_json((1 << 53) + 1), u64_json((1 << 53) + 1)],
+            vec![
+                i64_json(1000000000000000100),
+                u64_json(1000000000000000100),
+                f64_json(1.0000000000000001e18),
+            ],
+            vec![i64_json(1000000000000000128), u64_json(1000000000000000128)],
+            vec![i64_json(i64::MAX), u64_json(i64::MAX as u64)],
+            vec![u64_json(1 << 63)],
+            vec![u64_json(9223372036854776000), f64_json(9223372036854775808.0)],
+            vec![u64_json(u64::MAX)],
+            vec![f64_json(18446744073709551616.0)],
+            vec![f64_json(f64::MAX)],
+        ];
+        for (rank, group) in groups.iter().enumerate() {
+            for left in group {
+                for (other_rank, others) in groups.iter().enumerate() {
+                    for right in others {
+                        let expected = rank.cmp(&other_rank);
+                        assert_eq!(
+                            left.partial_cmp(right),
+                            Some(expected),
+                            "{} vs {}",
+                            left,
+                            right
+                        );
+                        assert_eq!(
+                            left == right,
+                            rank == other_rank,
+                            "{} vs {}",
+                            left,
+                            right
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_cmp_json_object() {
+        let cases = [
+            // The raw bytes order these two by the size in their headers.
+            (r#"{"a": "z"}"#, r#"{"a": "aa"}"#, Ordering::Greater),
+            (r#"{"a": 1}"#, r#"{"a": 1.0}"#, Ordering::Equal),
+            (r#"{"a": 1}"#, r#"{"a": 1.000000001}"#, Ordering::Less),
+            (
+                r#"{"a": {"b": "z"}}"#,
+                r#"{"a": {"b": "aa"}}"#,
+                Ordering::Greater,
+            ),
+            // The element count goes first, then the key.
+            (r#"{"a": 1}"#, r#"{"a": 1, "b": 2}"#, Ordering::Less),
+            (r#"{"a": 2}"#, r#"{"a": 1, "b": 2}"#, Ordering::Less),
+            (r#"{"a": 1}"#, r#"{"b": 1}"#, Ordering::Less),
+            // Keys are stored sorted, so these two have the same bytes.
+            (r#"{"a": "b", "b": 1}"#, r#"{"b": 1, "a": "b"}"#, Ordering::Equal),
+        ];
+        for (left_str, right_str, expected) in cases {
+            let left: Json = left_str.parse().unwrap();
+            let right: Json = right_str.parse().unwrap();
+            assert_eq!(
+                left.partial_cmp(&right),
+                Some(expected),
+                "{} vs {}",
+                left,
+                right
+            );
+            assert_eq!(
+                right.partial_cmp(&left),
+                Some(expected.reverse()),
+                "{} vs {}",
+                right,
+                left
+            );
         }
     }
 
