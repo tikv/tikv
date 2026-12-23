@@ -167,10 +167,11 @@
 ## decay while keeping max-idle-service-lag. Requires a restart.
 # idle-service-lag-half-life = "2s"
 
-## Initial chance (integer percent, 1 to 99) of picking level 0 within a
-## resource group and business priority. Levels 1 and 2 split the rest 4:1.
-## The default gives 80% / 16% / 4%. Empty levels are skipped cyclically.
-## Raising this favors new and short tasks when multiple levels have work.
+## Level 0 weight (integer percent, 1 to 99) in group-fair mode. Levels 1
+## and 2 split the rest 4:1. Within a resource group and business priority,
+## the scheduler draws among nonempty levels in proportion to their weights.
+## With the default weights 80/16/4, levels 0 and 2 compete at 20:1 when
+## level 1 is empty. Requires a restart.
 # mlfq-level0-percent = 80
 
 [readpool.storage]

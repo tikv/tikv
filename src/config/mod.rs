@@ -2549,8 +2549,8 @@ pub struct UnifiedReadPoolConfig {
     /// Zero disables decay without changing the service lag limit.
     #[online_config(skip)]
     pub idle_service_lag_half_life: ReadableDuration,
-    /// Initial level-0 selection probability within a group-fair MLFQ.
-    /// Levels 1 and 2 split the remaining probability in a 4:1 ratio.
+    /// Level 0 weight in percent for group-fair MLFQ. Levels 1 and 2
+    /// split the rest 4:1. Only nonempty levels participate in the draw.
     #[online_config(skip)]
     pub mlfq_level0_percent: u32,
     /// Adjust worker count unless group-fair uses the shared CPU budget.

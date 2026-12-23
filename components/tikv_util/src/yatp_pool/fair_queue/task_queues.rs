@@ -24,39 +24,44 @@ pub const DEFAULT_MLFQ_LEVEL0_PERCENT: u32 = 80;
 // Five tickets per percent keep the 4:1 split between levels 1 and 2 exact,
 // even when only one percent remains.
 const TICKETS_PER_PERCENT: u32 = 5;
-const TOTAL_TICKETS: u32 = 100 * TICKETS_PER_PERCENT;
 
-/// Initial level probabilities within one RG and business priority. Compute
-/// the cutoffs once per pool so a dispatch only needs one draw and comparisons.
+/// Within one RG and business priority, each nonempty level competes
+/// with its full weight regardless of its queue length.
 pub(super) struct LevelSelector {
-    level0_end: u32,
-    level1_end: u32,
+    weights: [u32; LEVEL_NUM],
 }
 
 impl LevelSelector {
     pub(super) fn new(level0_percent: u32) -> Self {
         assert!((1..100).contains(&level0_percent));
-        let level0_end = level0_percent * TICKETS_PER_PERCENT;
+        let rest = 100 - level0_percent;
         Self {
-            level0_end,
-            level1_end: level0_end + (100 - level0_percent) * 4,
+            weights: [level0_percent * TICKETS_PER_PERCENT, rest * 4, rest],
         }
     }
 
     pub(super) fn choose(&self, queued: &[usize; LEVEL_NUM]) -> usize {
-        if queued[1] == 0 && queued[2] == 0 {
-            debug_assert!(queued[0] > 0);
-            return 0;
-        }
-        let first = self.level_for_roll(rand::thread_rng().gen_range(0..TOTAL_TICKETS));
-        TaskQueues::choose_from(first, queued).unwrap()
+        self.choose_with(queued, |total| rand::thread_rng().gen_range(0..total))
     }
 
-    fn level_for_roll(&self, roll: u32) -> usize {
-        debug_assert!(roll < TOTAL_TICKETS);
-        if roll < self.level0_end {
+    fn choose_with(&self, queued: &[usize; LEVEL_NUM], draw: impl FnOnce(u32) -> u32) -> usize {
+        match queued {
+            [0, 0, 0] => unreachable!("a ready queue must have a published task"),
+            [_, 0, 0] => return 0,
+            [0, _, 0] => return 1,
+            [0, 0, _] => return 2,
+            _ => {}
+        }
+
+        // Draw only from available tickets. For example, without L1 the
+        // default L0 and L2 weights compete at 80:4.
+        let weight = |i: usize| if queued[i] == 0 { 0 } else { self.weights[i] };
+        let level0_end = weight(0);
+        let level1_end = level0_end + weight(1);
+        let roll = draw(level1_end + weight(2));
+        if roll < level0_end {
             0
-        } else if roll < self.level1_end {
+        } else if roll < level1_end {
             1
         } else {
             2
@@ -154,12 +159,6 @@ impl TaskQueues {
         self.levels[level].insert(sequence, entry);
     }
 
-    fn choose_from(first: usize, queued: &[usize; LEVEL_NUM]) -> Option<usize> {
-        (0..LEVEL_NUM)
-            .map(|offset| (first + offset) % LEVEL_NUM)
-            .find(|&level| queued[level] != 0)
-    }
-
     fn take(&mut self, level: usize) -> FairTaskCell {
         self.levels[level].pop_first().unwrap().1
     }
@@ -213,12 +212,6 @@ mod tests {
         }
     }
 
-    fn pop_id(queue: &mut TaskQueues, first: usize) -> Option<(usize, u64)> {
-        let counts = std::array::from_fn(|i| queue.levels[i].len());
-        let level = TaskQueues::choose_from(first, &counts)?;
-        Some((level, queue.take(level).record.id))
-    }
-
     #[test]
     fn fifo_within_each_level() {
         for level in 0..LEVEL_NUM {
@@ -227,26 +220,22 @@ mod tests {
             queue.push(level, 10, entry(1));
             queue.push(level, 30, entry(3));
             for id in 1..=3 {
-                assert_eq!(pop_id(&mut queue, level), Some((level, id)));
+                assert_eq!(queue.take(level).record.id, id);
             }
             assert!(queue.is_empty());
-            assert!(pop_id(&mut queue, level).is_none());
         }
     }
 
     #[test]
-    fn empty_levels_follow_cyclic_order() {
-        let mut queue = TaskQueues::default();
-        queue.push(0, 1, entry(1));
-        queue.push(2, 2, entry(2));
-        assert_eq!(pop_id(&mut queue, 1), Some((2, 2)));
-        assert_eq!(pop_id(&mut queue, 2), Some((0, 1)));
-        assert!(queue.is_empty());
-
-        for first in 0..LEVEL_NUM {
-            let available = (first + LEVEL_NUM - 1) % LEVEL_NUM;
-            queue.push(available, 3, entry(3));
-            assert_eq!(pop_id(&mut queue, first), Some((available, 3)));
+    fn single_nonempty_level_skips_random_draw() {
+        let selector = LevelSelector::new(DEFAULT_MLFQ_LEVEL0_PERCENT);
+        for level in 0..LEVEL_NUM {
+            let mut queued = [0; LEVEL_NUM];
+            queued[level] = 3;
+            assert_eq!(
+                selector.choose_with(&queued, |_| panic!("unexpected draw")),
+                level
+            );
         }
     }
 
@@ -259,8 +248,8 @@ mod tests {
         assert!(queue.remove(2, 10).is_none());
         assert_eq!(queue.remove(0, 10).unwrap().record.id, 1);
         assert!(queue.remove(0, 10).is_none());
-        assert_eq!(pop_id(&mut queue, 0), Some((0, 2)));
-        assert_eq!(pop_id(&mut queue, 1), Some((1, 3)));
+        assert_eq!(queue.take(0).record.id, 2);
+        assert_eq!(queue.take(1).record.id, 3);
         assert!(queue.is_empty());
     }
 
@@ -283,25 +272,29 @@ mod tests {
     }
 
     #[test]
-    fn selection_probabilities_and_cyclic_fallback() {
-        fn counts(percent: u32, queued: [usize; LEVEL_NUM]) -> [u32; LEVEL_NUM] {
+    fn selection_preserves_relative_weights_of_nonempty_levels() {
+        fn check(percent: u32, queued: [usize; LEVEL_NUM], expected: [u32; LEVEL_NUM]) {
             let selector = LevelSelector::new(percent);
+            let total = expected.iter().sum::<u32>();
             let mut counts = [0; LEVEL_NUM];
-            for roll in 0..TOTAL_TICKETS {
-                let first = selector.level_for_roll(roll);
-                counts[TaskQueues::choose_from(first, &queued).unwrap()] += 1;
+            for roll in 0..total {
+                let level = selector.choose_with(&queued, |tickets| {
+                    assert_eq!(tickets, total);
+                    roll
+                });
+                counts[level] += 1;
             }
-            counts
+            assert_eq!(counts, expected);
         }
-        let all = [1, 1, 1];
-        assert_eq!(counts(DEFAULT_MLFQ_LEVEL0_PERCENT, all), [400, 80, 20]);
-        assert_eq!(counts(1, all), [5, 396, 99]);
-        assert_eq!(counts(90, all), [450, 40, 10]);
-        assert_eq!(counts(95, all), [475, 20, 5]);
-        assert_eq!(counts(99, all), [495, 4, 1]);
-        assert_eq!(counts(90, [1, 0, 1]), [450, 0, 50]);
-        assert_eq!(counts(90, [1, 1, 0]), [460, 40, 0]);
-        assert_eq!(counts(90, [0, 1, 1]), [0, 490, 10]);
+        let default = DEFAULT_MLFQ_LEVEL0_PERCENT;
+        check(default, [1, 2, 3], [400, 80, 20]);
+        check(default, [1, 0, 100], [400, 0, 20]);
+        check(default, [2, 1, 0], [400, 80, 0]);
+        check(default, [0, 1, 2], [0, 80, 20]);
+        check(1, [1, 1, 1], [5, 396, 99]);
+        check(95, [1, 0, 1], [475, 0, 5]);
+        check(99, [1, 1, 1], [495, 4, 1]);
+        check(99, [0, 1, 1], [0, 4, 1]);
     }
 
     #[test]
@@ -317,7 +310,7 @@ mod tests {
         let mut ids: Vec<_> = drained.map(|entry| entry.record.id).collect();
         ids.sort_unstable();
         assert_eq!(ids, [1, 2, 3]);
-        assert_eq!(pop_id(&mut queue, 0), Some((0, 4)));
+        assert_eq!(queue.take(0).record.id, 4);
         assert!(queue.drain().next().is_none());
     }
 }
