@@ -974,7 +974,9 @@ where
             let instance_id = handler.instance_id();
             fail::fail_point!("delay_on_flush");
             let global_checkpoint = Self::prepare_flush_checkpoint(&meta_client, &task, &mut request).await;
-            // The task can be unloaded during the lookup, before upload starts.
+            // The endpoint checked registration before spawning this flush.
+            // Recheck after the lookup because a task with the same name can
+            // replace this handler while we await the global checkpoint.
             if router.handler_if_registered(&instance_id).is_none() {
                 return;
             }

@@ -503,6 +503,9 @@ where
         };
 
         let region_id = region.id;
+        // Capture the owner before retry_observe awaits region info. Looking
+        // it up in the error branch could pause a new task that took over
+        // this range while the retry was in flight.
         let instance_id = self.task_instance(&region);
         match self.retry_observe(region.clone(), handle).await {
             Ok(has_resent_req) => {
