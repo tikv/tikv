@@ -18,8 +18,8 @@ use collections::HashMap;
 use concurrency_manager::{ActionOnInvalidMaxTs, ConcurrencyManager};
 use engine_rocks::{FlowInfo, RocksEngine};
 use engine_traits::{
-    CF_DEFAULT, CF_LOCK, CF_WRITE, DeleteStrategy, Error as EngineError, ImportExt, KvEngine,
-    MiscExt, Range, WriteBatch, WriteOptions, raw_ttl::ttl_current_ts,
+    CF_DEFAULT, CF_LOCK, CF_WRITE, DeleteStrategy, Error as EngineError, GcRangeGuard, ImportExt,
+    KvEngine, MiscExt, Range, WriteBatch, WriteOptions, raw_ttl::ttl_current_ts,
 };
 use file_system::{IoType, WithIoType};
 use futures::executor::block_on;
@@ -241,6 +241,16 @@ impl MvccRaw {
     }
 }
 
+#[derive(Default)]
+struct RawGcKeyState {
+    info: GcInfo,
+    // The first version that has not been processed in this snapshot.
+    resume_key: Option<Key>,
+    // Keep a tombstone or expired latest version until all older versions
+    // have been collected.
+    obsolete_latest: Option<Key>,
+}
+
 // There are two cases:
 // 1. If `keys` has more than two keys, return the regions covered by the range
 // [keys.first(), keys.last()]
@@ -382,6 +392,7 @@ impl<E: Engine> GcRunnerCore<E> {
     fn flush_txn(
         limiter: &Limiter,
         engine: &E,
+        gc_range: Option<&GcRangeGuard>,
         txns: &mut HashMap<u64, MvccTxn>, // region id -> MvccTxn for this region
     ) -> Result<()> {
         let mut modifies = HashMap::default();
@@ -390,8 +401,28 @@ impl<E: Engine> GcRunnerCore<E> {
             write_size += txn.write_size();
             modifies.insert(id, txn.into_modifies());
         }
+        Self::flush_modifies(limiter, engine, gc_range, write_size, modifies)
+    }
+
+    // Keep transactional and RawKV writes under the same post-limiter check.
+    fn flush_modifies(
+        limiter: &Limiter,
+        engine: &E,
+        gc_range: Option<&GcRangeGuard>,
+        write_size: usize,
+        modifies: HashMap<u64, Vec<Modify>>,
+    ) -> Result<()> {
         if write_size > 0 {
             limiter.blocking_consume(write_size);
+            fail_point!("gc_keys_before_write");
+            let _guard = if let Some(range) = gc_range {
+                let Some(guard) = range.lock_for_write() else {
+                    return Err(box_err!("GC interrupted by snapshot apply"));
+                };
+                Some(guard)
+            } else {
+                None
+            };
             engine.modify_on_kv_engine(modifies)?;
         }
         Ok(())
@@ -462,6 +493,9 @@ impl<E: Engine> GcRunnerCore<E> {
             return Ok((handled_keys, wasted_keys));
         }
 
+        // Classic RaftKv writes directly into one shared engine. Track the
+        // physical range across all Region readers and intermediate flushes.
+        let gc_range = self.track_gc_range(&range_start_key, &range_end_key)?;
         let mut txns = HashMap::default();
         let mut gc_info = GcInfo::default();
         let mut keys = keys.into_iter().peekable();
@@ -510,7 +544,7 @@ impl<E: Engine> GcRunnerCore<E> {
                     gc_info = GcInfo::default();
                 } else {
                     txns.insert(region.id, txn);
-                    Self::flush_txn(&self.limiter, &self.engine, &mut txns)?;
+                    Self::flush_txn(&self.limiter, &self.engine, gc_range.as_ref(), &mut txns)?;
                     txns.clear();
 
                     reader = self.create_reader(
@@ -526,8 +560,21 @@ impl<E: Engine> GcRunnerCore<E> {
             txns.insert(region.id, txn);
         }
 
-        Self::flush_txn(&self.limiter, &self.engine, &mut txns)?;
+        Self::flush_txn(&self.limiter, &self.engine, gc_range.as_ref(), &mut txns)?;
         Ok((handled_keys, wasted_keys))
+    }
+
+    fn track_gc_range(&self, start: &Key, end: &Key) -> Result<Option<GcRangeGuard>> {
+        let Some(engine) = self.engine.kv_engine() else {
+            return Ok(None);
+        };
+        let Some(guard) = engine
+            .gc_ranges()
+            .track_gc(keys::data_key(start.as_encoded())..keys::data_key(end.as_encoded()))
+        else {
+            return Err(box_err!("GC overlaps snapshot apply"));
+        };
+        Ok(Some(guard))
     }
 
     fn create_reader(
@@ -572,12 +619,15 @@ impl<E: Engine> GcRunnerCore<E> {
             return Ok((handled_keys, wasted_keys));
         }
 
+        // Register before the first snapshot, and retain this guard for every
+        // Region and intermediate flush in the batch, just like transactional GC.
+        let gc_range = self.track_gc_range(&range_start_key, &range_end_key)?;
         let mut region_modifies = HashMap::default();
-        let mut gc_info = GcInfo::default();
+        let mut state = RawGcKeyState::default();
         let mut keys = keys.into_iter().peekable();
         for region in regions {
             let mut raw_modifies = MvccRaw::new();
-            let mut snapshot = self.get_snapshot(self.store_id, &region)?;
+            let snapshot = self.get_snapshot(self.store_id, &region)?;
 
             let mut keys_in_region = get_keys_in_region(&mut keys, &region).into_iter();
             let mut next_gc_key = keys_in_region.next();
@@ -588,15 +638,16 @@ impl<E: Engine> GcRunnerCore<E> {
                     &range_start_key,
                     &range_end_key,
                     &mut raw_modifies,
-                    &mut snapshot,
-                    &mut gc_info,
+                    &snapshot,
+                    &mut state,
                 ) {
                     GC_KEY_FAILURES.inc();
                     error!(?e; "Raw GC meets failure"; "key" => %key,);
                     // Switch to the next key if meets failure.
-                    gc_info.is_completed = true;
+                    state.info.is_completed = true;
                 }
 
+                let gc_info = &state.info;
                 if gc_info.is_completed {
                     if gc_info.found_versions >= GC_LOG_FOUND_VERSION_THRESHOLD {
                         debug!(
@@ -614,11 +665,16 @@ impl<E: Engine> GcRunnerCore<E> {
                     gc_info.report_metrics(STAT_RAW_KEYMODE);
 
                     next_gc_key = keys_in_region.next();
-                    gc_info = GcInfo::default();
+                    state = RawGcKeyState::default();
                 } else {
                     region_modifies.insert(region.id, raw_modifies);
                     // Flush writeBatch to engine.
-                    Self::flush_raw_gc(&self.limiter, &self.engine, &mut region_modifies)?;
+                    Self::flush_raw_gc(
+                        &self.limiter,
+                        &self.engine,
+                        gc_range.as_ref(),
+                        &mut region_modifies,
+                    )?;
                     // After flush, reset raw_modifies.
                     raw_modifies = MvccRaw::new();
                     region_modifies.clear();
@@ -628,7 +684,12 @@ impl<E: Engine> GcRunnerCore<E> {
             region_modifies.insert(region.id, raw_modifies);
         }
 
-        Self::flush_raw_gc(&self.limiter, &self.engine, &mut region_modifies)?;
+        Self::flush_raw_gc(
+            &self.limiter,
+            &self.engine,
+            gc_range.as_ref(),
+            &mut region_modifies,
+        )?;
 
         Ok((handled_keys, wasted_keys))
     }
@@ -640,54 +701,61 @@ impl<E: Engine> GcRunnerCore<E> {
         range_start_key: &Key,
         range_end_key: &Key,
         raw_modifies: &mut MvccRaw,
-        kv_snapshot: &mut <E as Engine>::Snap,
-        gc_info: &mut GcInfo,
+        kv_snapshot: &<E as Engine>::Snap,
+        state: &mut RawGcKeyState,
     ) -> Result<()> {
-        let start_key = key.clone().append_ts(safe_point.prev());
+        let resume_key = state.resume_key.take();
+        let mut remove_older = resume_key.is_some();
+        let start_key = resume_key.unwrap_or_else(|| key.clone().append_ts(safe_point.prev()));
         let mut cursor = CursorBuilder::new(kv_snapshot, CF_DEFAULT)
             .range(Some(range_start_key.clone()), Some(range_end_key.clone()))
             .build()?;
         let mut statistics = CfStatistics::default();
         cursor.seek(&start_key, &mut statistics)?;
 
-        let mut remove_older = false;
-        let mut latest_version_key = None;
         let current_ts = ttl_current_ts();
 
         while cursor.valid()? {
-            gc_info.found_versions += 1;
             let current_key = cursor.key(&mut statistics);
             if !Key::is_user_key_eq(current_key, key.as_encoded()) {
                 break;
             }
 
             if raw_modifies.write_size >= MAX_RAW_WRITE_SIZE {
+                if remove_older {
+                    state.resume_key = Some(Key::from_encoded_slice(current_key));
+                }
                 let cf_stats = self.mut_stats(GcKeyMode::raw).mut_cf_statistics(CF_DEFAULT);
                 cf_stats.add(&statistics);
                 return Ok(());
             }
 
+            state.info.found_versions += 1;
             if remove_older {
-                self.delete_raws(Key::from_encoded_slice(current_key), raw_modifies, gc_info);
+                self.delete_raws(
+                    Key::from_encoded_slice(current_key),
+                    raw_modifies,
+                    &mut state.info,
+                );
             } else {
                 remove_older = true;
 
                 let value = ApiV2::decode_raw_value(cursor.value(&mut statistics))?;
                 // It's deleted or expired.
                 if !value.is_valid(current_ts) {
-                    latest_version_key = Some(Key::from_encoded_slice(current_key));
+                    state.obsolete_latest = Some(Key::from_encoded_slice(current_key));
                 }
             }
             cursor.next(&mut statistics);
         }
 
-        gc_info.is_completed = true;
+        state.info.is_completed = true;
 
         let cf_stats = self.mut_stats(GcKeyMode::raw).mut_cf_statistics(CF_DEFAULT);
         cf_stats.add(&statistics);
 
-        if let Some(to_del_key) = latest_version_key {
-            self.delete_raws(to_del_key, raw_modifies, gc_info);
+        if let Some(to_del_key) = state.obsolete_latest.take() {
+            self.delete_raws(to_del_key, raw_modifies, &mut state.info);
         }
 
         Ok(())
@@ -708,6 +776,7 @@ impl<E: Engine> GcRunnerCore<E> {
     fn flush_raw_gc(
         limiter: &Limiter,
         engine: &E,
+        gc_range: Option<&GcRangeGuard>,
         region_modifies: &mut HashMap<u64, MvccRaw>,
     ) -> Result<()> {
         let mut modifies = HashMap::default();
@@ -716,12 +785,7 @@ impl<E: Engine> GcRunnerCore<E> {
             write_size += m.write_size();
             modifies.insert(id, m.into_modifies());
         }
-        if write_size > 0 {
-            // rate limiter
-            limiter.blocking_consume(write_size);
-            engine.modify_on_kv_engine(modifies)?;
-        }
-        Ok(())
+        Self::flush_modifies(limiter, engine, gc_range, write_size, modifies)
     }
 
     fn unsafe_destroy_range(
@@ -2072,6 +2136,66 @@ mod tests {
                 assert!(db.get_cf(cf, &raw_k).unwrap().is_none());
             }
         }
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn test_gc_keys_interrupted_by_snapshot_apply() {
+        use engine_traits::SyncMutable;
+
+        use crate::storage::mvcc::tests::must_get;
+
+        let mut engine = PrefixedEngine(TestEngineBuilder::new().build().unwrap());
+        let cfg = GcConfig::default();
+        let (tx, _rx) = mpsc::channel();
+        let mut runner = GcRunnerCore::new(
+            1,
+            engine.clone(),
+            tx,
+            Arc::new(VersionTrack::new(cfg.clone())).tracker("gc-worker".to_owned()),
+            cfg,
+            CoprocessorHost::default(),
+        );
+        let snapshot_region = init_region(b"", b"", 2, Some(1));
+        let key = Key::from_raw(b"k");
+        must_prewrite_put(&mut engine, b"k", b"v", b"k", 10);
+        must_commit(&mut engine, b"k", 10, 11);
+        must_prewrite_delete(&mut engine, b"k", b"k", 20);
+        must_commit(&mut engine, b"k", 20, 21);
+
+        // Local compaction has already removed Put@11. GC plans to remove
+        // just Delete@21. Restore the older Put before that write lands.
+        let db = engine.kv_engine().unwrap();
+        let put_key = keys::data_key(key.clone().append_ts(11.into()).as_encoded());
+        let put = db
+            .get_value_cf(CF_WRITE, &put_key)
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        db.delete_cf(CF_WRITE, &put_key).unwrap();
+        let thread_id = thread::current().id();
+        fail::cfg_callback("gc_keys_before_write", move || {
+            if thread::current().id() == thread_id {
+                let _applying = db.gc_ranges().begin_snapshot_apply(
+                    keys::enc_start_key(&snapshot_region)..keys::enc_end_key(&snapshot_region),
+                );
+                db.put_cf(CF_WRITE, &put_key, &put).unwrap();
+            }
+        })
+        .unwrap();
+        let region = init_region(b"", b"", 1, Some(1));
+        let result = runner.gc_keys(vec![key.clone()], 30.into(), Either::Left(region.clone()));
+        fail::remove("gc_keys_before_write");
+        must_get(&mut engine, b"k", 15, b"v");
+        must_get_none(&mut engine, b"k", 30);
+        result.expect_err("snapshot apply must invalidate the pending GC write");
+
+        // A fresh batch can safely collect both versions.
+        runner
+            .gc_keys(vec![key], 30.into(), Either::Left(region))
+            .unwrap();
+        must_get_none(&mut engine, b"k", 15);
+        must_get_none(&mut engine, b"k", 30);
     }
 
     #[test]

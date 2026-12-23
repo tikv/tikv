@@ -357,6 +357,13 @@ where
         let start_key = keys::enc_start_key(&region);
         let end_key = keys::enc_end_key(&region);
         check_abort(&abort)?;
+        // Fence GC before cleanup for both SST ingestion and small snapshots
+        // applied with WriteBatch. A merge can replace another Region's keys.
+        let _applying = self
+            .engines
+            .kv
+            .gc_ranges()
+            .begin_snapshot_apply(start_key.clone()..end_key.clone());
         self.clean_overlap_ranges(start_key, end_key)?;
         check_abort(&abort)?;
         fail_point!("apply_snap_cleanup_range", |_| { Ok(()) });
@@ -945,8 +952,8 @@ pub(crate) mod tests {
         kv::{KvTestEngine, KvTestSnapshot},
     };
     use engine_traits::{
-        CF_DEFAULT, CF_WRITE, CompactExt, FlowControlFactorsExt, KvEngine, MiscExt, Mutable,
-        Peekable, RaftEngineReadOnly, SyncMutable, WriteBatch, WriteBatchExt,
+        CF_DEFAULT, CF_WRITE, CompactExt, FlowControlFactorsExt, ImportExt, KvEngine, MiscExt,
+        Mutable, Peekable, RaftEngineReadOnly, SyncMutable, WriteBatch, WriteBatchExt,
     };
     use keys::data_key;
     use kvproto::raft_serverpb::{
@@ -1428,8 +1435,14 @@ pub(crate) mod tests {
         );
 
         // no write stall, ingest without delay
+        let gc = engine
+            .kv
+            .gc_ranges()
+            .track_gc(data_key(b"k")..data_key(b"l"))
+            .unwrap();
         gen_and_apply_snap(2);
         wait_apply_finish(&[2]);
+        assert!(gc.lock_for_write().is_none());
         assert_eq!(
             engine
                 .kv
