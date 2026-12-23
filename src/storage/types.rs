@@ -200,7 +200,8 @@ pub enum PessimisticLockKeyResult {
     /// There is a write conflict, but the lock is acquired ignoring the write
     /// conflict.
     LockedWithConflict {
-        /// The returned Put can be older than the conflicting Lock or Rollback.
+        /// The previous value and its commit timestamp. The Put that wrote
+        /// this value can be older than the conflicting Lock or Rollback.
         value: Option<(Value, TimeStamp)>,
         /// The `commit_ts` of the latest Write record found on this key. This
         /// is also the actual `for_update_ts` written to the lock.

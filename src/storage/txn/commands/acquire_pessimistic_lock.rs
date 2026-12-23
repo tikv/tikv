@@ -776,8 +776,10 @@ mod tests {
 
         let queues = LockWaitQueues::new(MockLockManager::new());
 
-        // Every failed or non-writing upgrade must release the reservation
-        // and wake the reader without polling the expiry timer.
+        // A wrong primary (SharedLockLost), a row version mismatch, and a
+        // lock_only_if_exists miss all leave the upgrade unwritten. Each must
+        // release the reservation and wake the reader without polling the
+        // expiry timer.
         for (primary, lock_only_if_exists, expected) in [
             (b"wrong-pk".as_slice(), false, vec![]),
             (pk.as_slice(), false, vec![(0, 9.into())]),

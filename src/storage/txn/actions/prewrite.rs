@@ -256,10 +256,14 @@ pub fn prewrite_with_generation<S: Snapshot>(
         }
     }
 
-    // Only the first flush may assert the original state. Every flush
-    // still checks its own expected row version when provided.
+    // Pipelined DML drops a mutation from the client buffer after flushing it.
+    // A later write to the same key can carry a different assertion. Only the
+    // first flush asserts the original state, but every flush checks the row
+    // version above when the client supplies one.
     let is_subsequent_flush = generation > 0 && matches!(lock_status, LockStatus::Locked(_));
     if !is_subsequent_flush {
+        // Reuse the write loaded by the checks above. If none of them read
+        // Write CF, only Strict mode pays for a lookup just for the assertion.
         let (reloaded_prev_write, reloaded) =
             mutation.check_assertion(reader, &prev_write, prev_write_loaded)?;
         if reloaded {

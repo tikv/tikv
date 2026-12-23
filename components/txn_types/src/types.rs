@@ -353,7 +353,11 @@ impl From<Assertion> for MutationChecks {
     }
 }
 
-/// A row mutation with optional checks against the prior committed state.
+/// A row mutation.
+///
+/// An assertion states whether the key should already exist. If it fails,
+/// the client may be about to write inconsistent data. The expected commit
+/// timestamp also lets prewrite detect a change to a row that still exists.
 #[derive(Clone)]
 pub enum Mutation {
     /// Put `Value` into `Key`, overwriting any existing value.
@@ -400,7 +404,7 @@ impl Display for Mutation {
         let key = self.key();
         let assertion = self.checks().assertion();
         match self {
-            // Preserve the existing log format without printing values.
+            // TODO: Find a way to log values without producing large log files.
             Self::Put(..) | Self::Insert(..) => {
                 write!(f, "Put key:{key:?} value:skipped assertion:{assertion:?}")
             }

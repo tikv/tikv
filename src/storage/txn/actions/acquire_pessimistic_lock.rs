@@ -95,7 +95,8 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
         return Err(box_err!("shared locking reads require normal wake-up mode"));
     }
     // Checking a row version also reads committed state, even if the client
-    // did not request a value. Advance max_ts for all these reads.
+    // did not request a value. Advance max_ts for all these reads to preserve
+    // linearizability and snapshot isolation.
     if should_not_exist || need_value || need_check_existence || expected_commit_ts.is_some() {
         txn.concurrency_manager.update_max_ts(for_update_ts, || {
             format!("pessimistic_lock-{}-{}", reader.start_ts, for_update_ts)
@@ -284,6 +285,8 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
                     conflict_commit_ts: commit_ts,
                 });
                 for_update_ts = commit_ts;
+                // Force Lock returns the value even for a lock-only request so
+                // TiDB can retry the statement from its cache without another RPC.
                 need_load_value = true;
             } else {
                 return Err(ErrorInner::WriteConflict {
