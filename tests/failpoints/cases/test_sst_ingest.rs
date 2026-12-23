@@ -311,12 +311,18 @@ fn blocked_by_ingest_test(region_to_migrate: &[u8], ingest_type: &str) {
         fail::cfg("before_clean_overlap_ranges", "return").unwrap();
     }
 
-    // Start and pause the apply-snapshot process.
-    fail::cfg("after_apply_snapshot_ingest_latch_acquired", "pause").unwrap();
+    // Wait for confirmed latch ownership before starting compaction.
+    let (acquired_tx, acquired_rx) = crossbeam::channel::bounded(1);
+    let (resume_tx, resume_rx) = crossbeam::channel::bounded::<()>(0);
+    let _ingest =
+        fail::FailGuard::with_callback("after_apply_snapshot_ingest_latch_acquired", move || {
+            let _ = acquired_tx.try_send(());
+            let _ = resume_rx.recv_timeout(Duration::from_secs(30));
+        })
+        .unwrap();
     let apply_snap_handle = start_region_migrate(region_id, pd_client, peer.clone());
 
-    // Wait for snapshot to acquire the latch.
-    sleep_ms(500);
+    acquired_rx.recv_timeout(Duration::from_secs(10)).unwrap();
 
     let (tx, rx) = sync_channel(0);
     fail::cfg_callback("compaction_filter_ingest_latch_acquired_flush", move || {
@@ -337,7 +343,7 @@ fn blocked_by_ingest_test(region_to_migrate: &[u8], ingest_type: &str) {
     } else {
         // Region c does not overlap with the snapshot process.
         verify_completed(&rx);
-        fail::remove("after_apply_snapshot_ingest_latch_acquired");
+        drop(resume_tx);
         gc_handle.join().expect("GC thread panicked");
         apply_snap_handle
             .join()
@@ -347,9 +353,7 @@ fn blocked_by_ingest_test(region_to_migrate: &[u8], ingest_type: &str) {
     }
 
     // Resume the snapshot process.
-    fail::remove("after_apply_snapshot_ingest_latch_acquired");
-    // Wait for the snapshot process to release the latch.
-    sleep_ms(500);
+    drop(resume_tx);
     // The GC thread can continue after the snapshot process releases the latch.
     verify_completed(&rx);
     gc_handle.join().expect("GC thread panicked");
