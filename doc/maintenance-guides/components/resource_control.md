@@ -264,13 +264,30 @@ Group-fair read admission and accounting:
   `Pending` with a 1ms retry, while `has_ready_task` still signals queued work
   to the current runner for preemption. Online growth retains YATP's wake
   behavior: new submissions or worker turnover activate the additional threads.
-- Dispatch picks the highest runnable business priority. The winner minimizes
-  published committed VT plus reservations and remote penalty. Each nonempty
-  `(priority, group_id)` has a ready-index entry. Selecting a level and reserving
-  its slice update every runnable priority of that group under one lock, so the
-  next worker sees the reservation even if it selects a different priority.
+- Dispatch picks the highest runnable business priority. The ordinary winner
+  minimizes published committed VT plus reservations and remote penalty.
+  Each nonempty `(priority, group_id)` has a ready-index entry. Selecting a
+  level and reserving its slice update every runnable priority of that group
+  under one lock. The next worker sees the reservation across priorities.
   Lower-priority work remains visible to eviction when its group also has
   queued higher-priority work.
+- `readpool.unified.mlfq-advance-window` defaults to zero. A positive window
+  partitions the ready index by whether the group has published level-0 work
+  at that priority. Each key belongs to exactly one partition. A change to
+  level-0 availability can move a key even if its rank stays the same.
+  Eviction still considers both partitions in descending key order.
+- If the ordinary winner lacks level-0 work, compare it with the first
+  level-0 group at the same business priority. Refresh both heads before
+  advancing. The rank gap must be strictly below the window divided by the
+  larger weight. Skip the advance if the candidate needs a lag clamp or
+  one more cooperative slice would exceed the skipped group's lag allowance.
+  An advance changes selection only. Precharge and actual service are
+  accounted at the selected group's normal weight.
+- Workers share a limit of two consecutive advances per business priority.
+  An ordinary claim at that priority resets the count. A group can have one
+  advance in flight across all priorities until dispatch drop, including
+  inline repolls. Ordinary claims can still run concurrently in that group.
+  If the first candidate is ineligible, dispatch the ordinary winner.
 - The pool tracks the largest committed VT reached by a settled poll.
   All business priorities share this maximum and each RG's VT. Retiring
   a group never moves the maximum backwards. Work at a higher priority
@@ -299,9 +316,9 @@ Group-fair read admission and accounting:
   Other older groups have already converged to the latest reference.
 - A stale ready key is a lower bound. Refresh the head before claiming it.
   If decay raises its rank, reindex all its ready priorities and retry.
-  A refreshed minimum wins even against stale keys. Reservations and remote
-  offsets can change the winner because they do not decay. Global eviction
-  needs the largest rank at the lowest eligible priority, so refresh ready
+  A refreshed minimum leads its partition even against stale keys. Reservations
+  and remote offsets can change the winner because they do not decay. Global
+  eviction needs the largest rank at the lowest eligible priority, so refresh ready
   groups once on the first global eviction after a tick. Local eviction and
   cancellation only update the affected group. Draining the pool leaves
   missed ticks pending for any poll that settles after shutdown.
@@ -328,8 +345,9 @@ Group-fair read admission and accounting:
   reservation, clamping committed service, adding measured wall time divided
   by the weight captured at dispatch, then advancing the pool maximum.
   Sample wall time before CPU accounting. Keep all other reservations intact
-  even if the floor moved during the poll. Cache the weighted lag and refresh
-  it on weight changes without repricing past service.
+  even if the floor moved during the poll. Cache the weighted lag, advance
+  window, slice and precharge together. Refresh them on weight changes
+  without repricing past service or outstanding reservations.
 - The window limits historical catch-up. Multiple returning groups can
   still consume their individual allowances together. Check mixed weights
   and concurrent returns separately from equal-weight latency tests. The
@@ -338,11 +356,13 @@ Group-fair read admission and accounting:
   cancellation. The reusable MLFQ history task ID tracks accumulated task time
   across priorities of the same group.
 - After selecting a group and business priority, group-fair draws the first
-  MLFQ level using `readpool.unified.mlfq-level0-percent` (1–99, default 80).
+  MLFQ level using `readpool.unified.mlfq-level0-percent` (1–99, default 80)
+  for ordinary claims and `readpool.unified.mlfq-advance-level0-percent`
+  (1–99, default 90) for advances. An advance can still pick level 1 or 2.
   Levels 1 and 2 split the rest 4:1. Empty levels are skipped cyclically.
-  Raising this value favors new and short tasks at the expense of longer
-  tasks when levels compete. It changes neither group rank nor the 5 ms
-  and 100 ms demotion thresholds. Inline repolls do not draw a new level.
+  Raising either percentage favors new and short tasks when levels compete.
+  Group rank and the 5 ms and 100 ms demotion thresholds stay the same.
+  Inline repolls do not draw a new level.
 - CPU ratio, per-RG base capacity, precharge, lag, half-life and MLFQ selection
   are startup settings. Global capacity follows configured workers times tasks
   per worker, and online changes update the queue shared by existing handles.

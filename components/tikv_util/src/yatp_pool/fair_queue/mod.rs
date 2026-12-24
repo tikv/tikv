@@ -8,7 +8,8 @@
 //! VT. All groups gradually lose historical catch-up credit at the same rate.
 //! During contention the window protects against a single large weighted poll.
 //! Service and reservations span all business priorities.
-//! The group's MLFQ at the chosen priority supplies the task.
+//! An optional service window lets a nearby group with level-0 work go
+//! first at the same priority. The chosen group's MLFQ supplies the task.
 //! Selection and VT precharge share one scheduler lock so concurrent workers
 //! see each other's reservations. Poll completion replaces the reservation
 //! with weighted wall time. The optional CPU budget charges thread CPU time.
@@ -38,7 +39,7 @@ pub use cpu_budget::{CPU_BURST_WINDOW, DEFAULT_CPU_REFILL_INTERVAL};
 pub(super) use execution::DispatchGuard;
 use scheduler::{FairTaskCell, Scheduler, Selection};
 pub use task::{FairCancellation, FairTaskFuture, FairTaskPermit};
-pub use task_queues::DEFAULT_MLFQ_LEVEL0_PERCENT;
+pub use task_queues::{DEFAULT_MLFQ_ADVANCE_LEVEL0_PERCENT, DEFAULT_MLFQ_LEVEL0_PERCENT};
 use yatp::{
     queue::{PopResult, TaskCell as _, TaskQueue},
     task::future::TaskCell,
@@ -139,6 +140,11 @@ pub struct FairQueueConfig {
     /// Initial probability (1..=99 percent) of selecting MLFQ level 0
     /// within the chosen group and business priority.
     pub mlfq_level0_percent: u32,
+    /// How far a group with level-0 work may advance at the same priority,
+    /// measured in service at the larger weight. Zero disables advancement.
+    pub mlfq_advance_window: Duration,
+    /// Initial level-0 probability (1..=99 percent) on advance dispatch.
+    pub mlfq_advance_level0_percent: u32,
 }
 
 #[derive(Debug, Default)]
@@ -310,11 +316,7 @@ impl TaskQueue<TaskCell> for FairQueue {
         // even after the scheduler mutex has been released.
         loop {
             let retry_at = self.shared.cpu_retry_at();
-            let scheduled = match self
-                .shared
-                .scheduler
-                .pop(retry_at, self.shared.config.slice_precharge)
-            {
+            let scheduled = match self.shared.scheduler.pop(retry_at) {
                 Selection::Empty => return PopResult::Empty,
                 Selection::Pending {
                     retry_at,

@@ -84,7 +84,8 @@ use tikv_util::{
         self,
         fair_queue::{
             CPU_BURST_WINDOW, DEFAULT_CPU_REFILL_INTERVAL, DEFAULT_IDLE_SERVICE_LAG_HALF_LIFE,
-            DEFAULT_MAX_IDLE_SERVICE_LAG, DEFAULT_MLFQ_LEVEL0_PERCENT,
+            DEFAULT_MAX_IDLE_SERVICE_LAG, DEFAULT_MLFQ_ADVANCE_LEVEL0_PERCENT,
+            DEFAULT_MLFQ_LEVEL0_PERCENT,
         },
     },
 };
@@ -2549,10 +2550,17 @@ pub struct UnifiedReadPoolConfig {
     /// Zero disables decay without changing the service lag limit.
     #[online_config(skip)]
     pub idle_service_lag_half_life: ReadableDuration,
-    /// Initial level-0 selection probability within a group-fair MLFQ.
+    /// Initial level-0 selection probability for ordinary group-fair dispatch.
     /// Levels 1 and 2 split the remaining probability in a 4:1 ratio.
     #[online_config(skip)]
     pub mlfq_level0_percent: u32,
+    /// Service window for a group with level-0 work to pass a group without
+    /// it at the same priority. Zero disables advance dispatch.
+    #[online_config(skip)]
+    pub mlfq_advance_window: ReadableDuration,
+    /// Initial level-0 selection probability for advance dispatch only.
+    #[online_config(skip)]
+    pub mlfq_advance_level0_percent: u32,
     /// Adjust worker count unless group-fair uses the shared CPU budget.
     pub auto_adjust_pool_size: bool,
     /// Maximum CPU usage percentage for the unified read pool (0.0-1.0).
@@ -2627,6 +2635,11 @@ impl UnifiedReadPoolConfig {
         if !(1..100).contains(&self.mlfq_level0_percent) {
             return Err("readpool.unified.mlfq-level0-percent must be between 1 and 99".into());
         }
+        if !(1..100).contains(&self.mlfq_advance_level0_percent) {
+            return Err(
+                "readpool.unified.mlfq-advance-level0-percent must be between 1 and 99".into(),
+            );
+        }
         if !self.cpu_threshold.is_finite() || self.cpu_threshold < 0.0 || self.cpu_threshold > 1.0 {
             return Err("readpool.unified.cpu-threshold should be between 0.0 and 1.0".into());
         }
@@ -2655,6 +2668,8 @@ impl Default for UnifiedReadPoolConfig {
             max_idle_service_lag: ReadableDuration(DEFAULT_MAX_IDLE_SERVICE_LAG),
             idle_service_lag_half_life: ReadableDuration(DEFAULT_IDLE_SERVICE_LAG_HALF_LIFE),
             mlfq_level0_percent: DEFAULT_MLFQ_LEVEL0_PERCENT,
+            mlfq_advance_window: ReadableDuration::ZERO,
+            mlfq_advance_level0_percent: DEFAULT_MLFQ_ADVANCE_LEVEL0_PERCENT,
             auto_adjust_pool_size: false,
             cpu_threshold: 0.0, // 0 means no threshold (disabled)
         }
@@ -2705,6 +2720,28 @@ mod unified_read_pool_tests {
             let cfg: UnifiedReadPoolConfig =
                 toml::from_str(&format!("mlfq-level0-percent = {percent}")).unwrap();
             assert_eq!(cfg.mlfq_level0_percent, percent);
+            assert_eq!(cfg.validate().is_ok(), valid);
+        }
+    }
+
+    #[test]
+    fn test_mlfq_advance() {
+        let omitted: UnifiedReadPoolConfig = toml::from_str("").unwrap();
+        assert_eq!(omitted.mlfq_advance_window, ReadableDuration::ZERO);
+        assert_eq!(omitted.mlfq_advance_level0_percent, 90);
+        let disabled: UnifiedReadPoolConfig =
+            toml::from_str("mlfq-advance-window = '0ms'").unwrap();
+        assert_eq!(disabled, omitted);
+        disabled.validate().unwrap();
+
+        for (percent, valid) in [(0, false), (1, true), (90, true), (99, true), (100, false)] {
+            let cfg: UnifiedReadPoolConfig = toml::from_str(&format!(
+                "mlfq-advance-window = '4ms'\nmlfq-advance-level0-percent = {percent}"
+            ))
+            .unwrap();
+            assert_eq!(cfg.mlfq_advance_window, ReadableDuration::millis(4));
+            assert_eq!(cfg.mlfq_advance_level0_percent, percent);
+            assert_eq!(cfg.mlfq_level0_percent, omitted.mlfq_level0_percent);
             assert_eq!(cfg.validate().is_ok(), valid);
         }
     }
@@ -6268,6 +6305,14 @@ mod tests {
             (
                 "readpool.unified.mlfq-level0-percent".to_owned(),
                 "90".to_owned(),
+            ),
+            (
+                "readpool.unified.mlfq-advance-window".to_owned(),
+                "4ms".to_owned(),
+            ),
+            (
+                "readpool.unified.mlfq-advance-level0-percent".to_owned(),
+                "95".to_owned(),
             ),
         ];
         for (name, value) in cases {

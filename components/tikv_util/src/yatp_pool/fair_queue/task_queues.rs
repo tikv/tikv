@@ -20,6 +20,7 @@ pub(super) const LEVEL_TIME_THRESHOLDS: [Duration; LEVEL_NUM - 1] =
     [Duration::from_millis(5), Duration::from_millis(100)];
 
 pub const DEFAULT_MLFQ_LEVEL0_PERCENT: u32 = 80;
+pub const DEFAULT_MLFQ_ADVANCE_LEVEL0_PERCENT: u32 = 90;
 
 // Five tickets per percent keep the 4:1 split between levels 1 and 2 exact,
 // even when only one percent remains.

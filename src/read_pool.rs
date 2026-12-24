@@ -882,6 +882,8 @@ pub fn build_yatp_read_pool_with_name<E: Engine, R: FlowStatsReporter>(
             max_idle_service_lag: config.max_idle_service_lag.0,
             idle_service_lag_half_life: config.idle_service_lag_half_life.0,
             mlfq_level0_percent: config.mlfq_level0_percent,
+            mlfq_advance_window: config.mlfq_advance_window.0,
+            mlfq_advance_level0_percent: config.mlfq_advance_level0_percent,
         }) {
             if config.cpu_threshold != 0.0 && queue.cpu_budget_cores().is_some() {
                 warn!(
