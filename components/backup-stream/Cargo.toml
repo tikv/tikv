@@ -40,6 +40,7 @@ base64 = "0.13.0"
 chrono = { workspace = true }
 concurrency_manager = { workspace = true }
 crc64fast = "0.1"
+crossbeam-utils = { workspace = true }
 dashmap = "5"
 derive_more = "0.99.3"
 encryption = { workspace = true }
