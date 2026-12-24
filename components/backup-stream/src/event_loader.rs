@@ -417,7 +417,6 @@ where
             let region_id = region.get_id();
             let sink = self.sink.clone();
             let event_size = events.size();
-            let sched = self.scheduler.clone();
             self.limit.consume(disk_read as _).await;
             debug!("sending events to router"; "size" => %event_size, "region" => %region_id);
             metrics::INCREMENTAL_SCAN_SIZE.observe(event_size as f64);
@@ -425,7 +424,7 @@ where
             metrics::HEAP_MEMORY.add(event_size as _);
             fail::fail_point!("scan_and_async_send::about_to_consume");
             join_handles.push(tokio::spawn(async move {
-                utils::handle_on_event_result(&sched, sink.on_events(events).await);
+                sink.on_events(events).await;
                 metrics::HEAP_MEMORY.sub(event_size as _);
                 drop(allocated);
                 debug!("apply event done"; "size" => %event_size, "region" => %region_id);

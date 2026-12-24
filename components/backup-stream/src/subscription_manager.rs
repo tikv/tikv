@@ -30,7 +30,7 @@ use crate::{
     future,
     metadata::{CheckpointProvider, MetadataClient, store::MetaStore},
     metrics,
-    router::{Router, TaskSelector},
+    router::{Router, TaskInstanceId, TaskSelectorRef},
     subscription_track::{CheckpointType, Ref, RefMut, ResolveResult, SubscriptionTracer},
     try_send,
     utils::{self, FutureWaitGroup, Work},
@@ -378,14 +378,13 @@ where
             .await
     }
 
-    fn issue_fatal_of(&self, region: &Region, err: Error) {
-        try_send!(
-            self.scheduler,
-            Task::FatalError(
-                TaskSelector::ByRange(region.start_key.to_owned(), region.end_key.to_owned()),
-                Box::new(err)
-            )
-        );
+    // Capture the single active task before awaiting region checks. The range
+    // may belong to a new instance by the time an error is reported.
+    fn task_instance(&self, region: &Region) -> Option<TaskInstanceId> {
+        self.range_router
+            .select_task_handler(TaskSelectorRef::ByRange(&region.start_key, &region.end_key))
+            .next()
+            .map(|handler| handler.instance_id())
     }
 
     /// the handler loop.
@@ -500,6 +499,10 @@ where
         };
 
         let region_id = region.id;
+        // Capture the owner before retry_observe awaits region info. Looking
+        // it up in the error branch could pause a new task that took over
+        // this range while the retry was in flight.
+        let instance_id = self.task_instance(&region);
         match self.retry_observe(region.clone(), handle).await {
             Ok(has_resent_req) => {
                 if !has_resent_req {
@@ -507,13 +510,13 @@ where
                 }
             }
             Err(e) => {
-                self.issue_fatal_of(
-                    &region,
-                    e.context(format_args!(
+                if let Some(id) = instance_id {
+                    let error = e.context(format_args!(
                         "retry encountered error, origin error is {}",
                         err
-                    )),
-                );
+                    ));
+                    try_send!(self.scheduler, Task::FatalError(id, Box::new(error)));
+                }
                 self.failure_count.remove(&region_id);
             }
         }
@@ -624,13 +627,17 @@ where
 
     async fn start_observe(&self, region: &Region) {
         let handle = ObserveHandle::new();
+        let instance_id = self.task_instance(region);
         match self.is_available(region, &handle).await {
             Ok(false) => {
                 warn!("stale start observe command."; utils::slog_region(region), "handle" => ?handle);
                 return;
             }
             Err(err) => {
-                self.issue_fatal_of(region, err.context("failed to check stale"));
+                if let Some(id) = instance_id {
+                    let error = err.context("failed to check stale");
+                    try_send!(self.scheduler, Task::FatalError(id, Box::new(error)));
+                }
                 return;
             }
             _ => {}
@@ -1090,9 +1097,9 @@ mod test {
                             Task::ModifyObserve(ob) => tokio::runtime::Handle::current()
                                 .block_on(self_tx.send(ob))
                                 .unwrap(),
-                            Task::FatalError(select, err) => {
+                            Task::FatalError(instance_id, err) => {
                                 panic!(
-                                    "Background handler received fatal error {err} for {select:?}!"
+                                    "Background handler received fatal error {err} for {instance_id:?}!"
                                 )
                             }
                             _ => {}
