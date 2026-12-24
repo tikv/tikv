@@ -1014,8 +1014,8 @@ impl ResourceGroupManager {
                 ResourceConsumeType::IoBytes(write_bytes),
             );
         }
-        // Match the legacy cost conversion, once per RPC. Group-fair bounds
-        // its effect on ordering separately from local service.
+        // Match the legacy cost conversion and charge the full amount once
+        // per RPC. Group-fair has its own weighted VT ledger.
         let cost_us = (cpu_ns / 1_000).saturating_add(write_bytes);
         if cost_us != 0
             && charge_read_pool
@@ -2565,15 +2565,25 @@ pub(crate) mod tests {
         // default, even when a lowercase version of the RG exists.
         assert_eq!(first_dispatched(&|_| charge("TENANT", 0.0, 1.0)), "tenant");
 
-        // Disabling clears the ordering penalty on the existing queue. It
-        // must not reappear when the gate is enabled again.
+        // Both costs exceed one slice. At equal weights the 1,200 us charge
+        // must win over 1,500 us CPU plus 200 write bytes.
+        assert_eq!(
+            first_dispatched(&|_| {
+                charge("default", 1.5, 200.0);
+                charge("tenant", 1.2, 0.0);
+            }),
+            "tenant"
+        );
+
+        // As in legacy, toggling the gate leaves previously charged VT intact.
         assert_eq!(
             first_dispatched(&|_| {
                 charge("default", 1.0, 0.0);
                 set_enabled(false);
+                charge("tenant", 2.0, 0.0);
                 set_enabled(true);
             }),
-            "default"
+            "tenant"
         );
         set_enabled(false);
         let old_write_vt = write.resource_group(b"default").current_vt();

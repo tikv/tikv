@@ -137,8 +137,8 @@ With resource control enabled, TiKV constructs one pool at startup according to
 | `group-fair` | The queue selects a resource group by priority and weighted VT, then uses MLFQ within that group and priority. Foreground reads use queue admission and bypass historical debt. | The queue bounds live tasks and active dispatches. CPU control uses either a budget or worker scaling. Ordinary Cop requests bypass the shared semaphore. |
 
 Without resource control, the existing unified multilevel pool remains in use.
-Both RC modes honor `resource-control.enable-read-pool-remote-penalty`
-(default `true`). Legacy charges VT. Group-fair uses a bounded ordering penalty.
+With `resource-control.enable-read-pool-remote-penalty` (default `true`),
+both RC modes charge the full reported remote cost to group VT.
 Background limiters and write admission keep their own policy in either mode.
 
 ### Group-fair implementation
@@ -229,15 +229,17 @@ Group-fair read admission and accounting:
   once per incoming request (per subrequest in BatchCommands), before admission.
   It uses the legacy conversion of whole CPU microseconds plus one microsecond
   per whole write byte. For example, 1.5 ms and 200 bytes give 1,700 µs of
-  equivalent service. Group-fair caps the outstanding penalty at one
-  cooperative slice (currently 1 ms). Poll wall time pays it down. Applying
-  the current weight converts the balance to an ordering offset at every
-  queued priority. It cannot advance the pool maximum, consume CPU budget
-  or change a group's committed VT.
+  equivalent service. Legacy multiplies by its quota factor. Group-fair
+  divides the full service amount by the group's weight at report time.
+- Group-fair applies pending decay, then adds the remote charge to committed
+  VT before any later lag clamp. It updates the pool maximum and floor cap
+  as for local service and reindexes every queued priority of the group.
+  In-flight reservations and the local CPU budget stay unchanged. Normal
+  VT decay applies. Local polls never repay the charge and later weight
+  changes never reprice it.
 - Remote reports retain byte-exact lookup and fall back to default for
-  unknown names. A control tick disabling the feature clears outstanding
-  group-fair penalties and reindexes queued groups. Legacy stops accepting
-  new charges and retains previously accumulated VT. Write accounting,
+  unknown names. In both modes, disabling the feature stops new charges
+  at the next control tick and preserves accumulated VT. Write accounting,
   foreground base costs and admission limits are independent.
 - `readpool.unified.cpu-control` selects the group-fair control mechanism at
   startup. Neither legacy nor the default group-fair mode, `dynamic-threads`,
@@ -265,7 +267,7 @@ Group-fair read admission and accounting:
   to the current runner for preemption. Online growth retains YATP's wake
   behavior: new submissions or worker turnover activate the additional threads.
 - Dispatch picks the highest runnable business priority. The ordinary winner
-  minimizes published committed VT plus reservations and remote penalty.
+  minimizes published committed VT plus reservations.
   Each nonempty `(priority, group_id)` has a ready-index entry. Selecting a
   level and reserving its slice update every runnable priority of that group
   under one lock. The next worker sees the reservation across priorities.
@@ -288,17 +290,17 @@ Group-fair read admission and accounting:
   advance in flight across all priorities until dispatch drop, including
   inline repolls. Ordinary claims can still run concurrently in that group.
   If the first candidate is ineligible, dispatch the ordinary winner.
-- The pool tracks the largest committed VT reached by a settled poll.
-  All business priorities share this maximum and each RG's VT. Retiring
-  a group never moves the maximum backwards. Work at a higher priority
-  can advance the floor for other groups at lower priorities.
+- The pool tracks the largest committed VT reached by a settled poll or
+  remote charge. All business priorities share this maximum and each RG's
+  VT. Retiring a group never moves the maximum backwards. Work at a higher
+  priority can advance the floor for other groups at lower priorities.
 - `readpool.unified.idle-service-lag-half-life` sets the wall-time interval
   for halving the gap to the sampled maximum. It defaults to 2 s and takes
   whole seconds. Zero disables decay, leaving the weighted lag limit intact.
   Despite the historical setting name, all groups decay equally. A group
   cannot retain more credit simply by keeping one task queued at tick time.
-  Reservations and remote penalty stay separate. Charge service from a poll
-  that spans a tick in full at settlement.
+  Reservations stay separate. Charge service from a poll that spans a tick
+  in full at settlement.
 - The existing 1 s timer calls `ResourceGroupManager::advance_min_virtual_time`.
   Each half-life the scheduler samples the maximum and one-slice cap under
   the state lock, without walking any groups. A delayed timer uses the latest
@@ -317,9 +319,9 @@ Group-fair read admission and accounting:
 - A stale ready key is a lower bound. Refresh the head before claiming it.
   If decay raises its rank, reindex all its ready priorities and retry.
   A refreshed minimum leads its partition even against stale keys. Reservations
-  and remote offsets can change the winner because they do not decay. Global
-  eviction needs the largest rank at the lowest eligible priority, so refresh ready
-  groups once on the first global eviction after a tick. Local eviction and
+  can change the winner because they do not decay. Global eviction needs
+  the largest rank at the lowest eligible priority, so refresh ready groups
+  once on the first global eviction after a tick. Local eviction and
   cancellation only update the affected group. Draining the pool leaves
   missed ticks pending for any poll that settles after shutdown.
 - On publication, selection (including inline repolls) and settlement,
@@ -330,12 +332,12 @@ Group-fair read admission and accounting:
   groups keep their keys until touched. Apply the floor after recovering
   decayed VT. A gap far above the limit can stay at the limit for multiple
   half-lives because the timer does not clamp individual groups.
-- A single poll of a light group can advance VT by more than another
-  group's entire lag. Limit the floor for all groups, including arrivals,
-  to preserve their turns. Only a new maximum updates this limit. For the
-  poll that set it, take the larger of its starting committed VT and
+- One local or remote charge to a light group can advance VT by more than
+  another group's entire lag. Limit the floor for all groups, including
+  arrivals, to preserve their turns. Only a new maximum updates this limit.
+  For the charge that set it, take the larger of its starting committed VT and
   `max_vt - MAX_TIME_SLICE / charging_weight`. Keep the limit monotonic.
-  A poll still catching up must never raise the limit for a peer.
+  A group still catching up must never raise the limit for a peer.
   Apply the sampled limit to increases from decay.
   With equal weights and lag of at least a slice the usual floor always
   applies. With zero lag the one-slice safeguard still applies during

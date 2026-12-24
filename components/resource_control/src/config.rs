@@ -82,8 +82,9 @@ pub struct Config {
     /// In legacy mode, deprioritize over-baseline groups when the unified read
     /// pool scales in. Requires readpool.unified.auto-adjust-pool-size.
     pub enable_fair_scheduling: bool,
-    /// Include client-reported consumption on other stores in read scheduling.
-    /// Legacy charges VT. Group-fair uses a separate bounded ordering penalty.
+    /// Charge the full client-reported cost on other stores to the group's
+    /// read scheduling VT. Disabling this stops future charges and preserves
+    /// accumulated VT.
     pub enable_read_pool_remote_penalty: bool,
     /// In legacy mode, delay foreground reads from groups with historical CPU
     /// debt. Background requests keep their own limits in both modes.

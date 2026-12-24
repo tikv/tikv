@@ -3,11 +3,12 @@
 //! Strict business priority and weighted scheduling across resource groups.
 //!
 //! A dispatch first chooses the highest business priority with queued work,
-//! then ranks groups by weighted service, reservations and optional remote
-//! penalty. A common window bounds catch-up relative to the highest settled
-//! VT. All groups gradually lose historical catch-up credit at the same rate.
-//! During contention the window protects against a single large weighted poll.
-//! Service and reservations span all business priorities.
+//! then ranks groups by committed service and reservations. Committed
+//! service includes remote reports when enabled. A common window bounds
+//! catch-up relative to the highest settled VT. All groups gradually lose
+//! historical catch-up credit at the same rate.
+//! During contention the window protects against a single large weighted
+//! charge. Service and reservations span all business priorities.
 //! An optional service window lets a nearby group with level-0 work go
 //! first at the same priority. The chosen group's MLFQ supplies the task.
 //! Selection and VT precharge share one scheduler lock so concurrent workers
@@ -227,13 +228,12 @@ impl FairQueue {
         self.shared.scheduler.decay_service_lag(Instant::now);
     }
 
-    /// Disabling also removes any outstanding remote scheduling bias.
+    /// Gate future remote charges without changing service already recorded.
     pub fn set_remote_penalty_enabled(&self, enabled: bool) {
         self.shared.scheduler.set_remote_penalty_enabled(enabled);
     }
 
-    /// Remote service affects ordering only, independently of local fairness
-    /// and CPU accounting.
+    /// Charge remote service to group VT without consuming local CPU tokens.
     pub fn charge_remote_penalty(&self, policy: &Arc<GroupPolicy>, cost: Duration) {
         self.shared.scheduler.charge_remote_penalty(policy, cost);
     }

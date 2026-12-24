@@ -247,12 +247,11 @@
 ## In legacy mode, apply historical CPU admission control to foreground reads.
 # enable-read-admission-control = false
 
-## Use client-reported CPU time and write bytes from other TiKV stores when
-## scheduling unified reads. Legacy adds the cost to group virtual time.
-## Group-fair applies a separate ordering penalty capped at 1ms of equivalent
-## service per group. Local execution reduces the penalty. Changes take
-## effect at the next control tick. Disabling clears the group-fair penalty
-## and leaves accumulated legacy virtual time intact.
+## Both unified read schedulers charge the full cost of client-reported CPU
+## time and write bytes on other TiKV stores to the group's virtual time.
+## Group-fair uses the group's weight at report time and leaves the local
+## CPU budget unchanged. Disabling this setting stops new charges at the
+## next control tick and preserves accumulated virtual time.
 # enable-read-pool-remote-penalty = true
 
 ## Configures the control strategy of low-priority tasks.

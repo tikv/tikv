@@ -193,7 +193,7 @@ impl VtDecay {
 }
 
 // All groups share the same high-water mark and the same protection
-// against a single, disproportionately large weighted poll.
+// against a single, disproportionately large weighted charge.
 #[derive(Default)]
 struct VtWindow {
     max_vt: u128,
@@ -227,21 +227,22 @@ impl VtWindow {
         self.max_vt.saturating_sub(lag_vt).min(self.floor_cap_vt)
     }
 
-    fn observe(&mut self, start: u128, end: u128, wall: Duration, weight: u64) {
+    // Both local polls and remote reports advance committed VT. The slice
+    // safeguard below affects only the floor seen by peers.
+    fn charge(&mut self, vt: &mut u128, delta: u128, slice_vt: u128) {
+        let start = *vt;
+        let end = start.saturating_add(delta);
+        *vt = end;
         // A peer still catching up must not raise the floor for other
         // groups with outstanding polls.
         if end <= self.max_vt {
             return;
         }
         self.max_vt = end;
-        // One light group's poll can exceed a heavy peer's entire lag in
+        // One light group's charge can exceed a heavy peer's entire lag in
         // VT units. Preserve that turn, up to one cooperative slice of
         // the charging group. A stalled poll cannot extend the allowance.
-        let before_step = if wall <= MAX_TIME_SLICE {
-            start
-        } else {
-            end - weighted_vt(MAX_TIME_SLICE, weight)
-        };
+        let before_step = start.max(end.saturating_sub(slice_vt));
         self.floor_cap_vt = self.floor_cap_vt.max(before_step);
     }
 }
@@ -257,9 +258,7 @@ struct GroupState {
     committed_vt: u128,
     decay_epoch: u64,
     reserved_vt: u128,
-    remote: Duration,
-    // Cache the weight used by the published key. Metadata can change
-    // concurrently, so recomputing that key from the policy is unsafe.
+    // A weight change only affects future charges and reservations.
     weight: u64,
     costs: VtCosts,
     queues: [Option<Box<GroupQueue>>; PRIORITY_SLOTS],
@@ -276,12 +275,7 @@ impl GroupState {
     }
 
     fn rank(&self) -> u128 {
-        let remote = if self.remote.is_zero() {
-            0
-        } else {
-            weighted_vt(self.remote, self.weight)
-        };
-        self.committed_vt + self.reserved_vt + remote
+        self.committed_vt.saturating_add(self.reserved_vt)
     }
 
     fn refresh_weight(&mut self, window: &VtWindow) {
@@ -418,7 +412,6 @@ impl Registry {
                 // A new identity gets the same start as a never-used group.
                 decay_epoch: 0,
                 reserved_vt: 0,
-                remote: Duration::ZERO,
                 weight,
                 costs: state.window.costs(weight),
                 queues: Default::default(),
@@ -540,7 +533,7 @@ impl State {
         let was_level0 = was_ready && self.ready.in_level0(g, p);
         let old_weight = g.weight;
         g.refresh_weight(&self.window);
-        // A new weight can change eligibility even without a remote charge.
+        // A new weight can change advance eligibility without changing rank.
         let selection_changed = g.apply_decay(&self.window) || g.weight != old_weight;
         let result = edit(g, &mut self.window, selection_changed);
         self.reserved_vt = self.reserved_vt - old_reserved + g.reserved_vt;
@@ -809,19 +802,7 @@ impl Scheduler {
     }
 
     pub(super) fn set_remote_penalty_enabled(&self, enabled: bool) {
-        let mut s = self.state.lock().unwrap();
-        if s.remote_enabled == enabled {
-            return;
-        }
-        if !enabled {
-            let State { groups, ready, .. } = &mut *s;
-            for g in groups.values_mut().filter(|g| !g.remote.is_zero()) {
-                let old = g.rank();
-                g.remote = Duration::ZERO;
-                g.reindex(ready, old, g.rank());
-            }
-        }
-        s.remote_enabled = enabled;
+        self.state.lock().unwrap().remote_enabled = enabled;
     }
 
     pub(super) fn charge_remote_penalty(&self, policy: &Arc<GroupPolicy>, cost: Duration) {
@@ -846,10 +827,13 @@ impl Scheduler {
         } = &mut *s;
         let g = groups.get_mut(&policy.id()).unwrap();
         let old = g.rank();
-        // One cooperative slice of equivalent service at most. This is a
-        // ranking bias, never a contribution to local service or entitlement.
-        g.remote = g.remote.saturating_add(cost).min(MAX_TIME_SLICE);
         g.refresh_weight(window);
+        // A report may precede the first enqueue. Age past service first,
+        // then add the full report before the usual publication/dispatch
+        // floor. Outstanding local polls still own their reservations.
+        g.apply_decay(window);
+        let delta = weighted_vt(cost, g.weight);
+        window.charge(&mut g.committed_vt, delta, g.costs.slice);
         g.reindex(ready, old, g.rank());
     }
 
@@ -1140,10 +1124,13 @@ impl Scheduler {
         s.update_queue(key, |g, window, _| {
             g.reserved_vt -= reservation.reserved_vt;
             g.clamp_vt(window);
-            let start = g.committed_vt;
-            g.committed_vt += actual;
-            g.remote = g.remote.saturating_sub(wall);
-            window.observe(start, g.committed_vt, wall, reservation.weight);
+            // A concurrent quota update can change the cached slice.
+            let slice_vt = if g.weight == reservation.weight {
+                g.costs.slice
+            } else {
+                weighted_vt(MAX_TIME_SLICE, reservation.weight)
+            };
+            window.charge(&mut g.committed_vt, actual, slice_vt);
         });
     }
 
@@ -1396,6 +1383,9 @@ mod tests {
         q.charge_remote_penalty(&q.shared.provider.group("g1"), ms);
         assert_eq!(dispatch(&q, Duration::ZERO, true).0, 0);
         q.set_remote_penalty_enabled(false);
+        // The charge survives disabling. One more local slice on g0
+        // narrows the gap to 3 ms again.
+        assert_eq!(dispatch(&q, ms, true).0, 0);
         assert_eq!(dispatch(&q, Duration::ZERO, true).0, 1);
         for name in ["g0", "g1"] {
             let policy = q.shared.provider.group(name);
@@ -1706,7 +1696,7 @@ mod tests {
     }
 
     #[test]
-    fn decay_can_change_the_winner_with_an_outstanding_offset() {
+    fn decay_includes_remote_service_but_excludes_outstanding_reservations() {
         let us = Duration::from_micros(1);
         for remote in [false, true] {
             let q = queue(&[1, 1, 1]);
@@ -1728,9 +1718,11 @@ mod tests {
             q.push(task(&q, 2, 16, None).0);
             assert_eq!(dispatch(&q, 4000 * us, false).0, 2);
             tick(&q, 2);
-            // Before: 0 + 500 < 750. After: 2000 + 500 > 2375.
-            assert_eq!(dispatch(&q, Duration::ZERO, false).0, 1);
-            assert_eq!(dispatch(&q, Duration::ZERO, false).0, 0);
+            // After decay g1 is at 2375 us. A settled 500 us puts g0 at
+            // 2250 us, while a 500 us reservation puts it at 2000 + 500.
+            let first = if remote { 0 } else { 1 };
+            assert_eq!(dispatch(&q, Duration::ZERO, false).0, first);
+            assert_eq!(dispatch(&q, Duration::ZERO, false).0, 1 - first);
             drop(held);
             assert_eq!(q.snapshot().reserved_vt, 0);
             q.drain();
@@ -1828,7 +1820,7 @@ mod tests {
     }
 
     #[test]
-    fn decay_excludes_pending_reservations_and_remote_penalty() {
+    fn remote_charge_and_two_inflight_polls_settle_once_each() {
         let q = queue(&[1, 1]);
         let us = Duration::from_micros(1);
         for _ in 0..2 {
@@ -1849,86 +1841,108 @@ mod tests {
         settle_current_dispatch(100 * us);
         drop(second.task_cell);
         drop(second_guard);
-        assert_eq!(committed(&q, 0), weighted_vt(4100 * us, 1));
+        // (500 + 8000) / 2 + 100. Only the first poll is still reserved.
+        assert_eq!(committed(&q, 0), weighted_vt(4350 * us, 1));
         assert_eq!(q.snapshot().reserved_vt, weighted_vt(500 * us, 1));
         settle_current_dispatch(200 * us);
         drop(first.task_cell);
         drop(first_guard);
         let s = q.shared.scheduler.state.lock().unwrap();
-        assert_eq!(s.groups[&0].committed_vt, weighted_vt(4300 * us, 1));
-        assert_eq!(s.groups[&0].remote, 200 * us);
+        assert_eq!(s.groups[&0].committed_vt, weighted_vt(4550 * us, 1));
         assert_eq!(s.reserved_vt, 0);
         assert_eq!(s.window.max_vt, weighted_vt(8000 * us, 1));
     }
 
     #[test]
-    fn remote_charge_only_affects_order_and_can_be_disabled() {
-        let q = queue(&[20_000, 10_000]);
-        let a = q.shared.provider.group("g0");
-        let us = Duration::from_micros(1);
-        q.charge_remote_penalty(&a, Duration::ZERO);
-        q.charge_remote_penalty(&a, Duration::MAX);
-        for p in [1, 16] {
-            for id in 0..2 {
-                q.push(task(&q, id, p, None).0);
-            }
-        }
-        assert_eq!(dispatch(&q, 100 * us, false).0, 1);
-        assert_eq!(dispatch(&q, 200 * us, false).0, 0);
+    fn remote_charges_accumulate_across_priorities_and_survive_disabling() {
+        let q = queue_with_config(&[1, 1], advance_config());
+        let group = q.shared.provider.group("g0");
+        let ms = Duration::from_millis(1);
+        q.charge_remote_penalty(&group, 3 * ms);
+        // One key in each partition, both backed by the same group VT.
+        q.push(task(&q, 0, 1, Some(2)).0);
+        q.push(task(&q, 0, 16, Some(0)).0);
+        q.charge_remote_penalty(&group, 7 * ms);
+        q.set_remote_penalty_enabled(false);
+        q.charge_remote_penalty(&group, Duration::MAX);
+        q.set_remote_penalty_enabled(true);
         {
             let s = q.shared.scheduler.state.lock().unwrap();
-            let g = &s.groups[&0];
-            assert_eq!(g.committed_vt, weighted_vt(200 * us, a.weight()));
-            assert_eq!(g.remote, 800 * us);
-            assert_eq!(g.reserved_vt, 0);
-            assert_eq!(s.window.max_vt, g.committed_vt);
+            assert_eq!(s.window.max_vt, weighted_vt(10 * ms, 1));
+            assert_eq!(s.ready.iter().count(), 2);
+            assert!(s.ready.iter().all(|key| key.1 == s.window.max_vt));
         }
-        assert_eq!(dispatch(&q, 100 * us, false).0, 1);
-        q.push(task(&q, 0, 16, None).0);
-        q.set_remote_penalty_enabled(false);
-        q.charge_remote_penalty(&a, Duration::MAX);
-        q.set_remote_penalty_enabled(true);
-        let s = q.shared.scheduler.state.lock().unwrap();
-        assert_eq!(s.ready.iter().count(), 2);
-        assert!(s.groups[&0].remote.is_zero());
-        for &(_, rank, id) in s.ready.iter() {
-            let g = &s.groups[&id];
-            assert_eq!(rank, g.committed_vt);
-        }
-        drop(s);
-        q.drain();
+        assert_eq!(dispatch(&q, ms, false), (0, 0));
+        assert_eq!(committed(&q, 0), weighted_vt(11 * ms, 1));
+        assert_eq!(dispatch(&q, ms, false), (0, 2));
     }
 
     #[test]
-    fn remote_penalty_remains_bounded_after_quota_change() {
-        let q = queue(&[1, 1]);
-        let group = q.shared.provider.group("g0");
-        q.charge_remote_penalty(&group, Duration::MAX);
-        q.push(task(&q, 0, 8, None).0);
-        group.update(8, 10_000);
-        q.push(task(&q, 0, 8, None).0);
+    fn remote_charge_uses_weight_at_report_and_applies_pending_decay_first() {
+        let q = queue(&[1, 2]);
+        let group = q.shared.provider.group("g1");
         let ms = Duration::from_millis(1);
-        let state = q.shared.scheduler.state.lock().unwrap();
-        assert_eq!(state.ready.iter().count(), 1);
-        assert_eq!(
-            state.ready.iter().next().unwrap().1,
-            weighted_vt(ms, 10_000)
-        );
-        drop(state);
-        q.drain();
-    }
-
-    #[test]
-    fn reprice_remote_charge_before_claiming_a_reweighted_winner() {
-        let q = queue(&[10, 2]);
+        q.charge_remote_penalty(&group, 6 * ms);
+        q.charge_remote_penalty(&q.shared.provider.group("g0"), 11 * ms);
+        tick(&q, 2);
+        group.update(8, 4);
+        q.charge_remote_penalty(&group, 8 * ms);
+        // Old charge was 6 / 2 = 3. Decay moves it to (3 + 11) / 2 = 7.
+        // Only the new charge uses the updated weight, adding 8 / 4 = 2.
+        assert_eq!(committed(&q, 1), weighted_vt(9 * ms, 1));
+        group.update(8, 1);
         for id in 0..2 {
-            let group = q.shared.provider.group(&format!("g{id}"));
-            q.charge_remote_penalty(&group, Duration::from_millis(1));
             q.push(task(&q, id, 8, None).0);
         }
-        q.shared.provider.group("g0").update(8, 1);
-        assert_eq!(dispatch(&q, Duration::ZERO, false).0, 1);
-        assert_eq!(dispatch(&q, Duration::ZERO, false).0, 0);
+        assert_eq!(dispatch(&q, ms, false).0, 1);
+        assert_eq!(committed(&q, 1), weighted_vt(10 * ms, 1));
+        q.drain();
+    }
+
+    #[test]
+    fn remote_charge_precedes_the_returning_groups_lag_floor() {
+        let ms = Duration::from_millis(1);
+        let q = queue_with_idle_lag(&[1, 1], 4 * ms);
+        q.charge_remote_penalty(&q.shared.provider.group("g0"), 10 * ms);
+        q.charge_remote_penalty(&q.shared.provider.group("g1"), 2 * ms);
+        assert_eq!(committed(&q, 1), weighted_vt(2 * ms, 1));
+        q.push(task(&q, 1, 8, None).0);
+        // max(0 + 2, 10 - 4) = 6 ms.
+        assert_eq!(committed(&q, 1), weighted_vt(6 * ms, 1));
+        q.drain();
+    }
+
+    #[test]
+    fn remote_charge_larger_than_lag_does_not_permanently_exclude_group() {
+        let ms = Duration::from_millis(1);
+        let q = queue_with_idle_lag(&[1, 1], 4 * ms);
+        let group = q.shared.provider.group("g0");
+        q.charge_remote_penalty(&group, 10 * ms);
+        q.push(task(&q, 1, 8, None).0);
+        // Keep publishing to g0 so its lag floor is reapplied every turn.
+        // A separate 10 ms offset would keep g0 behind g1 indefinitely.
+        for _ in 0..4 {
+            q.push(task(&q, 0, 8, None).0);
+            assert_eq!(dispatch(&q, ms, true).0, 1);
+        }
+        assert_eq!(dispatch(&q, ms, false).0, 0);
+        q.drain();
+    }
+
+    #[test]
+    fn remote_charges_cannot_wrap_the_published_rank() {
+        let q = queue(&[1]);
+        let group = q.shared.provider.group("g0");
+        for _ in 0..5 {
+            q.charge_remote_penalty(&group, Duration::MAX);
+        }
+        assert_eq!(committed(&q, 0), u128::MAX);
+        for _ in 0..2 {
+            q.push(task(&q, 0, 8, None).0);
+        }
+        dispatch(&q, Duration::from_millis(1), false);
+        assert_eq!(committed(&q, 0), u128::MAX);
+        assert_eq!(q.snapshot().reserved_vt, 0);
         q.drain();
     }
 
@@ -1940,9 +1954,11 @@ mod tests {
         let mut max_vt = 0;
         // Include a poll that runs well past its cooperative slice.
         for wall in [ms / 4, ms, 20 * ms, 2000 * ms, ms / 2] {
-            let start = max_vt;
-            max_vt += weighted_vt(wall, weight);
-            window.observe(start, max_vt, wall, weight);
+            window.charge(
+                &mut max_vt,
+                weighted_vt(wall, weight),
+                weighted_vt(ms, weight),
+            );
             for lag in [ms, 50 * ms, 1000 * ms] {
                 let lag_vt = weighted_vt(lag, weight);
                 assert_eq!(window.floor(lag_vt), max_vt.saturating_sub(lag_vt));
