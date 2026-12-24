@@ -941,6 +941,11 @@ impl Config {
         raft_kv_v2: bool,
     ) -> Result<()> {
         if self.enable_ptp_lease_fence {
+            if raft_kv_v2 {
+                return Err(box_err!(
+                    "enable-ptp-lease-fence is not supported with storage.engine = \"raft-kv2\""
+                ));
+            }
             if self.ptp_device_path.trim().is_empty() {
                 return Err(box_err!(
                     "ptp-device-path must be set when enable-ptp-lease-fence is true"
@@ -1705,27 +1710,28 @@ mod tests {
     fn test_ptp_lease_fence_config() {
         let mut cfg = Config::new();
         let lease_ms = |cfg: &Config| cfg.raft_store_max_leader_lease().whole_milliseconds();
-        let validate =
-            |cfg: &mut Config| cfg.validate(ReadableSize::mb(96), false, ReadableSize(0), false);
+        let validate = |cfg: &mut Config, raft_kv_v2| {
+            cfg.optimize_for(raft_kv_v2);
+            cfg.validate(ReadableSize::mb(96), false, ReadableSize(0), raft_kv_v2)
+        };
         assert!(!cfg.enable_ptp_lease_fence);
         assert!(cfg.ptp_device_path.is_empty());
         assert_eq!(lease_ms(&cfg), 9000);
-        cfg.optimize_for(false);
-        validate(&mut cfg).unwrap();
+        validate(&mut cfg, false).unwrap();
         cfg.enable_ptp_lease_fence = true;
-        assert!(validate(&mut cfg).is_err());
+        assert!(validate(&mut cfg, false).is_err());
 
         cfg = toml::from_str("enable-ptp-lease-fence = true\nptp-device-path = '/dev/ptp_test'")
             .unwrap();
         assert_eq!(cfg.ptp_device_path, "/dev/ptp_test");
+        assert!(validate(&mut cfg.clone(), true).is_err());
+        validate(&mut cfg, false).unwrap();
         assert_eq!(lease_ms(&cfg), 8900);
-        cfg.optimize_for(false);
-        validate(&mut cfg).unwrap();
 
         cfg.ptp_lease_fence_threshold = ReadableDuration::millis(80);
         for ms in [0, 80] {
             cfg.ptp_sample_interval = ReadableDuration::millis(ms);
-            assert!(validate(&mut cfg).is_err());
+            assert!(validate(&mut cfg, false).is_err());
         }
         cfg.ptp_sample_interval = ReadableDuration::millis(5);
         // The configured lease can be shorter than the cap, capped, or disabled.
@@ -1736,7 +1742,7 @@ mod tests {
             cfg.raft_store_max_leader_lease = ReadableDuration::millis(configured_ms);
             cfg.check_leader_lease_interval = ReadableDuration::ZERO;
             cfg.renew_leader_lease_advance_duration = ReadableDuration::ZERO;
-            validate(&mut cfg).unwrap();
+            validate(&mut cfg, false).unwrap();
             assert_eq!(lease_ms(&cfg), expected_ms);
             let quarter = cfg.raft_store_max_leader_lease() / 4;
             assert_eq!(cfg.check_leader_lease_interval(), quarter);

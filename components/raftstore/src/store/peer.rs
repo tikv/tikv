@@ -3746,13 +3746,15 @@ where
                 local_index.max(read.read_index)
             };
             let response = self.handle_read(ctx, &req, true, read_index);
-            // A fence after batching invalidates the round for appended reads.
-            // The original read still has its own quorum confirmation.
+            // The sampler can drop this round's baseline without fencing it
+            // once the lease expires. Only the original read has its own
+            // quorum confirmation.
             if local_index.is_some()
-                && ctx
-                    .ptp_clock
-                    .as_ref()
-                    .is_some_and(|clock| clock.check_proposal_time(read.propose_time).is_none())
+                && ctx.ptp_clock.as_ref().is_some_and(|clock| {
+                    let deadline = read.propose_time + ctx.cfg.raft_store_max_leader_lease();
+                    monotonic_raw_now() >= deadline
+                        || clock.check_proposal_time(read.propose_time).is_none()
+                })
             {
                 drop(response);
                 self.send_read_command(ctx, RaftCommand::new(req, cb));

@@ -92,22 +92,23 @@ fn test_ptp_lease_quorum_fallback_and_recovery() {
     use tikv_util::{DeferContext, config::ReadableDuration, future::block_on_timeout};
 
     let timeout = Duration::from_secs(5);
+    let lease_duration = Duration::from_secs(1);
     let point = "mock_ptp_offset_ns";
     fail::cfg(point, "return(0)").unwrap();
     let mut cluster = new_node_cluster(0, 3);
     cluster.cfg.raft_store.enable_ptp_lease_fence = true;
     cluster.cfg.raft_store.ptp_device_path = "/dev/ptp_test".into();
     configure_for_lease_read(&mut cluster.cfg, Some(100), Some(50));
-    cluster.cfg.raft_store.raft_store_max_leader_lease = ReadableDuration::secs(1);
+    cluster.cfg.raft_store.raft_store_max_leader_lease = ReadableDuration(lease_duration);
     cluster.cfg.raft_store.check_leader_lease_interval = ReadableDuration::secs(30);
     cluster.run();
     cluster.must_put(b"k", b"v");
     let region = cluster.get_region(b"k");
     let peer = cluster.leader_of_region(region.id).unwrap();
+    let leader_meta = Arc::clone(&cluster.store_metas[&peer.store_id]);
     let detector = LeaseReadFilter::default();
     cluster.add_send_filter(CloneFilterFactory(detector.clone()));
 
-    let batch = tikv_util::time::ThreadReadId::new();
     let mut request = new_request(
         region.id,
         region.get_region_epoch().clone(),
@@ -127,12 +128,6 @@ fn test_ptp_lease_quorum_fallback_and_recovery() {
         });
     };
     wait_for_local_read(&cluster, b"v");
-    let check_batch = |cluster: &Cluster<_>, expected: &[u8]| {
-        fail::cfg("reading_from_leader", "panic").unwrap();
-        check_read(cluster, Some(batch.clone()), expected);
-        fail::remove("reading_from_leader");
-    };
-    check_batch(&cluster, b"v");
 
     let store_count = cluster.get_node_ids().len();
     let wait_for_samplers = |rx: &crossbeam::channel::Receiver<thread::ThreadId>| {
@@ -169,13 +164,12 @@ fn test_ptp_lease_quorum_fallback_and_recovery() {
     inject_read_error();
     assert!(!check_read(&cluster, None, b"v"));
 
-    // Let the lease expire. Both reads can share one round until a fence
-    // forces the appended read to get a fresh quorum confirmation.
-    thread::sleep(Duration::from_secs(1));
-    for fence in [false, true] {
-        let mut req = request.clone();
-        // The first round renews the lease. Force ReadIndex on the second pass.
-        req.mut_header().set_read_quorum(fence);
+    // Start with an expired lease. Later rounds request quorum reads explicitly.
+    thread::sleep(lease_duration);
+    let mut req = request.clone();
+    for (expire, fence) in [(false, false), (true, false), (false, true)] {
+        let retry = expire || fence;
+        req.mut_header().set_read_quorum(retry);
         let pending = RAFT_READ_INDEX_PENDING_COUNT.get();
         fail::cfg("raft_before_follower_send", "pause").unwrap();
         let resume = DeferContext::new(|| fail::remove("raft_before_follower_send"));
@@ -183,7 +177,10 @@ fn test_ptp_lease_quorum_fallback_and_recovery() {
         test_util::eventually(Duration::from_millis(10), timeout, || {
             RAFT_READ_INDEX_PENDING_COUNT.get() == pending + 2 && detector.ctx.rl().len() == 1
         });
-        if fence {
+        if expire {
+            // The round can outlive the lease even without a PTP fence.
+            thread::sleep(lease_duration);
+        } else if fence {
             let before = PTP_FENCE.clock_backward.get();
             fail::cfg(point, "return(stalled)").unwrap();
             test_util::eventually(Duration::from_millis(10), timeout, || {
@@ -195,7 +192,7 @@ fn test_ptp_lease_quorum_fallback_and_recovery() {
             let response = block_on_timeout(read, timeout).unwrap();
             assert_eq!(must_get_value(&response), b"v");
         }
-        assert_eq!(detector.ctx.rl().len(), if fence { 2 } else { 1 });
+        assert_eq!(detector.ctx.rl().len(), if retry { 2 } else { 1 });
         assert_eq!(check_read(&cluster, None, b"v"), fence);
     }
 
@@ -204,7 +201,24 @@ fn test_ptp_lease_quorum_fallback_and_recovery() {
     assert!(check_read(&cluster, None, b"new"));
     fail::cfg(point, "return(0)").unwrap();
     wait_for_local_read(&cluster, b"new");
-    // Reuse the batch that cached the old value before the fence.
-    check_batch(&cluster, b"new");
+
+    // A normal write must leave this batch's cached snapshot reusable.
+    let batch = tikv_util::time::ThreadReadId::new();
+    fail::cfg("reading_from_leader", "panic").unwrap();
+    check_read(&cluster, Some(batch.clone()), b"new");
+    cluster.must_put(b"k", b"latest");
+    check_read(&cluster, Some(batch.clone()), b"new");
+
+    // Step PTP forward by 100 ms. Let a write replace the fenced grant
+    // before any peer read can clear the old lease.
+    let fences = PTP_FENCE.offset_exceeded.get();
+    fail::cfg(point, "return(100000000)").unwrap();
+    test_util::eventually(Duration::from_millis(10), lease_duration, || {
+        cluster.must_put(b"k", b"latest");
+        leader_meta.lock().unwrap().readers[&region.id].last_valid_ts > batch.create_time
+    });
+    assert!(PTP_FENCE.offset_exceeded.get() > fences);
+    check_read(&cluster, Some(batch), b"latest");
+    fail::remove("reading_from_leader");
     fail::remove(point);
 }

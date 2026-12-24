@@ -5,7 +5,8 @@ If RAW loses time during a VM freeze, other peers may elect a new leader and
 commit writes while the old leader's lease still appears valid. On resume,
 the old leader could serve stale data locally.
 
-PTP lease fencing is off by default. To enable it, set
+PTP lease fencing is off by default. On `raft-kv2`, enabling it fails
+configuration validation and prevents startup. To enable it on `raft-kv`, set
 `raftstore.enable-ptp-lease-fence` to `true` and specify the Linux PTP
 device in `raftstore.ptp-device-path`. The device must track elapsed time
 through a freeze and support the configured sampling rate. One sampler per
@@ -42,11 +43,11 @@ second read joins the round before the sampler detects the freeze.
    and the peer recheck the grant before returning a lease read. They
    discard the result if the grant no longer matches the Store's window.
 2. **Fallback.** The quorum replies still cover the original read. Before
-   returning the second read, the peer rechecks the round's start time
-   against `since`. The fence invalidates the round for the second read,
-   so the peer discards its result and resubmits the request. Foreground
-   reads can use ReadIndex while the Store is fenced. The peer skips
-   background rounds used solely for renewal.
+   returning the second result, the peer rechecks the round. It retries
+   the second read if a fence invalidated the round or the round reached
+   its lease deadline. The deadline matters because the sampler can drop
+   the round's baseline without changing `since`. While fenced, the peer
+   accepts foreground ReadIndex requests and skips rounds used only for renewal.
 3. **Store recovery.** The sampler uses the sample that triggered the fence
    as its new baseline. At 150 ms, the next usable sample passes the clock
    checks and the sampler sets `since` to 150 ms. The 120 ms round remains
@@ -126,9 +127,8 @@ sampling and lease reads.
   If every read at startup is too slow, the window stays closed and leader
   reads use ReadIndex.
 
-[`test_ptp_lease_quorum_fallback_and_recovery`][test] checks read routing
-during delays, I/O errors and a clock stall. It reuses the original batch ID
-after recovery to verify that the reader sees the new value.
+[`test_ptp_lease_quorum_fallback_and_recovery`][test] covers sampling gaps,
+ReadIndex retries and snapshot refresh after a write replaces a fenced grant.
 
 ## Metrics
 

@@ -475,13 +475,14 @@
 
 [raftstore]
 ## Compare the guest monotonic clock with a Linux PTP clock.
+## Enabling this option with storage.engine = "raft-kv2" prevents TiKV from starting.
 ## The local read lease is capped at the election timeout minus one Raft tick
 ## and twice the fence threshold (2 x 50 ms by default).
 ## Device I/O errors alone leave Raft leases available. After a clock anomaly,
 ## lease reads resume once sampling stabilizes and the Region renews its lease.
 # enable-ptp-lease-fence = false
 
-## Path to the Linux PTP clock device. Required when enable-ptp-lease-fence is true.
+## Path to the Linux PTP clock device. Required for PTP lease fencing on raft-kv.
 # ptp-device-path = ""
 
 ## Whether to enable Raft prevote.
