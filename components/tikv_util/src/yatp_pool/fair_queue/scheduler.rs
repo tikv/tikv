@@ -347,9 +347,6 @@ pub(super) struct GroupHandle {
     pub(super) history: TaskLevelManager,
     live_tasks: AtomicUsize,
     dispatches: AtomicUsize,
-    // Only a successful advance sets this, under the scheduler lock. Only
-    // its dispatch guard clears it, including on cancellation or unwind.
-    advance_in_flight: AtomicBool,
 }
 
 impl GroupHandle {
@@ -362,7 +359,6 @@ impl GroupHandle {
             ),
             live_tasks: AtomicUsize::new(0),
             dispatches: AtomicUsize::new(0),
-            advance_in_flight: AtomicBool::new(false),
         }
     }
 }
@@ -465,12 +461,10 @@ impl State {
         }
 
         let head = &self.groups[&id];
-        let candidate = &self.groups[&other];
-        if head.handle.policy.is_retired()
-            || candidate.handle.advance_in_flight.load(Ordering::Acquire)
-        {
+        if head.handle.policy.is_retired() {
             return Some(id);
         }
+        let candidate = &self.groups[&other];
         // An advance depends on two keys and two weights. Ordinary dispatch
         // still refreshes just its winner in update_queue.
         let stale = [head, candidate].into_iter().find(|g| {
@@ -584,7 +578,6 @@ impl State {
 
 pub(super) struct ScheduledTask {
     pub(super) entry: FairTaskCell,
-    pub(super) advanced: bool,
     pub(super) group: Arc<GroupHandle>,
     pub(super) queue_key: QueueKey,
     pub(super) reservation: PollReservation,
@@ -1045,14 +1038,10 @@ impl Scheduler {
         }) else {
             return Selection::Retry;
         };
-        // Selection, reservation and both limits share the same lock.
-        // A retry or migration therefore never consumes an advance.
+        // Count successful claims under the same lock as VT reservation.
+        // Retries and migrations leave the streak unchanged.
         let streak = &mut s.consecutive_advances[priority as usize];
         if advanced {
-            group
-                .handle
-                .advance_in_flight
-                .store(true, Ordering::Relaxed);
             *streak += 1;
         } else if *streak != 0 {
             *streak = 0;
@@ -1069,7 +1058,6 @@ impl Scheduler {
         let entry = group.tasks.lock().unwrap().take(priority, level);
         Selection::Ready(ScheduledTask {
             entry,
-            advanced,
             group: handle,
             queue_key,
             reservation,
@@ -1135,10 +1123,7 @@ impl Scheduler {
     }
 
     // The guard retains the worker slot over inline repolls.
-    pub(super) fn finish_dispatch(&self, group: &GroupHandle, advanced: bool) {
-        if advanced {
-            group.advance_in_flight.store(false, Ordering::Release);
-        }
+    pub(super) fn finish_dispatch(&self, group: &GroupHandle) {
         self.active_dispatches.fetch_sub(1, Ordering::Relaxed);
         if group.dispatches.fetch_sub(1, Ordering::Relaxed) == 1 && group.policy.is_retired() {
             self.cleanup_retired(group.policy.id());
@@ -1473,33 +1458,41 @@ mod tests {
     }
 
     #[test]
-    fn advance_slot_spans_inline_polls_and_priorities() {
+    fn advance_allows_concurrent_claims_for_one_group() {
         let q = queue_with_config(&[1, 1], advance_config());
         q.push(task(&q, 0, 8, Some(2)).0);
-        q.push(task(&q, 1, 8, Some(0)).0);
+        for _ in 0..3 {
+            q.push(task(&q, 1, 8, Some(0)).0);
+        }
         let PopResult::Ready(pop) = q.pop() else {
             panic!()
         };
         let guard = DispatchGuard::install();
         assert_eq!(settle_current_dispatch(Duration::ZERO), (8, 1));
         with_active_for_test(|a| a.borrow().as_ref().unwrap().borrow_mut().begin_poll());
-        settle_current_dispatch(Duration::ZERO);
 
-        q.push(task(&q, 0, 16, Some(2)).0);
-        q.push(task(&q, 1, 16, Some(0)).0);
+        let ms = Duration::from_millis(1);
         let worker = q.clone();
         thread::spawn(move || {
-            // A second advance is blocked, but a normal win is still valid.
-            assert_eq!(dispatch(&worker, Duration::ZERO, false).0, 0);
-            assert_eq!(dispatch(&worker, Duration::ZERO, false).0, 1);
+            // The inline poll's reservation still leaves g1 inside the window.
+            assert_eq!(dispatch(&worker, ms, false), (1, 0));
+            // The second advance exhausts the streak even after it settles.
+            assert_eq!(dispatch(&worker, Duration::ZERO, false), (0, 2));
         })
         .join()
         .unwrap();
-        q.push(pop.task_cell);
-        assert_eq!(dispatch(&q, Duration::ZERO, true).0, 0);
+        let remaining = q.snapshot();
+        assert_eq!(remaining.active_dispatches, 1);
+        assert_eq!(
+            remaining.reserved_vt,
+            weighted_vt(q.shared.config.slice_precharge, 1)
+        );
+        assert_eq!(settle_current_dispatch(ms), (8, 1));
+        drop(pop.task_cell);
         drop(guard);
-        assert_eq!(dispatch(&q, Duration::ZERO, false).0, 1);
+        assert_eq!(committed(&q, 1), weighted_vt(2 * ms, 1));
         q.drain();
+        assert_eq!(q.snapshot().active_dispatches, 0);
         assert_eq!(q.snapshot().reserved_vt, 0);
     }
 

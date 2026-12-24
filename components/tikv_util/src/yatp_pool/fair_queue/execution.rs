@@ -36,7 +36,6 @@ pub(super) struct Dispatch {
     pub(super) shared: Arc<Shared>,
     pub(super) record: Arc<TaskRecord>,
     pub(super) queue_key: QueueKey,
-    advanced: bool,
     // None between polls. The first reservation also covers the fallback
     // when an internal or cancelled task never enters the wrapped future.
     pub(super) reservation: Option<PollReservation>,
@@ -61,7 +60,6 @@ pub(super) fn prepare_dispatch(shared: &Arc<Shared>, scheduled: ScheduledTask) -
             record: entry.record,
             group: scheduled.group,
             queue_key: scheduled.queue_key,
-            advanced: scheduled.advanced,
             reservation: Some(scheduled.reservation),
             // Account from pop when no PollChargeGuard starts: internal tasks or
             // early cancellation. begin_poll resets these fallback clocks at
@@ -106,9 +104,7 @@ impl Dispatch {
 impl Drop for Dispatch {
     fn drop(&mut self) {
         self.settle();
-        self.shared
-            .scheduler
-            .finish_dispatch(&self.group, self.advanced);
+        self.shared.scheduler.finish_dispatch(&self.group);
         if !self.record.counted {
             self.record.release();
         }

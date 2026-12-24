@@ -286,10 +286,11 @@ Group-fair read admission and accounting:
   An advance changes selection only. Precharge and actual service are
   accounted at the selected group's normal weight.
 - Workers share a limit of two consecutive advances per business priority.
-  An ordinary claim at that priority resets the count. A group can have one
-  advance in flight across all priorities until dispatch drop, including
-  inline repolls. Ordinary claims can still run concurrently in that group.
-  If the first candidate is ineligible, dispatch the ordinary winner.
+  This gives the ordinary VT order a turn even when many level-0 groups
+  qualify. An ordinary claim at that priority resets the count. Multiple
+  workers can advance the same group concurrently. Each selection includes
+  all outstanding reservations in the group's rank. If the first candidate
+  is ineligible, dispatch the ordinary winner.
 - The pool tracks the largest committed VT reached by a settled poll or
   remote charge. All business priorities share this maximum and each RG's
   VT. Retiring a group never moves the maximum backwards. Work at a higher
