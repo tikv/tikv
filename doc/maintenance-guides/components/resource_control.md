@@ -285,12 +285,15 @@ Group-fair read admission and accounting:
   one more cooperative slice would exceed the skipped group's lag allowance.
   An advance changes selection only. Precharge and actual service are
   accounted at the selected group's normal weight.
-- Workers share a limit of two consecutive advances per business priority.
-  This gives the ordinary VT order a turn even when many level-0 groups
-  qualify. An ordinary claim at that priority resets the count. Multiple
-  workers can advance the same group concurrently. Each selection includes
-  all outstanding reservations in the group's rank. If the first candidate
-  is ineligible, dispatch the ordinary winner.
+- `readpool.unified.mlfq-max-consecutive-advances` (1–255, default 2) limits
+  consecutive advances across workers at each business priority. At the
+  limit, the next successful claim at that priority follows VT order.
+  Every ordinary claim resets its priority's count. Retries and inline
+  repolls leave it unchanged. This bounds consecutive advances in dispatches,
+  with no wall-time guarantee for an individual group. Multiple workers can
+  advance the same group concurrently. Each selection includes all outstanding
+  reservations in the group's rank. If the first candidate is ineligible,
+  dispatch the ordinary winner.
 - The pool tracks the largest committed VT reached by a settled poll or
   remote charge. All business priorities share this maximum and each RG's
   VT. Retiring a group never moves the maximum backwards. Work at a higher

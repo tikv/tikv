@@ -147,6 +147,7 @@ fn test_serde_custom_tikv_config() {
             max_tasks_per_worker: 2200,
             mlfq_advance_window: ReadableDuration::millis(4),
             mlfq_advance_level0_percent: 95,
+            mlfq_max_consecutive_advances: 8,
             auto_adjust_pool_size: false,
             cpu_threshold: 0.0,
             ..Default::default()

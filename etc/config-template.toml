@@ -185,6 +185,11 @@
 ## Empty levels are skipped cyclically.
 # mlfq-advance-level0-percent = 90
 
+## Maximum consecutive advances (1 to 255) before the next dispatch at the
+## same business priority follows VT order. All workers share this count.
+## Applies only with a positive mlfq-advance-window. Requires a restart.
+# mlfq-max-consecutive-advances = 2
+
 [readpool.storage]
 ## Whether to use the unified read pool to handle storage requests.
 # use-unified-pool = true

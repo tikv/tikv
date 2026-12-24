@@ -42,8 +42,6 @@ const MIN_SCALED_GROUP_TASKS: u128 = 64;
 // with a short retry so surplus YATP workers wait instead of spinning or
 // treating runnable work as an empty queue.
 const PARALLELISM_RETRY_INTERVAL: Duration = Duration::from_millis(1);
-// Count successful claims across all workers at the same business priority.
-const MAX_CONSECUTIVE_ADVANCES: u8 = 2;
 // (Effective business priority, stable resource-group identity).
 // One resource group can participate in multiple priority domains.
 pub(super) type QueueKey = (u32, u64);
@@ -432,6 +430,7 @@ struct State {
     // One entry per nonempty business priority, including priorities hidden
     // behind higher-priority work from the same RG (needed for eviction).
     ready: ReadyQueues,
+    max_consecutive_advances: u8,
     consecutive_advances: [u8; PRIORITY_SLOTS],
     eviction_needs_refresh: bool,
     window: VtWindow,
@@ -456,7 +455,7 @@ impl State {
         let Some((_, other_rank, other)) = challenger else {
             return Some(id);
         };
-        if self.consecutive_advances[p as usize] >= MAX_CONSECUTIVE_ADVANCES {
+        if self.consecutive_advances[p as usize] >= self.max_consecutive_advances {
             return Some(id);
         }
 
@@ -637,12 +636,14 @@ fn acquire_slot(counter: &AtomicUsize, limit: usize) -> bool {
 impl Scheduler {
     pub(super) fn new(default_policy: Arc<GroupPolicy>, config: FairQueueConfig) -> Self {
         assert_eq!(config.idle_service_lag_half_life.subsec_nanos(), 0);
+        assert!(config.mlfq_max_consecutive_advances > 0);
         let mut state = State {
             groups: HashMap::default(),
             ready: ReadyQueues {
                 advance_enabled: !config.mlfq_advance_window.is_zero(),
                 ..Default::default()
             },
+            max_consecutive_advances: config.mlfq_max_consecutive_advances,
             consecutive_advances: [0; PRIORITY_SLOTS],
             eviction_needs_refresh: false,
             window: VtWindow {
@@ -1254,6 +1255,7 @@ mod tests {
             mlfq_level0_percent: DEFAULT_MLFQ_LEVEL0_PERCENT,
             mlfq_advance_window: Duration::ZERO,
             mlfq_advance_level0_percent: DEFAULT_MLFQ_ADVANCE_LEVEL0_PERCENT,
+            mlfq_max_consecutive_advances: DEFAULT_MLFQ_MAX_CONSECUTIVE_ADVANCES,
         }
     }
     fn queue_with_config(weights: &[u64], config: FairQueueConfig) -> Arc<FairQueue> {
@@ -1429,6 +1431,30 @@ mod tests {
         assert_eq!(dispatch(&q, us, true).0, 0);
         assert_eq!(dispatch(&q, us, true).0, 1);
         q.drain();
+    }
+
+    #[test]
+    fn advance_streak_honors_configured_limit_and_resets() {
+        for limit in [1, 2, 8, u8::MAX] {
+            let q = queue_with_config(
+                &[1, 1],
+                FairQueueConfig {
+                    mlfq_max_consecutive_advances: limit,
+                    ..advance_config()
+                },
+            );
+            q.push(task(&q, 0, 8, Some(2)).0);
+            q.push(task(&q, 1, 8, Some(0)).0);
+            // Keep g1 inside the 4 ms window for two full streaks, even at 255.
+            let us = Duration::from_micros(1);
+            for _ in 0..2 {
+                for _ in 0..limit {
+                    assert_eq!(dispatch(&q, us, true), (1, 0));
+                }
+                assert_eq!(dispatch(&q, us, true), (0, 2));
+            }
+            q.drain();
+        }
     }
 
     #[test]

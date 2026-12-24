@@ -56,6 +56,7 @@ const MAX_PRIORITY: u32 = 16;
 
 pub const DEFAULT_MAX_IDLE_SERVICE_LAG: Duration = Duration::from_secs(1);
 pub const DEFAULT_IDLE_SERVICE_LAG_HALF_LIFE: Duration = Duration::from_secs(2);
+pub const DEFAULT_MLFQ_MAX_CONSECUTIVE_ADVANCES: u8 = 2;
 
 /// Stable identity provided by resource control. Metadata reloads update in
 /// place; deleting and recreating a group must allocate a new identity.
@@ -146,6 +147,9 @@ pub struct FairQueueConfig {
     pub mlfq_advance_window: Duration,
     /// Initial level-0 probability (1..=99 percent) on advance dispatch.
     pub mlfq_advance_level0_percent: u32,
+    /// Positive limit shared by workers at each business priority. An
+    /// ordinary dispatch at that priority resets the count.
+    pub mlfq_max_consecutive_advances: u8,
 }
 
 #[derive(Debug, Default)]

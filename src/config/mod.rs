@@ -85,7 +85,7 @@ use tikv_util::{
         fair_queue::{
             CPU_BURST_WINDOW, DEFAULT_CPU_REFILL_INTERVAL, DEFAULT_IDLE_SERVICE_LAG_HALF_LIFE,
             DEFAULT_MAX_IDLE_SERVICE_LAG, DEFAULT_MLFQ_ADVANCE_LEVEL0_PERCENT,
-            DEFAULT_MLFQ_LEVEL0_PERCENT,
+            DEFAULT_MLFQ_LEVEL0_PERCENT, DEFAULT_MLFQ_MAX_CONSECUTIVE_ADVANCES,
         },
     },
 };
@@ -2561,6 +2561,10 @@ pub struct UnifiedReadPoolConfig {
     /// Initial level-0 selection probability for advance dispatch only.
     #[online_config(skip)]
     pub mlfq_advance_level0_percent: u32,
+    /// Maximum consecutive advances before the next dispatch follows VT
+    /// order. All workers share the count for each business priority.
+    #[online_config(skip)]
+    pub mlfq_max_consecutive_advances: u8,
     /// Adjust worker count unless group-fair uses the shared CPU budget.
     pub auto_adjust_pool_size: bool,
     /// Maximum CPU usage percentage for the unified read pool (0.0-1.0).
@@ -2640,6 +2644,9 @@ impl UnifiedReadPoolConfig {
                 "readpool.unified.mlfq-advance-level0-percent must be between 1 and 99".into(),
             );
         }
+        if self.mlfq_max_consecutive_advances == 0 {
+            return Err("readpool.unified.mlfq-max-consecutive-advances must be positive".into());
+        }
         if !self.cpu_threshold.is_finite() || self.cpu_threshold < 0.0 || self.cpu_threshold > 1.0 {
             return Err("readpool.unified.cpu-threshold should be between 0.0 and 1.0".into());
         }
@@ -2670,6 +2677,7 @@ impl Default for UnifiedReadPoolConfig {
             mlfq_level0_percent: DEFAULT_MLFQ_LEVEL0_PERCENT,
             mlfq_advance_window: ReadableDuration::ZERO,
             mlfq_advance_level0_percent: DEFAULT_MLFQ_ADVANCE_LEVEL0_PERCENT,
+            mlfq_max_consecutive_advances: DEFAULT_MLFQ_MAX_CONSECUTIVE_ADVANCES,
             auto_adjust_pool_size: false,
             cpu_threshold: 0.0, // 0 means no threshold (disabled)
         }
@@ -2729,6 +2737,7 @@ mod unified_read_pool_tests {
         let omitted: UnifiedReadPoolConfig = toml::from_str("").unwrap();
         assert_eq!(omitted.mlfq_advance_window, ReadableDuration::ZERO);
         assert_eq!(omitted.mlfq_advance_level0_percent, 90);
+        assert_eq!(omitted.mlfq_max_consecutive_advances, 2);
         let disabled: UnifiedReadPoolConfig =
             toml::from_str("mlfq-advance-window = '0ms'").unwrap();
         assert_eq!(disabled, omitted);
@@ -2744,6 +2753,21 @@ mod unified_read_pool_tests {
             assert_eq!(cfg.mlfq_level0_percent, omitted.mlfq_level0_percent);
             assert_eq!(cfg.validate().is_ok(), valid);
         }
+    }
+
+    #[test]
+    fn test_mlfq_max_consecutive_advances() {
+        for limit in [0, 1, 2, 8, 255] {
+            let cfg: UnifiedReadPoolConfig = toml::from_str(&format!(
+                "mlfq-advance-window = '4ms'\nmlfq-max-consecutive-advances = {limit}"
+            ))
+            .unwrap();
+            assert_eq!(cfg.mlfq_max_consecutive_advances, limit);
+            assert_eq!(cfg.validate().is_ok(), limit != 0);
+        }
+        assert!(
+            toml::from_str::<UnifiedReadPoolConfig>("mlfq-max-consecutive-advances = 256").is_err()
+        );
     }
 
     #[test]
@@ -6313,6 +6337,10 @@ mod tests {
             (
                 "readpool.unified.mlfq-advance-level0-percent".to_owned(),
                 "95".to_owned(),
+            ),
+            (
+                "readpool.unified.mlfq-max-consecutive-advances".to_owned(),
+                "8".to_owned(),
             ),
         ];
         for (name, value) in cases {

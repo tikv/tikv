@@ -27,6 +27,7 @@ stack-size = "20MB"
 max-tasks-per-worker = 2200
 mlfq-advance-window = "4ms"
 mlfq-advance-level0-percent = 95
+mlfq-max-consecutive-advances = 8
 
 [readpool.storage]
 use-unified-pool = true

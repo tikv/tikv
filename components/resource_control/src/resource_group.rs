@@ -2483,7 +2483,8 @@ pub(crate) mod tests {
         use tikv_util::yatp_pool::{
             DefaultTicker, YatpPoolBuilder,
             fair_queue::{
-                DEFAULT_MLFQ_ADVANCE_LEVEL0_PERCENT, DEFAULT_MLFQ_LEVEL0_PERCENT, FairQueueConfig,
+                DEFAULT_MLFQ_ADVANCE_LEVEL0_PERCENT, DEFAULT_MLFQ_LEVEL0_PERCENT,
+                DEFAULT_MLFQ_MAX_CONSECUTIVE_ADVANCES, FairQueueConfig,
             },
         };
         use yatp::{queue::TaskQueue, task::future::TaskCell};
@@ -2528,6 +2529,7 @@ pub(crate) mod tests {
                     mlfq_level0_percent: DEFAULT_MLFQ_LEVEL0_PERCENT,
                     mlfq_advance_window: Duration::ZERO,
                     mlfq_advance_level0_percent: DEFAULT_MLFQ_ADVANCE_LEVEL0_PERCENT,
+                    mlfq_max_consecutive_advances: DEFAULT_MLFQ_MAX_CONSECUTIVE_ADVANCES,
                 })
                 .unwrap();
             let (tx, rx) = mpsc::channel();
