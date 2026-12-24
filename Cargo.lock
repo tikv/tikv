@@ -999,6 +999,7 @@ dependencies = [
  "chrono",
  "concurrency_manager",
  "crc64fast",
+ "crossbeam-utils",
  "dashmap",
  "derive_more",
  "encryption",
