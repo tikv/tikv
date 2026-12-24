@@ -880,6 +880,7 @@ dependencies = [
  "chrono",
  "concurrency_manager",
  "crc64fast",
+ "crossbeam-utils",
  "dashmap",
  "encryption",
  "encryption_export",
