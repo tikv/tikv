@@ -311,8 +311,17 @@ mod tests {
     use super::*;
     use crate::store::util::{Lease, LeaseReadError, LeaseState};
 
+    fn test_sampler() -> (Sampler, LeaseDuration) {
+        // The first RAW timestamp on macOS can be zero, which means fenced.
+        while nanos(monotonic_raw_now()) == 0 {
+            std::thread::yield_now();
+        }
+        let mut cfg = Config::new();
+        cfg.enable_ptp_lease_fence = true;
+        (Sampler::new(&cfg), cfg.raft_store_max_leader_lease())
+    }
+
     impl Sampler {
-        // Keep the same RAW, PTP, RAW order as observe, using milliseconds.
         fn observe_ms(&mut self, before: u64, ptp: i128, after: u64) {
             self.observe(before * 1_000_000, ptp * 1_000_000, after * 1_000_000);
         }
@@ -320,10 +329,9 @@ mod tests {
 
     #[test]
     fn test_ptp_reopen_requires_fresh_quorum_for_each_region() {
-        let mut sampler = Sampler::new(&Config::default());
+        let (mut sampler, max_lease) = test_sampler();
         let clock = sampler.clock.clone();
-        let lease = || Lease::new(LeaseDuration::seconds(9), LeaseDuration::seconds(1));
-        let (mut a, mut b) = (lease(), lease());
+        let [mut a, mut b] = std::array::from_fn(|_| Lease::new(max_lease, max_lease / 4));
         let renew = |lease: &mut Lease, ts| lease.renew_in_window(ts, Some(&clock));
         sampler.observe_ms(0, 0, 0);
         assert!(!renew(&mut a, monotonic_raw_now())); // Only a baseline.
@@ -349,12 +357,9 @@ mod tests {
         let new_handle = a.maybe_new_remote_lease(1).unwrap();
         assert_eq!(new_handle.inspect(Some(old)), LeaseState::Expired); // old snapshot
         assert_eq!(new_handle.inspect(Some(fresh)), LeaseState::Valid);
-        // Replacing the remote lease zeroed its expiry, but the old grant
-        // still identifies the fence.
-        assert!(matches!(
-            cached.read_rejection(Some(fresh)),
-            Some(LeaseReadError::PtpFenced)
-        ));
+        // The old grant still identifies the fence after its expiry is cleared.
+        let reason = cached.read_rejection(Some(fresh));
+        assert!(matches!(reason, Some(LeaseReadError::PtpFenced)));
         assert_eq!(b.inspect(None), LeaseState::Expired);
 
         b.suspect(fresh + LeaseDuration::seconds(1));
@@ -365,16 +370,11 @@ mod tests {
 
     #[test]
     fn test_ptp_pause_near_election_expires_only_old_lease() {
-        let cfg = Config {
-            enable_ptp_lease_fence: true,
-            ..Default::default()
-        };
-        let mut sampler = Sampler::new(&cfg);
+        let (mut sampler, max_lease) = test_sampler();
         // Both baseline reads take 40 ms before PTP records the time.
         sampler.observe_ms(0, 40, 40);
         sampler.observe_ms(60, 100, 100);
         let sent = monotonic_raw_now();
-        let max_lease = cfg.raft_store_max_leader_lease();
         let lease_at = |ts| {
             let mut lease = Lease::new(max_lease, max_lease / 4);
             assert!(lease.renew_in_window(ts, Some(&sampler.clock)));
@@ -396,7 +396,7 @@ mod tests {
 
     #[test]
     fn test_ptp_drift_and_offset_step() {
-        let mut sampler = Sampler::new(&Config::default());
+        let (mut sampler, _) = test_sampler();
         // The two 30 ms gains are 8901 ms apart, just beyond the lease cap.
         sampler.observe_ms(0, 0, 0);
         sampler.observe_ms(100, 130, 100);
@@ -412,7 +412,7 @@ mod tests {
 
     #[test]
     fn test_ptp_device_outage() {
-        let mut sampler = Sampler::new(&Config::default());
+        let (mut sampler, _) = test_sampler();
         sampler.on_read_error(); // Device missing at startup.
         let since = sampler.clock.grant_since().unwrap();
         sampler.observe_ms(0, 0, 50); // Too slow to establish a baseline.
@@ -434,7 +434,7 @@ mod tests {
 
     #[test]
     fn test_ptp_read_delays_and_clock_progress() {
-        let mut sampler = Sampler::new(&Config::default());
+        let (mut sampler, _) = test_sampler();
         sampler.observe_ms(0, 0, 0);
         sampler.observe_ms(100, 100, 130); // 30 ms after capturing PTP.
         let since = sampler.clock.grant_since().unwrap();
