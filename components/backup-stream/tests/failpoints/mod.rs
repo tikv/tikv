@@ -633,7 +633,7 @@ mod all {
         run_async_test(suite.write_records(8, 2, 1));
         fail::cfg("log_backup_lost_metadata_ack", "31*return->off").unwrap();
         defer! { fail::remove("log_backup_lost_metadata_ack") }
-        fail::cfg("log-backup-upload-error", "1*return->off").unwrap();
+        fail::cfg("log-backup-upload-error", "return").unwrap();
         defer! { fail::remove("log-backup-upload-error") }
 
         let force_flush = |suite: &Suite| {
@@ -653,7 +653,7 @@ mod all {
         };
         fail_flush(suite);
         // These writes are outside the retained batch.
-        let unflushed = run_async_test(suite.write_records(10, 2, 1));
+        let mut unflushed = run_async_test(suite.write_records(10, 2, 1));
         // Deliver the same resolve on either side of pause/resume to exercise
         // both the accumulated progress and an old callback still in flight.
         let old = task_handler(suite, task);
@@ -695,18 +695,22 @@ mod all {
         });
         assert!(Arc::ptr_eq(&old, &task_handler(suite, task)));
 
-        // The 31st failure triggers a fatal pause. Reporting fails once,
-        // leaving admission closed until the scheduled retry unloads the task.
+        // The 31st failure triggers a fatal pause. Keep the report failing
+        // so the handler stays registered while more writes arrive.
         for _ in 0..30 {
             fail_flush(suite);
         }
         assert_eq!(old.try_start_flush(), Err(FlushState::PendingPause));
+        let size = old.total_size();
+        unflushed.extend(run_async_test(suite.write_records(12, 2, 1)));
         let mut rx = force_flush(suite);
         suite.sync();
+        assert_eq!(old.total_size(), size);
         // No flush can complete while the pause report is pending.
         let error = rx.try_recv().unwrap().error.unwrap();
         assert!(error.to_string().contains("waiting to be paused"));
         assert!(rx.is_closed());
+        fail::remove("log-backup-upload-error");
         let timeout = Duration::from_secs(15);
         assert!(suite.wait_with_router_timeout(move |router| !router.has_task(task), timeout));
 

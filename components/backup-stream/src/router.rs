@@ -737,6 +737,11 @@ impl RouterInner {
         let Ok(task_handler) = self.get_task_handler(&task) else {
             return;
         };
+        // A failed pause report keeps this handler registered, but it can
+        // never flush again. Resume will rescan from the last checkpoint.
+        if task_handler.flush_state.load() == FlushState::PendingPause {
+            return;
+        }
         if let Err(err) = task_handler.on_events(events).await {
             try_send!(
                 self.scheduler,
