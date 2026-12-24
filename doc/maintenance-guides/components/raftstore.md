@@ -73,26 +73,22 @@ or Region size estimation does not load the list of lengths.
 
 Each input iterator loads the block on its first lookup for a BlobIndex
 retained by compaction. Titan searches the sorted entries by blob address.
-Normal flush looks up GC replacements in the per-CF size cache. A miss
-leaves the length unknown. Compactions starting at L0 carry known sizes
-forward and skip extra reads.
+Flush records lengths for new blobs and looks up GC replacements in the
+per-CF cache. Ordinary compaction carries known lengths forward. These
+paths work even when backfill is disabled.
 
-The online `blob-raw-size-backfill-mode` controls reads for missing lengths.
-`off` disables them. The default `manual` mode allows them in a bottommost
-same-level rewrite above L0 for operator requests with both bounds. Use
-`--bottommost=force` to request that pass. It can cover keys outside the
-requested Region in the same SST. `auto` allows any compaction starting at
-L1 or deeper. The online `blob-raw-size-backfill-rate` limits logical reads
-per second across compactions in this CF. Waiting for this budget blocks
-the job. Zero adds no limit.
-
-Both `manual` and `auto` can recover lengths for GC writes during WAL replay
-or the startup flush. These reads skip the compaction budget. The engine's
-read limiter still applies.
+The online switch `enable-blob-raw-size-backfill` defaults to true and
+takes effect only when `enable-blob-raw-size` is enabled. Manual repair
+checks it before each missing length. Use `tikv-ctl compact -r <region-id>
+--bottommost=force` to request a bottommost same-level rewrite above L0.
+The rewrite can span adjacent Regions, but only missing lengths inside the
+requested range can trigger blob reads. Recovery uses the startup setting
+for GC writes during WAL replay and the startup flush. The engine's read
+limiter still applies.
 
 When a length remains unknown, Titan keeps the BlobIndex and omits its
 length. TiKV counts the encoded blob length plus key and index bytes.
-A later rewrite can retry and update the estimate.
+A later manual repair can retry and update the estimate.
 Before downgrading, check the target build. Older RocksDB builds with
 assertions enabled can abort when verifying an SST with this block.
 

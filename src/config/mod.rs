@@ -29,10 +29,7 @@ use engine_rocks::{
     RawMvccPropertiesCollectorFactory, RocksCfOptions, RocksDbOptions, RocksEngine,
     RocksEventListener, RocksStatistics, RocksTitanDbOptions, RocksdbLogger,
     TtlPropertiesCollectorFactory,
-    config::{
-        self as rocks_config, BlobRawSizeBackfillMode, BlobRunMode, CompressionType,
-        LogLevel as RocksLogLevel,
-    },
+    config::{self as rocks_config, BlobRunMode, CompressionType, LogLevel as RocksLogLevel},
     get_env,
     properties::MvccPropertiesCollectorFactory,
     raw::{
@@ -143,10 +140,8 @@ pub struct TitanCfConfig {
     /// Record raw blob sizes in SSTs. Requires restart.
     #[online_config(skip)]
     pub enable_blob_raw_size: bool,
-    pub blob_raw_size_backfill_mode: BlobRawSizeBackfillMode,
-    /// Logical backfill reads per second across compactions in this CF.
-    /// Zero is unlimited. Startup recovery skips this limit.
-    pub blob_raw_size_backfill_rate: u32,
+    /// Allow extra blob reads during manual repair and startup recovery.
+    pub enable_blob_raw_size_backfill: bool,
     pub min_blob_size: Option<ReadableSize>,
     pub blob_file_compression: CompressionType,
     #[online_config(skip)]
@@ -188,8 +183,7 @@ impl Default for TitanCfConfig {
     fn default() -> Self {
         Self {
             enable_blob_raw_size: true,
-            blob_raw_size_backfill_mode: BlobRawSizeBackfillMode::Manual,
-            blob_raw_size_backfill_rate: 0,
+            enable_blob_raw_size_backfill: true,
             min_blob_size: None, /* 32KB for newly created instances, and keep config value from
                                   * old installation.
                                   * The logic is in `optional_default_cfg_adjust_with` */
@@ -223,10 +217,7 @@ impl TitanCfConfig {
     fn build_opts(&self, cache: &Cache) -> RocksTitanDbOptions {
         let mut opts = RocksTitanDbOptions::new();
         opts.enable_blob_raw_size(self.enable_blob_raw_size);
-        opts.set_blob_raw_size_backfill(
-            self.blob_raw_size_backfill_mode.into(),
-            self.blob_raw_size_backfill_rate,
-        );
+        opts.enable_blob_raw_size_backfill(self.enable_blob_raw_size_backfill);
         opts.set_min_blob_size(self.min_blob_size.unwrap_or(DEFAULT_MIN_BLOB_SIZE).0);
         opts.set_blob_file_compression(self.blob_file_compression.into());
         // To try zstd dict compression, set dict size to 4k, sample size to 100X dict
@@ -6540,33 +6531,24 @@ mod tests {
 
     #[test]
     fn test_update_titan_blob_raw_size_backfill() {
-        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
-        cfg.rocksdb.titan.enabled = Some(true);
-        let titan = &cfg.rocksdb.defaultcf.titan;
-        assert!(titan.enable_blob_raw_size);
-        assert_eq!(
-            titan.blob_raw_size_backfill_mode,
-            BlobRawSizeBackfillMode::Manual
-        );
-        assert_eq!(titan.blob_raw_size_backfill_rate, 0);
-        let (_, controller, ..) = new_engines::<ApiV1>(cfg);
-        let update = |mode: &str, rate: &str| {
-            controller.update_without_persist(HashMap::from([
-                (
-                    "rocksdb.defaultcf.titan.blob-raw-size-backfill-mode".into(),
-                    mode.into(),
-                ),
-                (
-                    "rocksdb.defaultcf.titan.blob-raw-size-backfill-rate".into(),
-                    rate.into(),
-                ),
-            ]))
-        };
-        update("off", "0").unwrap();
-        update("manual", "5000").unwrap();
-        update("auto", "0").unwrap();
-        assert!(update("invalid", "0").is_err());
-        assert!(update("off", "-1").is_err());
+        for enabled in [true, false] {
+            let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+            cfg.rocksdb.titan.enabled = Some(true);
+            assert!(cfg.rocksdb.defaultcf.titan.enable_blob_raw_size);
+            assert!(cfg.rocksdb.defaultcf.titan.enable_blob_raw_size_backfill);
+            cfg.rocksdb.defaultcf.titan.enable_blob_raw_size = enabled;
+            let (_, controller, ..) = new_engines::<ApiV1>(cfg);
+            let key = "rocksdb.defaultcf.titan.enable-blob-raw-size-backfill";
+            for value in [false, true] {
+                controller
+                    .update_without_persist(HashMap::from([(key.into(), value.to_string())]))
+                    .unwrap();
+                let current = controller.get_current();
+                let titan = &current.rocksdb.defaultcf.titan;
+                assert_eq!(titan.enable_blob_raw_size, enabled);
+                assert_eq!(titan.enable_blob_raw_size_backfill, value);
+            }
+        }
     }
 
     #[test]

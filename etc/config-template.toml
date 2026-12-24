@@ -1065,18 +1065,11 @@
 ## Older RocksDB builds with assertions enabled can abort on SST checksum verification.
 # enable-blob-raw-size = true
 
-## Extra blob reads for missing sizes. Can be changed online.
-## "off" keeps known sizes and records new ones without extra reads.
-## "manual" allows reads in the bottommost rewrite of a bounded operator
-## request. Use tikv-ctl compact -r <region-id> --bottommost=force.
-## "auto" allows reads in any compaction starting at L1 or deeper.
-## Both modes can read blobs during WAL recovery. Normal flush uses the GC cache.
-# blob-raw-size-backfill-mode = "manual"
-
-## Logical backfill reads per second shared by compactions in this CF.
-## Startup recovery skips this limit.
-## Zero adds no limit. A low rate can stall writes. Can be changed online.
-# blob-raw-size-backfill-rate = 0
+## Allow extra blob reads for missing sizes during manual repair and startup
+## recovery. Only takes effect when enable-blob-raw-size is true. Can be
+## changed online. Recovery uses the value at startup.
+## To repair a Region, use tikv-ctl compact -r <region-id> --bottommost=force.
+# enable-blob-raw-size-backfill = true
 
 ## The smallest value to store in blob files. Value smaller than
 ## this threshold will be inlined in base DB.

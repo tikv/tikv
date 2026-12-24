@@ -745,7 +745,7 @@ mod tests {
             let mut titan = TitanDBOptions::new();
             titan.set_min_blob_size(32);
             titan.enable_blob_raw_size(enabled);
-            titan.set_blob_raw_size_backfill(rocksdb::BlobRawSizeBackfillMode::Auto, 0);
+            titan.enable_blob_raw_size_backfill(true);
             titan.set_disable_background_gc(true);
             titan.set_blob_file_compression(DBCompressionType::Zstd);
             titan.set_level_merge(false);
@@ -781,7 +781,8 @@ mod tests {
             compact.set_bottommost_level_compaction(DBBottommostLevelCompaction::Force);
             // Repeat after backfill to verify the sizes survive further compaction.
             for round in 0..2 {
-                db.compact_range_cf_opt(cf, &compact, None, None);
+                db.compact_range_for_titan_backfill(cf, &compact, b"key0000", b"key0032")
+                    .unwrap();
                 let expected_reads = if enabled && (missing_blob || round == 0) {
                     32
                 } else {
