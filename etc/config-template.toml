@@ -1338,9 +1338,13 @@
 # ca-path = ""
 # cert-path = ""
 # key-path = ""
+
+## A nonempty CN list must include the peer certificate's common name.
+## A nonempty SAN list must include at least one of its subject alternative names.
+## Matching is exact and case-sensitive. Empty strings are invalid entries.
 # cert-allowed-cn = []
 # cert-allowed-san = []
-#
+
 ## Avoid outputing data (e.g. user keys) to info log. It currently does not avoid printing
 ## user data altogether, but greatly reduce those logs.
 ##
