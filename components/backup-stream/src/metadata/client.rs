@@ -1,9 +1,8 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp::Ordering, fmt::Debug, path::Path, sync::Arc};
+use std::{cmp::Ordering, fmt::Debug, path::Path};
 
 use chrono::Local;
-use dashmap::DashMap;
 use kvproto::{
     brpb::{StreamBackupError, StreamBackupTaskInfo},
     metapb::Region,
@@ -14,7 +13,6 @@ use tokio_stream::StreamExt;
 use txn_types::TimeStamp;
 
 use super::{
-    checkpoint_cache::CheckpointCache,
     keys::{self, KeyValue, MetaKey},
     store::{
         CondTransaction, Condition, Keys, KvEvent, KvEventType, MetaStore, Snapshot, Subscription,
@@ -104,7 +102,6 @@ impl PauseV2 {
 #[derive(Clone)]
 pub struct MetadataClient<Store> {
     store_id: u64,
-    caches: Arc<DashMap<String, CheckpointCache>>,
     pub(crate) meta_store: Store,
 }
 
@@ -319,7 +316,6 @@ impl<Store: MetaStore> MetadataClient<Store> {
     pub fn new(store: Store, store_id: u64) -> Self {
         Self {
             meta_store: store,
-            caches: Arc::default(),
             store_id,
         }
     }
@@ -754,25 +750,7 @@ impl<Store: MetaStore> MetadataClient<Store> {
         Ok(min_checkpoint)
     }
 
-    fn cached_checkpoint(&self, task: &str) -> Option<Checkpoint> {
-        self.caches
-            .get(task)
-            .and_then(|x| x.value().get())
-            .map(|x| Checkpoint {
-                provider: CheckpointProvider::Global,
-                ts: x,
-            })
-    }
-
-    fn update_cache(&self, task: &str, checkpoint: TimeStamp) {
-        let mut c = self.caches.entry(task.to_owned()).or_default();
-        c.value_mut().update(checkpoint);
-    }
-
     pub async fn get_region_checkpoint(&self, task: &str, region: &Region) -> Result<Checkpoint> {
-        if let Some(c) = self.cached_checkpoint(task) {
-            return Ok(c);
-        }
         let key = MetaKey::next_bakcup_ts_of_region(task, region);
         let r = self
             .meta_store
@@ -790,7 +768,6 @@ impl<Store: MetaStore> MetadataClient<Store> {
             }
             _ => Checkpoint::from_kv(&r[0])?,
         };
-        self.update_cache(task, cp.ts);
         Ok(cp)
     }
 }

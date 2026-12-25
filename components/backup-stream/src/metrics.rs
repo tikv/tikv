@@ -3,6 +3,43 @@
 use lazy_static::lazy_static;
 use prometheus::*;
 use prometheus_static_metric::*;
+use tikv_util::warn;
+
+use crate::utils::StopWatch;
+
+const SLOW_EVENT_THRESHOLD: f64 = 120.0;
+
+/// Keep queued data charged until the collector writes or discards it.
+pub(crate) struct DataMetrics {
+    bytes: i64,
+    apply: Option<(StopWatch, u64, usize)>,
+}
+
+impl DataMetrics {
+    pub fn new(bytes: usize, apply: Option<(StopWatch, u64, usize)>) -> Self {
+        HEAP_MEMORY.add(bytes as _);
+        Self {
+            bytes: bytes as _,
+            apply,
+        }
+    }
+}
+
+impl Drop for DataMetrics {
+    fn drop(&mut self) {
+        HEAP_MEMORY.sub(self.bytes);
+        let Some((mut sw, region_id, kv_count)) = self.apply.take() else {
+            return;
+        };
+        let time_cost = sw.lap().as_secs_f64();
+        if time_cost > SLOW_EVENT_THRESHOLD {
+            warn!("write to temp file too slow."; "time_cost" => ?time_cost, "region_id" => %region_id, "len" => %kv_count);
+        }
+        HANDLE_EVENT_DURATION_HISTOGRAM
+            .with_label_values(&["save_to_temp_file"])
+            .observe(time_cost);
+    }
+}
 
 /// The status of a task.
 /// The ordering of this imples the priority for presenting to the user.

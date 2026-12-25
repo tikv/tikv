@@ -3,6 +3,7 @@
 #![feature(test)]
 
 mod checkpoint_manager;
+mod collector;
 pub mod config;
 mod endpoint;
 pub mod errors;
@@ -14,13 +15,14 @@ pub mod router;
 mod service;
 mod subscription_manager;
 mod subscription_track;
+mod task_observer;
 mod tempfiles;
 // Publish it for integration test.
 // Perhaps we'd better move some of then into `tikv_util`.
 pub mod utils;
 
-pub use checkpoint_manager::GetCheckpointResult;
-pub use endpoint::{
-    BackupStreamResolver, Endpoint, ObserveOp, RegionCheckpointOperation, RegionSet, Task,
-};
+pub use checkpoint_manager::{GetCheckpointResult, RegionSet};
+pub use collector::FlushResult;
+pub use endpoint::{BackupStreamResolver, Endpoint, ObserveOp, RegionCheckpointOperation, Task};
 pub use service::BackupStreamGrpcService;
+pub use subscription_manager::ResolvedRegions;

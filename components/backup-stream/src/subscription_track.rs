@@ -1,36 +1,25 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashSet, result::Result, sync::Arc};
-
-use dashmap::{
-    DashMap,
-    mapref::{entry::Entry, one::RefMut as DashRefMut},
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    sync::Arc,
 };
+
 use kvproto::metapb::Region;
-use raftstore::coprocessor::*;
+use raftstore::coprocessor::{ObserveHandle, ObserveId};
 use resolved_ts::{Resolver, TsSource, TxnLocks};
 use tikv::storage::txn::txn_status_cache::TxnStatusCache;
 use tikv_util::{
     info,
     memory::{MemoryQuota, MemoryQuotaExceeded},
-    warn,
 };
 use txn_types::TimeStamp;
 
-use crate::{debug, metrics::TRACK_REGION, router::Router, utils};
+use crate::{debug, metrics::TRACK_REGION, utils};
 
-/// A utility to tracing the regions being subscribed.
-#[derive(Clone)]
-pub struct SubscriptionTracer(
-    pub Arc<DashMap<u64, SubscribeState>>,
-    pub Arc<TxnStatusCache>,
-);
-
-impl std::fmt::Debug for SubscriptionTracer {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("SubscriptionTracer").field(&self.0).finish()
-    }
-}
+/// All subscription state transitions run on the endpoint worker.
+#[derive(Default, Debug)]
+pub struct SubscriptionTracer(HashMap<u64, SubscribeState>);
 
 /// The state of the subscription state machine:
 /// Initial state is `ABSENT`, the subscription isn't in the tracer.
@@ -42,23 +31,20 @@ impl std::fmt::Debug for SubscriptionTracer {
 /// [`TwoPhaseResolver`] struct, states there are sub-states of the `RUNNING`
 /// stage here.
 pub enum SubscribeState {
-    // NOTE: shall we add `SubscriptionHandle` here?
-    // (So we can check this when calling `remove_if`.)
-    Pending(Region),
+    Pending(Region, ObserveHandle),
     Running(ActiveSubscription),
 }
 
 impl SubscribeState {
-    /// check whether the current state is pending.
-    fn is_pending(&self) -> bool {
-        matches!(self, SubscribeState::Pending(_))
+    fn pending_for(&self, id: ObserveId) -> bool {
+        matches!(self, SubscribeState::Pending(_, current) if current.id == id)
     }
 }
 
 impl std::fmt::Debug for SubscribeState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Pending(arg0) => f
+            Self::Pending(arg0, _) => f
                 .debug_tuple("Pending")
                 .field(&utils::debug_region(arg0))
                 .finish(),
@@ -82,25 +68,14 @@ impl std::fmt::Debug for ActiveSubscription {
     }
 }
 
-impl ActiveSubscription {
-    pub fn new(
-        region: Region,
-        handle: ObserveHandle,
-        start_ts: Option<TimeStamp>,
-        txn_status_cache: Arc<TxnStatusCache>,
-    ) -> Self {
-        let resolver = TwoPhaseResolver::new(region.get_id(), start_ts, txn_status_cache);
-        Self {
-            handle,
-            meta: region,
-            resolver,
-        }
-    }
-
-    pub fn stop(&mut self) {
+impl Drop for ActiveSubscription {
+    fn drop(&mut self) {
         self.handle.stop_observing();
+        TRACK_REGION.dec();
     }
+}
 
+impl ActiveSubscription {
     #[cfg(test)]
     pub fn is_observing(&self) -> bool {
         self.handle.is_observing()
@@ -108,10 +83,6 @@ impl ActiveSubscription {
 
     pub fn resolver(&mut self) -> &mut TwoPhaseResolver {
         &mut self.resolver
-    }
-
-    pub fn handle(&self) -> &ObserveHandle {
-        &self.handle
     }
 }
 
@@ -170,142 +141,148 @@ impl ResolveResult {
     }
 }
 
+impl Drop for SubscriptionTracer {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 impl SubscriptionTracer {
     /// clear the current `SubscriptionTracer`.
-    pub fn clear(&self) {
-        self.0.retain(|_, v| {
-            if let SubscribeState::Running(s) = v {
-                s.stop();
-                TRACK_REGION.dec();
+    pub fn clear(&mut self) {
+        for (_, state) in self.0.drain() {
+            // Cancel queued and in-flight preparation before the task is replaced.
+            if let SubscribeState::Pending(_, handle) = state {
+                handle.stop_observing();
             }
-            false
-        });
+        }
     }
 
-    /// Mark a region as pending while we look up its task's checkpoint.
-    ///
-    /// A typical state machine of a region:
-    ///
-    /// ```text
-    ///                             +-----[Start(Err)]------+
-    ///                             +----+   +--------------+
-    ///                                  v   |
-    ///   Absent --------[Start]------> Pending --[Start(OK)]--> Active
-    ///    ^                                |                       |
-    ///    +-------------[Stop]-------------+--------[Stop]---------+
-    /// ```
-    pub fn begin_observe(&self, region: &Region, router: &Router) -> Option<String> {
-        // Hold the entry lock so unload_task cannot clear this region between
-        // matching a task and inserting Pending.
+    pub fn is_ready(&self) -> bool {
+        self.0
+            .values()
+            .all(|s| matches!(s, SubscribeState::Running(sub) if !sub.resolver.in_phase_one()))
+    }
+
+    /// Reserve a Region while Endpoint prepares its start timestamp. Stop,
+    /// refresh and unload invalidate the reservation before a delayed Start
+    /// or RetryObserve can take effect.
+    pub fn add_pending_region(&mut self, region: &Region, handle: &ObserveHandle) -> bool {
         let Entry::Vacant(entry) = self.0.entry(region.id) else {
+            return false;
+        };
+        entry.insert(SubscribeState::Pending(region.clone(), handle.clone()));
+        true
+    }
+
+    pub fn is_pending(&self, region_id: u64, id: ObserveId) -> bool {
+        self.0.get(&region_id).is_some_and(|s| s.pending_for(id))
+    }
+
+    pub fn take_pending(&mut self, region_id: u64, id: ObserveId) -> Option<Region> {
+        if !self.is_pending(region_id, id) {
+            return None;
+        }
+        let SubscribeState::Pending(region, handle) = self.0.remove(&region_id)? else {
+            unreachable!()
+        };
+        handle.stop_observing();
+        Some(region)
+    }
+
+    pub fn activate_region(
+        &mut self,
+        region: &Region,
+        id: ObserveId,
+        start_ts: TimeStamp,
+        txn_status_cache: Arc<TxnStatusCache>,
+    ) -> Option<ObserveHandle> {
+        let state = self.0.get_mut(&region.id)?;
+        let SubscribeState::Pending(_, handle) = state else {
             return None;
         };
-        let task = router.find_task_by_range(&region.start_key, &region.end_key)?;
-        entry.insert(SubscribeState::Pending(region.clone()));
-        Some(task)
-    }
-
-    /// The manager processes one operation at a time, but unload_task can
-    /// clear Pending during the checkpoint lookup. Only promote the entry
-    /// that survived the lookup, even if the task has already resumed.
-    pub fn activate_region(
-        &self,
-        region: &Region,
-        handle: ObserveHandle,
-        start_ts: Option<TimeStamp>,
-    ) -> bool {
-        let Some(mut state) = self.0.get_mut(&region.id) else {
-            return false;
-        };
-        if !state.is_pending() {
-            return false;
+        if handle.id != id {
+            return None;
         }
+        let handle = handle.clone();
         info!("start listen stream from store"; "observer" => ?handle, utils::slog_region(region));
-        *state = SubscribeState::Running(ActiveSubscription::new(
-            region.clone(),
-            handle,
-            start_ts,
-            self.1.clone(),
-        ));
         TRACK_REGION.inc();
-        true
+        *state = SubscribeState::Running(ActiveSubscription {
+            meta: region.clone(),
+            handle: handle.clone(),
+            resolver: TwoPhaseResolver::new(region.id, Some(start_ts), txn_status_cache),
+        });
+        Some(handle)
     }
 
     #[cfg(test)]
     pub fn register_region(
-        &self,
+        &mut self,
         region: &Region,
         handle: ObserveHandle,
         start_ts: Option<TimeStamp>,
     ) {
-        self.0
-            .insert(region.id, SubscribeState::Pending(region.clone()));
-        assert!(self.activate_region(region, handle, start_ts));
+        assert!(self.add_pending_region(region, &handle));
+        self.activate_region(
+            region,
+            handle.id,
+            start_ts.unwrap_or_default(),
+            Arc::new(TxnStatusCache::new_for_test()),
+        )
+        .unwrap();
+        if start_ts.is_none() {
+            self.get_subscription_of(region.id)
+                .unwrap()
+                .resolver
+                .phase_one_done();
+        }
     }
 
-    pub fn current_regions(&self) -> Vec<u64> {
-        self.0.iter().map(|s| *s.key()).collect()
-    }
-
-    /// try advance the resolved ts with the min ts of in-memory locks.
-    /// returns the regions and theirs resolved ts.
-    pub fn resolve_with(
-        &self,
-        min_ts: TimeStamp,
-        regions: impl IntoIterator<Item = u64>,
-    ) -> Vec<ResolveResult> {
-        let rs = regions.into_iter().collect::<HashSet<_>>();
+    pub fn current_regions(&self) -> Vec<(u64, ObserveId)> {
         self.0
-            .iter_mut()
-            // Don't advance the checkpoint ts of pending region.
-            .filter_map(|mut s| {
-                let region_id = *s.key();
-                match s.value_mut() {
-                SubscribeState::Running(sub) => {
-                    let contains = rs.contains(&region_id);
-                    if !contains {
-                        crate::metrics::MISC_EVENTS.skip_resolve_non_leader.inc();
-                    }
-                    contains.then(|| ResolveResult::resolve(sub, min_ts))
-                }
-                SubscribeState::Pending(r) => {warn!("pending region, skip resolving"; utils::slog_region(r)); None},
-            }
+            .iter()
+            .filter_map(|(&id, state)| match state {
+                SubscribeState::Running(sub) => Some((id, sub.handle.id)),
+                SubscribeState::Pending(..) => None,
             })
             .collect()
     }
 
-    pub fn set_pending_if(
-        &self,
-        region: &Region,
-        if_cond: impl FnOnce(&ActiveSubscription, &Region) -> bool,
-    ) -> bool {
-        let region_id = region.get_id();
-        let remove_result = self.0.entry(region_id);
-        match remove_result {
-            Entry::Vacant(_) => false,
-            Entry::Occupied(mut o) => match o.get_mut() {
-                SubscribeState::Pending(_) => true,
-                SubscribeState::Running(s) => {
-                    if if_cond(s, region) {
-                        let r = s.meta.clone();
-                        TRACK_REGION.dec();
-                        s.stop();
-                        info!("Inactivating subscription."; "observer" => ?s, "region_id"=> %region_id);
+    /// A Region can be re-observed during the asynchronous leadership check.
+    pub fn resolve_with(
+        &mut self,
+        min_ts: TimeStamp,
+        regions: Vec<(u64, ObserveId)>,
+    ) -> Vec<ResolveResult> {
+        regions
+            .into_iter()
+            .filter_map(|(region_id, id)| {
+                let sub = self.get_subscription_of(region_id)?;
+                (sub.handle.id == id).then(|| ResolveResult::resolve(sub, min_ts))
+            })
+            .collect()
+    }
 
-                        *o.get_mut() = SubscribeState::Pending(r);
-                        return true;
-                    }
-                    false
-                }
-            },
+    pub fn set_pending_if(&mut self, region_id: u64, id: ObserveId) -> bool {
+        let Some(state) = self.0.get_mut(&region_id) else {
+            return false;
+        };
+        let SubscribeState::Running(sub) = state else {
+            return false;
+        };
+        if sub.handle.id != id {
+            return false;
         }
+        info!("Inactivating subscription."; "observer" => ?sub, "region_id"=> %region_id);
+        *state = SubscribeState::Pending(sub.meta.clone(), sub.handle.clone());
+        true
     }
 
     /// try to mark a region no longer be tracked by this observer.
     /// returns whether success (it failed if the region hasn't been observed
     /// when calling this.)
     pub fn deregister_region_if(
-        &self,
+        &mut self,
         region: &Region,
         if_cond: impl FnOnce(&ActiveSubscription, &Region) -> bool,
     ) -> bool {
@@ -314,7 +291,8 @@ impl SubscriptionTracer {
         match remove_result {
             Entry::Vacant(_) => false,
             Entry::Occupied(mut o) => match o.get_mut() {
-                SubscribeState::Pending(r) => {
+                SubscribeState::Pending(r, handle) => {
+                    handle.stop_observing();
                     info!("remove pending subscription"; "region_id"=> %region_id, utils::slog_region(r));
 
                     o.remove();
@@ -322,8 +300,6 @@ impl SubscriptionTracer {
                 }
                 SubscribeState::Running(s) => {
                     if if_cond(s, region) {
-                        TRACK_REGION.dec();
-                        s.stop();
                         info!("stop listen stream from store"; "observer" => ?s, "region_id"=> %region_id);
 
                         o.remove();
@@ -341,16 +317,14 @@ impl SubscriptionTracer {
     ///
     /// Whether the status can be updated internally without
     /// deregister-and-register.
-    pub fn try_update_region(&self, new_region: &Region) -> bool {
-        let mut sub = match self.get_subscription_of(new_region.get_id()) {
+    pub fn try_update_region(&mut self, new_region: &Region) -> bool {
+        let subscription = match self.get_subscription_of(new_region.get_id()) {
             Some(sub) => sub,
             None => {
                 debug!("backup stream observer refreshing pending / absent subscription."; utils::slog_region(new_region));
                 return false;
             }
         };
-
-        let subscription = sub.value_mut();
 
         let old_epoch = subscription.meta.get_region_epoch();
         let new_epoch = new_region.get_region_epoch();
@@ -365,124 +339,23 @@ impl SubscriptionTracer {
     /// check whether the region_id should be observed by this observer.
     #[cfg(test)]
     pub fn is_observing(&self, region_id: u64) -> bool {
-        let sub = self.0.get_mut(&region_id);
-        match sub {
-            Some(mut s) => match s.value_mut() {
-                SubscribeState::Pending(_) => false,
-                SubscribeState::Running(s) => s.is_observing(),
-            },
-            None => false,
-        }
+        matches!(self.0.get(&region_id), Some(SubscribeState::Running(s)) if s.is_observing())
     }
 
-    pub fn get_subscription_of(
-        &self,
-        region_id: u64,
-    ) -> Option<impl RefMut<Key = u64, Value = ActiveSubscription> + '_> {
-        self.0
-            .get_mut(&region_id)
-            .and_then(|x| ActiveSubscriptionRef::try_from_dash(x))
-    }
-}
-
-pub trait Ref {
-    type Key;
-    type Value;
-
-    #[allow(dead_code)]
-    fn key(&self) -> &Self::Key;
-    fn value(&self) -> &Self::Value;
-}
-
-pub trait RefMut: Ref {
-    fn value_mut(&mut self) -> &mut <Self as Ref>::Value;
-}
-
-impl Ref for ActiveSubscriptionRef<'_> {
-    type Key = u64;
-    type Value = ActiveSubscription;
-
-    fn key(&self) -> &Self::Key {
-        DashRefMut::key(&self.0)
-    }
-
-    fn value(&self) -> &Self::Value {
-        self.sub()
-    }
-}
-
-impl RefMut for ActiveSubscriptionRef<'_> {
-    fn value_mut(&mut self) -> &mut <Self as Ref>::Value {
-        self.sub_mut()
-    }
-}
-
-struct ActiveSubscriptionRef<'a>(DashRefMut<'a, u64, SubscribeState>);
-
-impl<'a> ActiveSubscriptionRef<'a> {
-    fn try_from_dash(mut d: DashRefMut<'a, u64, SubscribeState>) -> Option<Self> {
-        match d.value_mut() {
-            SubscribeState::Pending(_) => None,
-            SubscribeState::Running(_) => Some(Self(d)),
-        }
-    }
-
-    fn sub(&self) -> &ActiveSubscription {
-        match self.0.value() {
-            // Panic Safety: the constructor would prevent us from creating pending subscription
-            // ref.
-            SubscribeState::Pending(_) => unreachable!(),
-            SubscribeState::Running(s) => s,
-        }
-    }
-
-    fn sub_mut(&mut self) -> &mut ActiveSubscription {
-        match self.0.value_mut() {
-            SubscribeState::Pending(_) => unreachable!(),
-            SubscribeState::Running(s) => s,
+    pub fn get_subscription_of(&mut self, region_id: u64) -> Option<&mut ActiveSubscription> {
+        match self.0.get_mut(&region_id)? {
+            SubscribeState::Running(s) => Some(s),
+            SubscribeState::Pending(..) => None,
         }
     }
 }
 
-/// This enhanced version of `Resolver` allow some unordered lock events.
-/// The name "2-phase" means this is used for 2 *concurrency* phases of
-/// observing a region:
-/// 1. Doing the initial scanning.
-/// 2. Listening at the incremental data.
-///
-/// ```text
-/// +->(Start TS Of Task)            +->(Task registered to KV)
-/// +--------------------------------+------------------------>
-/// ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^ ^~~~~~~~~~~~~~~~~~~~~~~~~
-/// |                                 +-> Phase 2: Listening incremental data.
-/// +-> Phase 1: Initial scanning scans writes between start ts and now.
-/// ```
-///
-/// In backup-stream, we execute these two tasks parallel. Which may make some
-/// race conditions:
-/// - When doing initial scanning, there may be a flush triggered, but the
-///   default resolver would probably resolved to the tip of incremental events.
-/// - When doing initial scanning, we meet and track a lock already meet by the
-///   incremental events, then the default resolver cannot untrack this lock any
-///   more.
-///
-/// This version of resolver did some change for solve these problems:
-/// - The resolver won't advance the resolved ts to greater than `stable_ts` if
-///   there is some. This can help us prevent resolved ts from advancing when
-///   initial scanning hasn't finished yet.
-/// - When we `untrack` a lock haven't been tracked, this would record it, and
-///   skip this lock if we want to track it then. This would be safe because:
-///   - untracking a lock not be tracked is no-op for now.
-///   - tracking a lock have already being untracked (unordered call of `track`
-///     and `untrack`) wouldn't happen at phase 2 for same region. but only when
-///     phase 1 and phase 2 happened concurrently, at that time, we wouldn't and
-///     cannot advance the resolved ts.
+/// Endpoint applies snapshot locks directly and buffers concurrent apply
+/// changes. An unlock can reach Endpoint before its snapshot lock.
 pub struct TwoPhaseResolver {
-    resolver: Resolver,
+    resolver: Box<Resolver>,
     future_locks: Vec<FutureLock>,
-    /// When `Some`, is the start ts of the initial scanning.
-    /// And implies the phase 1 (initial scanning) is keep running
-    /// asynchronously.
+    /// Keep resolution at the scan start until all snapshot batches arrive.
     stable_ts: Option<TimeStamp>,
 }
 
@@ -527,9 +400,7 @@ impl TwoPhaseResolver {
         key: Vec<u8>,
         generation: u64,
     ) -> Result<(), MemoryQuotaExceeded> {
-        if !self.in_phase_one() {
-            warn!("backup stream tracking lock as if in phase one"; "start_ts" => %start_ts, "key" => %utils::redact(&key))
-        }
+        debug_assert!(self.in_phase_one());
         self.resolver.track_lock(start_ts, key, None, generation)?;
         Ok(())
     }
@@ -550,7 +421,6 @@ impl TwoPhaseResolver {
     }
 
     pub fn untrack_lock(&mut self, key: &[u8]) {
-        // If we are still in phase one, tracking all unpaired locks.
         if self.in_phase_one() {
             self.future_locks.push(FutureLock::Unlock(key.to_owned()));
             return;
@@ -592,37 +462,26 @@ impl TwoPhaseResolver {
         // TODO: limit the memory usage of the resolver.
         let memory_quota = Arc::new(MemoryQuota::new(usize::MAX));
         Self {
-            resolver: Resolver::new(region_id, memory_quota, txn_status_cache),
+            resolver: Box::new(Resolver::new(region_id, memory_quota, txn_status_cache)),
             future_locks: Default::default(),
             stable_ts,
         }
     }
 
     pub fn phase_one_done(&mut self) {
-        debug!("phase one done"; "resolver" => ?self.resolver, "future_locks" => ?self.future_locks);
         for lock in std::mem::take(&mut self.future_locks).into_iter() {
             self.handle_future_lock(lock);
         }
-        let ts = self.stable_ts.take();
-        match ts {
-            Some(ts) => {
-                // advance the internal resolver.
-                // the start ts of initial scanning would be a safe ts for min ts
-                // -- because is used to be a resolved ts.
-                self.resolver.resolve(ts, None, TsSource::BackupStream);
-            }
-            None => {
-                warn!("BUG: a two-phase resolver is executing phase_one_done when not in phase one"; "resolver" => ?self)
-            }
-        }
+        let ts = self.stable_ts.take().expect("scan completed twice");
+        self.resolver.resolve(ts, None, TsSource::BackupStream);
     }
 }
 
 impl std::fmt::Debug for TwoPhaseResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("TwoPhaseResolver")
-            .field(&self.stable_ts)
-            .field(&self.resolver)
+        f.debug_struct("TwoPhaseResolver")
+            .field("resolved_ts", &self.resolved_ts())
+            .field("in_phase_one", &self.in_phase_one())
             .finish()
     }
 }
@@ -631,7 +490,6 @@ impl std::fmt::Debug for TwoPhaseResolver {
 mod test {
     use std::sync::Arc;
 
-    use dashmap::DashMap;
     use kvproto::metapb::{Region, RegionEpoch};
     use raftstore::coprocessor::ObserveHandle;
     use resolved_ts::TxnLocks;
@@ -639,7 +497,6 @@ mod test {
     use txn_types::TimeStamp;
 
     use super::{SubscriptionTracer, TwoPhaseResolver};
-    use crate::subscription_track::RefMut;
 
     #[test]
     fn test_two_phase_resolver() {
@@ -647,9 +504,9 @@ mod test {
         let ts = TimeStamp::new;
         let mut r =
             TwoPhaseResolver::new(42, Some(ts(42)), Arc::new(TxnStatusCache::new_for_test()));
-        r.track_phase_one_lock(ts(48), key.to_vec(), 0).unwrap();
-        // When still in phase one, the resolver should not be advanced.
+        // The live unlock arrives before the lock in the snapshot.
         r.untrack_lock(&key[..]);
+        r.track_phase_one_lock(ts(48), key.to_vec(), 0).unwrap();
         assert_eq!(r.resolve(ts(50)), ts(42));
 
         // Even new lock tracked...
@@ -657,7 +514,7 @@ mod test {
         r.untrack_lock(&key[..]);
         assert_eq!(r.resolve(ts(53)), ts(42));
 
-        // When pahse one done, the resolver should be resovled properly.
+        // Replay the live changes after all snapshot locks.
         r.phase_one_done();
         assert_eq!(r.resolve(ts(54)), ts(54));
 
@@ -680,10 +537,7 @@ mod test {
 
     #[test]
     fn test_delay_remove() {
-        let subs = SubscriptionTracer(
-            Arc::new(DashMap::new()),
-            Arc::new(TxnStatusCache::new_for_test()),
-        );
+        let mut subs = SubscriptionTracer::default();
         let handle = ObserveHandle::new();
         subs.register_region(&region(1, 1, 1), handle, Some(TimeStamp::new(42)));
         assert!(subs.get_subscription_of(1).is_some());
@@ -693,11 +547,19 @@ mod test {
     }
 
     #[test]
+    fn stale_leadership_check_after_resubscribe() {
+        let mut subs = SubscriptionTracer::default();
+        let region = region(1, 1, 1);
+        subs.register_region(&region, ObserveHandle::new(), None);
+        let checked = subs.current_regions();
+        subs.deregister_region_if(&region, |_, _| true);
+        subs.register_region(&region, ObserveHandle::new(), None);
+        assert!(subs.resolve_with(TimeStamp::new(42), checked).is_empty());
+    }
+
+    #[test]
     fn test_cal_checkpoint() {
-        let subs = SubscriptionTracer(
-            Arc::new(DashMap::new()),
-            Arc::new(TxnStatusCache::new_for_test()),
-        );
+        let mut subs = SubscriptionTracer::default();
         subs.register_region(
             &region(1, 1, 1),
             ObserveHandle::new(),
@@ -711,7 +573,6 @@ mod test {
         );
         subs.get_subscription_of(3)
             .unwrap()
-            .value_mut()
             .resolver
             .phase_one_done();
         subs.register_region(
@@ -719,19 +580,17 @@ mod test {
             ObserveHandle::new(),
             Some(TimeStamp::new(92)),
         );
-        let mut region4_sub = subs.get_subscription_of(4).unwrap();
-        region4_sub.value_mut().resolver.phase_one_done();
+        let region4_sub = subs.get_subscription_of(4).unwrap();
+        region4_sub.resolver.phase_one_done();
         region4_sub
-            .value_mut()
             .resolver
             .track_lock(TimeStamp::new(128), b"Alpi".to_vec(), 0)
             .unwrap();
         subs.register_region(&region(5, 8, 1), ObserveHandle::new(), None);
         subs.deregister_region_if(&region(5, 8, 1), |_, _| true);
-        drop(region4_sub);
 
         let mut rs = subs
-            .resolve_with(TimeStamp::new(1000), vec![1, 2, 3, 4])
+            .resolve_with(TimeStamp::new(1000), subs.current_regions())
             .into_iter()
             .map(|r| (r.region, r.checkpoint, r.checkpoint_type))
             .collect::<Vec<_>>();

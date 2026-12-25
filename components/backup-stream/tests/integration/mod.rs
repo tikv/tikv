@@ -40,6 +40,7 @@ mod all {
             let round2 = suite.write_records(256, 128, 1).await;
             (round1, round2)
         });
+        suite.resolve_regions();
         suite.force_flush_files("test_with_split");
         suite.wait_for_flush();
         suite.check_for_write_records(
@@ -61,6 +62,7 @@ mod all {
             suite.must_register_task(1, "region_boundaries");
             round1
         });
+        suite.resolve_regions();
         suite.force_flush_files("region_boundaries");
         suite.wait_for_flush();
         suite.check_for_write_records(suite.flushed_files.path(), round.iter().map(Vec::as_slice));
@@ -143,6 +145,7 @@ mod all {
         suite.commit_keys(keys[1913..].to_vec(), start_ts, commit_ts);
         suite.must_register_task(1, "test_split_txn");
         suite.commit_keys(keys[..1913].to_vec(), start_ts, commit_ts);
+        suite.resolve_regions();
         suite.force_flush_files("test_split_txn");
         suite.wait_for_flush();
         let keys_encoded = keys
@@ -170,6 +173,7 @@ mod all {
         let leader = suite.cluster.leader_of_region(1).unwrap().get_store_id();
         suite.cluster.stop_node(leader);
         let round2 = run_async_test(suite.write_records(256, 128, 1));
+        suite.resolve_regions();
         suite.force_flush_files("test_leader_down");
         suite.wait_for_flush();
         suite.check_for_write_records(
@@ -190,9 +194,11 @@ mod all {
             suite.write_records(0, 128, 1).await;
             let ts = suite.just_async_commit_prewrite(256, 1);
             suite.write_records(258, 128, 1).await;
+            suite.resolve_regions();
             suite.force_flush_files_and_wait("test_async_commit").await;
             assert_eq!(suite.global_checkpoint(), 256);
             suite.just_commit_a_key(make_record_key(1, 256), TimeStamp::new(256), ts);
+            suite.resolve_regions();
             suite.force_flush_files_and_wait("test_async_commit").await;
             let cp = suite.global_checkpoint();
             assert!(cp > 256, "it is {:?}", cp);
@@ -201,11 +207,145 @@ mod all {
     }
 
     #[test]
+    fn reusing_task_name_with_earlier_start_ts() {
+        use backup_stream::metadata::{
+            keys::MetaKey,
+            store::{Keys, MetaStore},
+        };
+
+        use super::suite::make_table_key;
+
+        let mut suite = SuiteBuilder::new_named("reused_task").nodes(1).build();
+        let records = run_async_test(suite.write_records(0, 8, 1));
+        let name = "reused_task";
+        // Populate the first registration's checkpoint cache after these commits.
+        let mut late = suite.simple_task(name);
+        late.info.set_start_ts(suite.tso().into_inner());
+        run_async_test(
+            suite.get_meta_cli().insert_task_with_range(
+                &late,
+                &[(&make_table_key(1, b""), &make_table_key(2, b""))],
+            ),
+        )
+        .unwrap();
+        suite.wait_with_router(move |r| r.has_task(name));
+        suite.resolve_regions();
+        run_async_test(suite.force_flush_files_and_wait(name));
+        run_async_test(suite.meta_store.delete(Keys::Key(MetaKey::task_of(name)))).unwrap();
+        suite.wait_with_router(move |r| !r.has_task(name));
+
+        // The replacement starts at zero, within the old cache lease.
+        suite.must_register_task(1, name);
+        suite.resolve_regions();
+        run_async_test(suite.force_flush_files_and_wait(name));
+        suite.check_for_write_records(
+            suite.flushed_files.path(),
+            records.iter().map(Vec::as_slice),
+        );
+    }
+
+    #[test]
+    fn checkpoint_and_subscription_lifetime() {
+        use kvproto::logbackuppb::{
+            GetLastFlushTsOfRegionRequest, RegionIdentity, SubscribeFlushEventResponse,
+        };
+
+        fn next_event(
+            stream: &mut grpcio::ClientSStreamReceiver<SubscribeFlushEventResponse>,
+        ) -> Option<grpcio::Result<SubscribeFlushEventResponse>> {
+            run_async_test(async {
+                timeout(Duration::from_secs(10), stream.next())
+                    .await
+                    .unwrap()
+            })
+        }
+
+        let task = "checkpoint_lifetime";
+        let mut suite = SuiteBuilder::new_named(task)
+            .nodes(1)
+            .cfg(|cfg| cfg.min_ts_interval = tikv_util::config::ReadableDuration::days(1))
+            .build();
+        let mut client = None;
+        suite.for_each_log_backup_cli(|_, c| client = Some(c.clone()));
+        let client = client.unwrap();
+        let subscribe = || client.subscribe_flush_event(&Default::default()).unwrap();
+        let check_unavailable = || {
+            assert!(matches!(next_event(&mut subscribe()),
+                Some(Err(grpcio::Error::RpcFailure(status))) if status.code() == grpcio::RpcStatusCode::UNAVAILABLE
+            ));
+        };
+        check_unavailable();
+        suite.must_register_task(1, task);
+        let mut stream = subscribe();
+        let records = run_async_test(suite.write_records(0, 1, 1));
+        suite.sync();
+        // A flush before the first resolve persists Data without making up progress.
+        run_async_test(suite.force_flush_files_and_wait(task));
+        suite.check_for_write_records(
+            suite.flushed_files.path(),
+            records.iter().map(Vec::as_slice),
+        );
+        assert_eq!(suite.global_checkpoint(), 0);
+
+        let region = suite.cluster.get_region(&make_record_key(1, 0));
+        let mut id = RegionIdentity::new();
+        id.set_id(region.id);
+        id.set_epoch_version(region.get_region_epoch().version);
+        let mut req = GetLastFlushTsOfRegionRequest::new();
+        req.set_regions(vec![id].into());
+        let query = || {
+            let mut checkpoint = None;
+            suite.for_each_log_backup_cli(|_, client| {
+                let response = client.get_last_flush_ts_of_region(&req).unwrap();
+                assert_eq!(response.checkpoints.len(), 1);
+                let cp = &response.checkpoints[0];
+                if !cp.has_err() {
+                    checkpoint = Some(cp.checkpoint);
+                }
+            });
+            checkpoint
+        };
+        suite.resolve_regions();
+        run_async_test(suite.force_flush_files_and_wait(task));
+        let first = next_event(&mut stream).unwrap().unwrap().events[0].checkpoint;
+        assert!(first > 0);
+        assert_eq!(query(), Some(first));
+        let cli = suite.get_meta_cli();
+        run_async_test(cli.pause(task)).unwrap();
+        suite.wait_with_router(move |r| !r.has_task(task));
+        assert_eq!(query(), None);
+        assert!(matches!(next_event(&mut stream), None | Some(Err(_))));
+        check_unavailable();
+        run_async_test(cli.resume(task)).unwrap();
+        suite.wait_with_router(move |r| r.has_task(task));
+        assert_eq!(query(), None);
+
+        suite.resolve_regions();
+        // Replacing the collector keeps the store's flush timestamp sequence.
+        suite.cluster.pd_client.trigger_tso_failure();
+        run_async_test(suite.force_flush_files_and_wait(task));
+        // A new subscription receives the new Collector's snapshot, even
+        // without a subsequent flush.
+        let mut resumed = subscribe();
+        let second = next_event(&mut resumed).unwrap().unwrap().events[0].checkpoint;
+        assert!(second > first);
+        assert_eq!(query(), Some(second));
+        let paths = collect_meta_filenames(suite.flushed_files.path());
+        let timestamps: Vec<_> = paths
+            .iter()
+            .map(|s| utils::parse_backupmeta_filename(s).unwrap().flush_ts)
+            .collect();
+        assert_eq!(timestamps.len(), 3);
+        assert_eq!(timestamps[1] + 1, timestamps[2]);
+    }
+
+    #[test]
     fn region_checkpoint_info() {
         let mut suite = SuiteBuilder::new_named("checkpoint_info").nodes(1).build();
         suite.must_register_task(1, "checkpoint_info");
         suite.must_split(&make_split_key_at_record(1, 42));
         run_async_test(suite.write_records(0, 128, 1));
+        suite.resolve_regions();
         suite.force_flush_files("checkpoint_info");
         suite.wait_for_flush();
         std::thread::sleep(Duration::from_secs(1));
@@ -238,26 +378,16 @@ mod all {
         let suite = SuiteBuilder::new_named("upload_checkpoint_exits_in_time")
             .nodes(1)
             .build();
+        suite.must_register_task(1, "greenwoods");
         std::env::set_var("LOG_BACKUP_UGC_SLEEP_AND_RETURN", "meow");
-        let (_, victim) = suite.endpoints.iter().next().unwrap();
-        let sched = victim.scheduler();
-        sched
-            .schedule(Task::UpdateGlobalCheckpoint("greenwoods".to_owned()))
-            .unwrap();
+        assert!(suite.wait_with_timeout(
+            |ep| ep.task_observer.has_checkpoint_upload(),
+            Duration::from_secs(10),
+        ));
+        // The fixture delays the upload by 100s. Queries must still complete.
         let start = Instant::now();
-        let (tx, rx) = std::sync::mpsc::channel();
-        suite.wait_with(move |ep| {
-            tx.send((Instant::now(), ep.abort_last_storage_save.is_some()))
-                .unwrap();
-            true
-        });
-        let (end, has_abort) = rx.recv().unwrap();
-        assert!(
-            end - start < Duration::from_secs(2),
-            "take = {:?}",
-            end - start
-        );
-        assert!(has_abort);
+        let _ = suite.global_checkpoint();
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     /// This test case tests whether we correctly handle the pessimistic locks.
@@ -278,6 +408,7 @@ mod all {
             make_record_key(1, 43),
         );
         let expected_tso = suite.tso().into_inner();
+        suite.resolve_regions();
         suite.force_flush_files("pessimistic_lock");
         suite.wait_for_flush();
         std::thread::sleep(Duration::from_secs(1));
@@ -323,7 +454,6 @@ mod all {
     #[test]
     fn subscribe_flushing() {
         let mut suite = SuiteBuilder::new_named("sub_flush").build();
-        let stream = suite.flush_stream(true);
         for i in 1..10 {
             let split_key = make_split_key_at_record(1, i * 20);
             suite.must_split(&split_key);
@@ -332,8 +462,10 @@ mod all {
 
         let round1 = run_async_test(suite.write_records(0, 128, 1));
         suite.must_register_task(1, "sub_flush");
+        let stream = suite.flush_stream(true);
         let round2 = run_async_test(suite.write_records(256, 128, 1));
         suite.sync();
+        suite.resolve_regions();
         suite.force_flush_files("sub_flush");
 
         let mut items = run_async_test(async {
@@ -392,6 +524,7 @@ mod all {
             round1.iter().map(|x| x.as_slice()),
         );
         assert!(suite.global_checkpoint() > 256);
+        suite.resolve_regions();
         run_async_test(suite.force_flush_files_and_wait("r"));
         assert!(suite.global_checkpoint() > 512);
         suite.check_for_write_records(
@@ -405,8 +538,8 @@ mod all {
         let mut suite = SuiteBuilder::new_named("network_partition")
             .nodes(3)
             .build();
-        let stream = suite.flush_stream(true);
         suite.must_register_task(1, "network_partition");
+        let stream = suite.flush_stream(true);
         let leader = suite.cluster.leader_of_region(1).unwrap();
         let round1 = run_async_test(suite.write_records(0, 64, 1));
 
@@ -427,6 +560,7 @@ mod all {
             ts,
         );
         suite.sync();
+        suite.resolve_regions();
         suite.force_flush_files("network_partition");
         suite.wait_for_flush();
 
@@ -451,11 +585,12 @@ mod all {
         let mut basic_config = BackupStreamConfig::default();
         basic_config.initial_scan_concurrency = 4;
         suite.run(|| Task::ChangeConfig(basic_config.clone()));
-        suite.sync();
-        suite.wait_with(|e| {
-            assert_eq!(e.initial_scan_semaphore.available_permits(), 4,);
-            true
-        });
+        // Shrinking runs on the runtime and can finish after Endpoint has
+        // processed its next message.
+        assert!(suite.wait_with_timeout(
+            |e| e.initial_scan_semaphore.available_permits() == 4,
+            Duration::from_secs(10),
+        ));
 
         basic_config.initial_scan_concurrency = 16;
         suite.run(|| Task::ChangeConfig(basic_config.clone()));
@@ -466,11 +601,41 @@ mod all {
     }
 
     #[test]
+    fn flush_on_size_after_config_change() {
+        let task = "flush_on_size";
+        let mut suite = SuiteBuilder::new_named(task).nodes(1).build();
+        suite.must_register_task(1, task);
+        suite.run(|| {
+            Task::ChangeConfig(BackupStreamConfig {
+                file_size_limit: tikv_util::config::ReadableSize(1),
+                max_flush_interval: tikv_util::config::ReadableDuration::days(1),
+                ..Default::default()
+            })
+        });
+        // A short value is entirely in the commit, so one Data triggers the flush.
+        let records = run_async_test(suite.write_records(0, 1, 1));
+        let path = suite.flushed_files.path().to_owned();
+        assert!(suite.wait_with_timeout(
+            move |_| !collect_meta_filenames(&path).is_empty(),
+            Duration::from_secs(10),
+        ));
+        suite.wait_for_flush();
+        suite.check_for_write_records(
+            suite.flushed_files.path(),
+            records.iter().map(Vec::as_slice),
+        );
+    }
+
+    #[test]
     fn force_flush() {
-        let mut suite = SuiteBuilder::new_named("force_flush").nodes(1).build();
+        let mut suite = SuiteBuilder::new_named("force_flush")
+            .nodes(1)
+            .cfg(|c| c.min_ts_interval = tikv_util::config::ReadableDuration::days(1))
+            .build();
         suite.must_register_task(1, "force_flush");
         let recs = run_async_test(suite.write_records(0, 128, 1));
         let mut strm = suite.flush_stream(true);
+        suite.resolve_regions();
         let tso = suite.tso();
 
         suite.for_each_log_backup_cli(|_id, c| {
@@ -485,7 +650,7 @@ mod all {
         };
         assert_eq!(resp.events.len(), 1, "{:?}", resp.events);
         assert!(
-            resp.events[0].checkpoint > tso.into_inner(),
+            resp.events[0].checkpoint > 0 && resp.events[0].checkpoint < tso.into_inner(),
             "{:?}, {}",
             resp.events[0],
             tso
@@ -504,6 +669,7 @@ mod all {
     #[test]
     fn monotonic_flush_ts_across_pd_failure() {
         let mut suite = SuiteBuilder::new_named("monotonic_flush_ts")
+            .cfg(|c| c.min_ts_interval = tikv_util::config::ReadableDuration::days(1))
             .nodes(1)
             .build();
         suite.must_register_task(1, "monotonic_flush_ts");
@@ -511,6 +677,7 @@ mod all {
 
         // Round 1: force the flush w/o any PD TSO allocation to fail.
         let round1 = run_async_test(suite.write_records(0, 8, 1));
+        suite.sync();
         for _ in 0..3 {
             suite.cluster.pd_client.trigger_tso_failure();
             suite.for_each_log_backup_cli(|_id, c| {
@@ -535,6 +702,7 @@ mod all {
 
         // Round 2: flush succeeds when PD TSO allocation succeeds.
         let round2 = run_async_test(suite.write_records(64, 8, 1));
+        suite.sync();
         suite.for_each_log_backup_cli(|_id, c| {
             let res = c.flush_now(Default::default()).unwrap();
             assert_eq!(res.results.len(), 1, "{:?}", res.results);
@@ -550,6 +718,7 @@ mod all {
 
         // Round 3: flush still succeeds even if PD TSO allocation fails again.
         let round3 = run_async_test(suite.write_records(128, 8, 1));
+        suite.sync();
         suite.cluster.pd_client.trigger_tso_failure();
         suite.for_each_log_backup_cli(|_id, c| {
             let res = c.flush_now(Default::default()).unwrap();
@@ -590,6 +759,8 @@ mod all {
     #[test]
     fn flush_status_is_cleared_when_tso_allocation_fails() {
         let mut suite = SuiteBuilder::new_named("flush_status_tso_failure")
+            // Keep periodic resolves from consuming the one-shot failure.
+            .cfg(|cfg| cfg.min_ts_interval = tikv_util::config::ReadableDuration::minutes(5))
             .nodes(1)
             .build();
         suite.must_register_task(1, "flush_status_tso_failure");
@@ -597,24 +768,24 @@ mod all {
         let records = run_async_test(suite.write_records(0, 8, 1));
         let meta_names_before = collect_meta_filenames(suite.flushed_files.path());
 
-        let pd_client = suite.cluster.pd_client.clone();
-        suite.wait_with(move |ep| {
-            let task = ep
-                .range_router
-                .get_task_handler("flush_status_tso_failure")
-                .unwrap();
-            task.try_start_flush().unwrap();
-            // A periodic resolve could consume the one-shot failure if it
-            // were armed before this endpoint callback.
-            pd_client.trigger_tso_failure();
-            ep.run_task(Task::Flush(task.instance_id()));
-            true
+        suite.cluster.pd_client.trigger_tso_failure();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        suite.run(|| Task::ForceFlush(TaskSelector::All, tx.clone()));
+        drop(tx);
+        let result = run_async_test(async {
+            timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
         });
-
-        suite.wait_with_router(|router| {
-            let task = router.get_task_handler("flush_status_tso_failure").unwrap();
-            !task.is_flushing()
-        });
+        assert!(
+            result
+                .error
+                .unwrap()
+                .to_string()
+                .contains("failed to get TSO")
+        );
+        suite.wait_for_flush();
 
         let meta_names_after_failed_flush = collect_meta_filenames(suite.flushed_files.path());
         assert_eq!(
