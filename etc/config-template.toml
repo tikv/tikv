@@ -1061,6 +1061,16 @@
 
 ## Options for "Default" Column Family for `Titan`.
 [rocksdb.defaultcf.titan]
+## Record known raw blob sizes in SSTs for Region size estimates. Requires restart.
+## Older RocksDB builds with assertions enabled can abort on SST checksum verification.
+# enable-blob-raw-size = true
+
+## Allow extra blob reads for missing sizes during manual repair and startup
+## recovery. Only takes effect when enable-blob-raw-size is true. Can be
+## changed online. Recovery uses the value at startup.
+## To repair a Region, use tikv-ctl compact -r <region-id> --bottommost=force.
+# enable-blob-raw-size-backfill = true
+
 ## The smallest value to store in blob files. Value smaller than
 ## this threshold will be inlined in base DB.
 ## The default value is 32KB since v7.6.0. But it won't affect deployments existed
