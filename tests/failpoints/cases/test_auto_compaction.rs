@@ -9,11 +9,12 @@ use std::{
     time::Duration,
 };
 
-use engine_traits::{CF_DEFAULT, CF_WRITE, MiscExt};
+use engine_traits::{CF_DEFAULT, CF_WRITE, MiscExt, SyncMutable};
 use kvproto::kvrpcpb::*;
 use raftstore::store::Callback;
 use test_raftstore::*;
 use tikv_util::config::{ReadableDuration, ReadableSize};
+use txn_types::Key;
 
 // Failpoints and FIRST_COMPACTION_CANDIDATE_REGION are process-global. Keep the
 // tests in this file from changing them concurrently.
@@ -538,6 +539,125 @@ fn test_large_value_region_is_prioritized_by_reclaimable_bytes() {
 }
 
 #[test]
+fn test_small_region_does_not_inherit_whole_sst_score() {
+    check_small_region_does_not_outrank_reclaimable_bytes(false);
+}
+
+// A tombstone-only SST makes the small Region's bytes unmeasurable, so its
+// score falls back to the SST-wide version count, which is far larger than the
+// other Region's byte score.
+#[test]
+fn test_version_count_score_does_not_outrank_reclaimable_bytes() {
+    check_small_region_does_not_outrank_reclaimable_bytes(true);
+}
+
+fn check_small_region_does_not_outrank_reclaimable_bytes(tombstone_only_sst: bool) {
+    use tikv::server::gc_worker::FIRST_COMPACTION_CANDIDATE_REGION;
+
+    let _guard = lock_auto_compaction_test();
+
+    let fp_compaction_start = "gc_worker_auto_compaction_start";
+    fail::cfg(fp_compaction_start, "pause").unwrap();
+    FIRST_COMPACTION_CANDIDATE_REGION.store(0, Ordering::SeqCst);
+
+    let (mut cluster, client, _ctx) = must_new_cluster_with_cfg_and_kv_client_mul(1, |cluster| {
+        cluster.cfg.rocksdb.writecf.disable_auto_compactions = true;
+        cluster.cfg.rocksdb.defaultcf.disable_auto_compactions = true;
+        cluster.cfg.gc.auto_compaction.check_interval = ReadableDuration::secs(30);
+    });
+    cluster.pd_client.disable_default_operator();
+    cluster.pd_client.set_gc_safe_point(100);
+
+    let region = cluster.get_region(b"m");
+    cluster.must_split(&region, b"m");
+    let reclaimable_region = cluster.get_region(b"k10");
+    let garbage_region = cluster.get_region(b"m0000");
+
+    let make_ctx = |region: &kvproto::metapb::Region| {
+        let mut ctx = Context::new();
+        ctx.set_region_id(region.get_id());
+        ctx.set_region_epoch(region.get_region_epoch().clone());
+        ctx.set_peer(region.get_peers()[0].clone());
+        ctx
+    };
+    let put = |ctx: &Context, keys: &[Vec<u8>], value: &[u8], commit_ts: u64| {
+        let start_ts = commit_ts - 3;
+        let mutations = keys
+            .iter()
+            .map(|key| new_mutation(Op::Put, key, value))
+            .collect();
+        must_kv_prewrite(&client, ctx.clone(), mutations, keys[0].clone(), start_ts);
+        must_kv_commit(
+            &client,
+            ctx.clone(),
+            keys.to_vec(),
+            start_ts,
+            commit_ts,
+            commit_ts,
+        );
+    };
+
+    // Two stale 1 MiB values: about 2 MiB reclaimable in its own SST.
+    let reclaimable_ctx = make_ctx(&reclaimable_region);
+    for key in [b"k10".to_vec(), b"k20".to_vec()] {
+        for commit_ts in [10, 30] {
+            put(
+                &reclaimable_ctx,
+                std::slice::from_ref(&key),
+                &vec![b'x'; 1024 * 1024],
+                commit_ts,
+            );
+        }
+    }
+    for cf in [CF_WRITE, CF_DEFAULT] {
+        cluster.engines[&1].kv.flush_cf(cf, true).unwrap();
+    }
+
+    // Many small stale versions in a second SST, which holds 4000 discardable
+    // versions in total.
+    let garbage_ctx = make_ctx(&garbage_region);
+    let garbage_keys: Vec<Vec<u8>> = (0..2000)
+        .map(|i| format!("m{:04}", i).into_bytes())
+        .collect();
+    for commit_ts in [10, 20, 30] {
+        put(&garbage_ctx, &garbage_keys, b"small", commit_ts);
+    }
+    cluster.engines[&1].kv.flush_cf(CF_WRITE, true).unwrap();
+
+    // Carve a one-key Region out of the middle of that SST. It contains no
+    // range-properties sample, so it has no measurable bytes, but the SST-wide
+    // counters still describe all 4000 discardable versions.
+    let garbage_region = cluster.get_region(b"m1000");
+    cluster.must_split(&garbage_region, b"m1000");
+    let garbage_region = cluster.get_region(b"m1000");
+    cluster.must_split(&garbage_region, b"m1001");
+    let tiny_region = cluster.get_region(b"m1000");
+    assert_eq!(tiny_region.get_start_key(), b"m1000");
+    assert_eq!(tiny_region.get_end_key(), b"m1001");
+
+    if tombstone_only_sst {
+        let key = Key::from_raw(b"m1000").append_ts(5_u64.into());
+        let kv = &cluster.engines[&1].kv;
+        kv.delete_cf(CF_WRITE, &keys::data_key(key.as_encoded()))
+            .unwrap();
+        kv.flush_cf(CF_WRITE, true).unwrap();
+    }
+
+    fail::remove(fp_compaction_start);
+
+    let mut timeout = 100;
+    while FIRST_COMPACTION_CANDIDATE_REGION.load(Ordering::SeqCst) == 0 && timeout > 0 {
+        thread::sleep(Duration::from_millis(100));
+        timeout -= 1;
+    }
+    assert_eq!(
+        FIRST_COMPACTION_CANDIDATE_REGION.load(Ordering::SeqCst),
+        reclaimable_region.get_id(),
+        "a small Region inside a large SST must not outrank a Region with reclaimable bytes"
+    );
+}
+
+#[test]
 fn test_mvcc_aware_compaction_prioritization() {
     use tikv::{
         server::gc_worker::FIRST_COMPACTION_CANDIDATE_REGION,
@@ -974,5 +1094,65 @@ fn test_auto_compaction_refreshes_size_of_region_merged_after_collection() {
     assert!(
         size >= refreshed_size,
         "auto-compaction should recheck the size of the merged Region, got {size}"
+    );
+}
+
+// The estimate counts a row's older version as discardable once it is below the
+// GC safe point, but compaction has to keep it while it is the newest version
+// below the safe point. Such a Region scores the same after every compaction,
+// and without the back-off it would be compacted again in every round.
+#[test]
+fn test_region_without_compaction_progress_is_backed_off() {
+    let _guard = lock_auto_compaction_test();
+
+    let fp_compaction_start = "gc_worker_auto_compaction_start";
+    fail::cfg(fp_compaction_start, "pause").unwrap();
+
+    let (cluster, client, ctx) = must_new_cluster_with_cfg_and_kv_client_mul(1, |cluster| {
+        cluster.cfg.rocksdb.writecf.disable_auto_compactions = true;
+        cluster.cfg.rocksdb.defaultcf.disable_auto_compactions = true;
+        cluster.cfg.gc.auto_compaction.check_interval = ReadableDuration::secs(1);
+    });
+    cluster.pd_client.disable_default_operator();
+    cluster.pd_client.set_gc_safe_point(100);
+
+    // Each key has one version below the safe point and one above it.
+    for i in 0..16 {
+        let key = format!("k{:02}", i).into_bytes();
+        for commit_ts in [10, 200] {
+            let start_ts = commit_ts - 3;
+            let mutations = vec![new_mutation(Op::Put, &key, b"value")];
+            must_kv_prewrite(&client, ctx.clone(), mutations, key.clone(), start_ts);
+            must_kv_commit(
+                &client,
+                ctx.clone(),
+                vec![key.clone()],
+                start_ts,
+                commit_ts,
+                commit_ts,
+            );
+        }
+    }
+    cluster.engines[&1].kv.flush_cf(CF_WRITE, true).unwrap();
+
+    // The failpoint fires once in every round that has a candidate to compact.
+    let fp_first_candidate = "gc_worker_auto_compaction_first_candidate";
+    let rounds_with_candidate = Arc::new(AtomicUsize::new(0));
+    let rounds_with_candidate_clone = rounds_with_candidate.clone();
+    fail::cfg_callback(fp_first_candidate, move || {
+        rounds_with_candidate_clone.fetch_add(1, Ordering::SeqCst);
+    })
+    .unwrap();
+    fail::remove(fp_compaction_start);
+
+    // Eight one-second rounds. The Region is compacted in the first one, then
+    // after waits of one, two and four rounds.
+    thread::sleep(Duration::from_secs(8));
+    fail::remove(fp_first_candidate);
+    let rounds_with_candidate = rounds_with_candidate.load(Ordering::SeqCst);
+    assert!(
+        (2..=4).contains(&rounds_with_candidate),
+        "a Region that makes no progress should be retried with a growing delay, got \
+         {rounds_with_candidate} compactions in 8 rounds"
     );
 }
