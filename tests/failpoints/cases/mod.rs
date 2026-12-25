@@ -33,6 +33,8 @@ mod test_rawkv;
 mod test_read_execution_tracker;
 mod test_replica_read;
 mod test_replica_stale_read;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod test_resource_metering;
 mod test_server;
 mod test_snap;
 mod test_split_region;
