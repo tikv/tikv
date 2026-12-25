@@ -376,6 +376,7 @@ impl MvccInfoObserver for MvccChecksum {
     fn emit(&mut self) -> Self::Target {
         self.current_item.clear();
         self.committed_txns.clear();
+        self.committed_txns_sorted = false;
     }
 
     fn on_write(&mut self, key: &[u8], value: &[u8]) -> Result<bool> {
@@ -420,8 +421,13 @@ impl MvccInfoObserver for MvccChecksum {
 
     fn on_default(&mut self, key: &[u8], value: &[u8]) -> Result<bool> {
         let (prefix, start_ts) = box_try!(Key::split_on_ts_for(key));
-        if prefix != AsRef::<[u8]>::as_ref(&self.current_item) {
-            return Ok(false);
+        let start_ts = start_ts.into_inner();
+        match prefix.cmp(&self.current_item) {
+            // GC may remove a write before its default value. Advance past
+            // stale orphans so they don't block later keys.
+            Ordering::Less => return Ok(start_ts <= self.safe_point),
+            Ordering::Greater => return Ok(false),
+            Ordering::Equal => {}
         }
 
         if !self.committed_txns_sorted {
@@ -429,7 +435,6 @@ impl MvccInfoObserver for MvccChecksum {
             self.committed_txns_sorted = true;
         }
 
-        let start_ts = start_ts.into_inner();
         if start_ts > self.safe_point && self.committed_txns.binary_search(&start_ts).is_ok() {
             self.digest.update(key);
             self.digest.update(value);
@@ -493,6 +498,70 @@ mod tests {
         }
         assert_eq!(checksums[0], checksums[1]);
         assert_ne!(checksums[0], checksums[2]);
+    }
+
+    fn check_mvcc_checksum_with_stale_key(orphan: bool) {
+        use engine_traits::SyncMutable;
+
+        use crate::storage::mvcc::Write;
+
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let db = engine.get_rocksdb();
+        let key = |prefix: &[u8], ts: u64| {
+            let encoded = Key::from_raw(prefix).append_ts(ts.into());
+            keys::data_key(encoded.as_encoded())
+        };
+        let put_write = |prefix: &[u8], start_ts: u64| {
+            let write = Write::new(WriteType::Put, start_ts.into(), None);
+            db.put_cf(
+                CF_WRITE,
+                &key(prefix, start_ts + 1),
+                &write.as_ref().to_bytes(),
+            )
+            .unwrap();
+        };
+        let checksum = || {
+            let mut scanner = MvccInfoScanner::new(
+                |cf, opts| db.iterator_opt(cf, opts).map_err(|e| box_err!(e)),
+                None,
+                None,
+                MvccChecksum::new(10),
+            )
+            .unwrap();
+            while scanner.next_item().unwrap().is_some() {}
+            scanner.observer.digest.finalize()
+        };
+
+        // Writes arrive in descending commit order.
+        for ts in [20, 30, 40] {
+            put_write(b"b", ts);
+            db.put(&key(b"b", ts), b"value").unwrap();
+        }
+        let compacted = checksum();
+
+        // Another replica still has the old value, possibly without its write.
+        db.put(&key(b"a", 5), b"old").unwrap();
+        if !orphan {
+            put_write(b"a", 5);
+        }
+        assert_eq!(checksum(), compacted);
+
+        // Each live version must still contribute to the checksum.
+        for ts in [20, 30, 40] {
+            db.put(&key(b"b", ts), b"changed").unwrap();
+            assert_ne!(checksum(), compacted);
+            db.put(&key(b"b", ts), b"value").unwrap();
+        }
+    }
+
+    #[test]
+    fn test_mvcc_checksum_resorts_txns_for_each_key() {
+        check_mvcc_checksum_with_stale_key(false);
+    }
+
+    #[test]
+    fn test_mvcc_checksum_skips_stale_orphan_default() {
+        check_mvcc_checksum_with_stale_key(true);
     }
 
     #[test]
