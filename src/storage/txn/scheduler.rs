@@ -40,6 +40,7 @@ use crossbeam::utils::CachePadded;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use futures::{FutureExt as _, StreamExt, compat::Future01CompatExt};
 use kvproto::{
+    deadlock::RequestedLockMode,
     kvrpcpb::{self, CommandPri, Context, DiskFullOpt},
     pdpb::QueryKind,
 };
@@ -75,7 +76,9 @@ use crate::{
         lock_manager::{
             self, DiagnosticContext, LockManager, LockWaitToken,
             lock_wait_context::{LockWaitContext, PessimisticLockKeyCallback},
-            lock_waiting_queue::{DelayedNotifyAllFuture, LockWaitEntry, LockWaitQueues},
+            lock_waiting_queue::{
+                DelayedNotifyAllFuture, LockWaitEntry, LockWaitQueues, SharedWaitWakeupKind,
+            },
         },
         metrics::*,
         mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, LockWaitUpdate, ReleasedLock},
@@ -1052,7 +1055,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             let queues = &self.inner.lock_wait_queues;
             let has_upgrade_state = queues.has_upgrade_state();
             if !released_lock_keys.is_empty() {
-                queues.clear_upgrade_state_for_released_keys(&released_lock_keys);
+                queues.clear_admission_state_for_released_keys(&released_lock_keys);
             }
             if !deferred_releases.is_empty() {
                 tctx.woken_up_resumable_lock_requests
@@ -1151,7 +1154,9 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         lock_info: WriteResultLockInfo,
         tracker: TrackerToken,
     ) {
-        let upgrader_blocked_key = lock_info.blocked_by_upgrader.then(|| lock_info.key.clone());
+        let admission_blocked_key = lock_info
+            .blocked_by_admission_gate
+            .then(|| lock_info.key.clone());
         let key = lock_info.key.clone();
         let lock_digest = lock_info.lock_digest;
         let start_ts = lock_info.parameters.start_ts;
@@ -1159,7 +1164,15 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         let wait_timeout = lock_info.parameters.wait_timeout;
         let allow_lock_with_conflict = lock_info.parameters.allow_lock_with_conflict;
 
+        let requested_lock_mode = if lock_info.parameters.is_shared_lock_upgrade {
+            RequestedLockMode::Upgrade
+        } else if lock_info.is_shared_lock_request {
+            RequestedLockMode::Shared
+        } else {
+            RequestedLockMode::Exclusive
+        };
         let diag_ctx = DiagnosticContext {
+            requested_lock_mode,
             key: lock_info.key.to_raw().unwrap(),
             resource_group_tag: ctx.get_resource_group_tag().into(),
             tracker,
@@ -1169,6 +1182,17 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         let (lock_req_ctx, lock_wait_entry, lock_info_pb) =
             self.make_lock_waiting(cid, wait_token, lock_info);
 
+        // The last writer may have timed out during quota delay. An open
+        // gate cannot close while we hold the key latch.
+        let queues = &self.inner.lock_wait_queues;
+        if admission_blocked_key.is_some() && !queues.blocks_shared_admission(&key) {
+            LockWaitQueues::<L>::finish_shared_wait(
+                lock_wait_entry,
+                SharedWaitWakeupKind::RetryBeforeEnqueue,
+            );
+            return;
+        }
+
         // The entry must be pushed to the lock waiting queue before sending to
         // `lock_mgr`. When the request is canceled in anywhere outside the lock
         // waiting queue (including `lock_mgr`), it first tries to remove the
@@ -1177,11 +1201,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         // therefore will woken up, thus the canceling operation will be
         // skipped. So pushing the entry to the queue must be done before any
         // possible cancellation.
-        if !self
-            .inner
-            .lock_wait_queues
-            .push_lock_wait(lock_wait_entry, lock_info_pb.clone())
-        {
+        if !queues.push_lock_wait(lock_wait_entry, lock_info_pb.clone()) {
             return;
         }
 
@@ -1203,10 +1223,8 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             lock_req_ctx.get_callback_for_cancellation(),
             diag_ctx,
         );
-        if let Some(key) = upgrader_blocked_key {
-            self.inner
-                .lock_wait_queues
-                .register_upgrader_blocked_reader(&key, wait_token);
+        if let Some(key) = admission_blocked_key {
+            queues.register_admission_blocked_reader(&key, wait_token);
         }
     }
 
@@ -1667,14 +1685,14 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         // release the remaining waiters. Synthetic releases stay on the fast path.
         let queues = &txn_scheduler.inner.lock_wait_queues;
         let mut deleted = HashMap::default();
-        if queues.has_upgrade_state() {
+        if queues.has_admission_state() {
             for modify in &to_be_write.modifies {
                 let Modify::Delete(CF_LOCK, key) = modify else {
                     continue;
                 };
-                if queues.has_upgrade_state_for_key(key) {
+                if queues.needs_admission_cleanup(key) {
                     // Without a normal release (e.g. flashback), clearing the
-                    // upgrade state must also wake blocked readers.
+                    // admission state must also wake blocked readers.
                     deleted.insert(key.clone(), true);
                 }
             }
@@ -3052,6 +3070,56 @@ mod tests {
             scheduler.pessimistic_lock_mode(),
             PessimisticLockMode::Pipelined
         );
+    }
+
+    #[test]
+    fn test_admission_open_before_wait_for() {
+        use crate::storage::{
+            lock_manager::lock_waiting_queue::tests::expect_write_conflict,
+            test_util::new_acquire_pessimistic_lock_command_with_pk_with_shared,
+            types::PessimisticLockParameters,
+        };
+
+        let (scheduler, _engine) = new_test_scheduler();
+        let inner = &scheduler.inner;
+        let key = Key::from_raw(b"k");
+        let cmd = new_acquire_pessimistic_lock_command_with_pk_with_shared(
+            vec![(key.clone(), false, true)],
+            None,
+            30,
+            30,
+            false,
+            false,
+        );
+        let cid = inner.gen_id();
+        let task = Task::allocate(cid, cmd.cmd, inner.memory_quota.clone()).unwrap();
+        let (cb, result) = paired_future_callback();
+        let cb = SchedulerTaskCallback::NormalRequestCallback(StorageCallback::PessimisticLock(cb));
+        inner
+            .get_task_slot(cid)
+            .insert(cid, inner.new_task_context(task, cb, None));
+
+        // The reader observed a queued writer, but it left before scheduling.
+        let mut info = kvrpcpb::LockInfo::default();
+        info.set_lock_type(kvrpcpb::Op::SharedLock);
+        info.mut_shared_lock_infos()
+            .push(inner.lock_wait_queues.make_lock_info_pb(b"k", 10));
+        let params = PessimisticLockParameters {
+            start_ts: 30.into(),
+            wait_timeout: Some(WaitTimeout::Default),
+            ..Default::default()
+        };
+        let mut wait = WriteResultLockInfo::new(info, params, key, false, true);
+        wait.blocked_by_admission_gate = true;
+        scheduler.on_wait_for_lock(&Context::default(), cid, wait, TrackerToken::default());
+        assert!(inner.lock_mgr.get_all_tokens().is_empty());
+        assert_eq!(
+            inner.lock_mgr.remove_lock_wait_calls.load(Ordering::SeqCst),
+            0
+        );
+        assert!(inner.lock_wait_queues.is_empty());
+        expect_write_conflict(&block_on(result).unwrap().unwrap_err(), 0, 0);
+        inner.dequeue_task_context(cid);
     }
 
     #[test]

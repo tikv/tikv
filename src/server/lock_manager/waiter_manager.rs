@@ -421,6 +421,7 @@ impl WaitTable {
                         let mut entry = WaitForEntry::default();
                         entry.set_txn(waiter.start_ts.into_inner());
                         entry.set_wait_for_txn(blocker.into_inner());
+                        entry.set_requested_lock_mode(waiter.diag_ctx.requested_lock_mode);
                         entry.set_key_hash(waiter.wait_info.lock_digest.hash);
                         entry.set_key(waiter.wait_info.key.to_raw().unwrap());
                         entry.set_resource_group_tag(waiter.diag_ctx.resource_group_tag.clone());
