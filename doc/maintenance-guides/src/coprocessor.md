@@ -102,9 +102,24 @@ collection and finalization are in `src/coprocessor/batch.rs`.
   `src/coprocessor/endpoint.rs::Endpoint::new`, and
   `src/server/service/kv.rs` as the RPC entry path.
 - On the Yatp path, unary and streaming heavy tasks are admitted through
-  semaphores created in `Endpoint::new`: a shared semaphore for ordinary
-  coprocessor work and a dedicated semaphore for Analyze requests that are
-  intentionally throttled by the background quota limiter.
+  `RequestSemaphore` instances created in `Endpoint::new`: a shared limiter for
+  ordinary coprocessor work and a dedicated limiter for Analyze requests that
+  are intentionally throttled by the background quota limiter.
+- Each `RequestSemaphore` pairs the heavy-task `Semaphore` with a bounded
+  fast-path budget (`<= max_concurrency`). For unary requests when
+  `max_concurrency > 0`, `handle_unary_request_impl` tries to reserve a
+  fast-path slot (succeeding only when permits are available and the fast-path
+  budget is not full) before taking a snapshot; under congestion, the request
+  waits for a semaphore permit via `acquire_permit_with_deadline` *before*
+  calling `get_snapshot_with_timeout`, so queued waiters do not pin RocksDB
+  snapshots. When `max_concurrency == 0`, pre-admission is skipped so light
+  requests keep the legacy ability to complete without a permit.
+- Pre-snapshot semaphore wait time is recorded in `Tracker` under suspend wait
+  (`on_pre_snapshot_suspend_finished`) rather than snapshot retrieval wait.
+- Inside `handle_unary_request_impl`, per-poll `check_deadline` stays inside
+  `track(...)`, while an outer timer (`async_timeout`) wraps `limit_concurrency`
+  so requests parked on the semaphore wake up and drop their snapshots promptly
+  when the deadline expires.
 - The shared semaphore is controlled by
   `server.end-point-max-concurrency`. The dedicated background-limited
   semaphore is enabled only when
@@ -269,7 +284,9 @@ collection and finalization are in `src/coprocessor/batch.rs`.
   distinguish ordinary Cop request pressure from Analyze background-limited
   throttling. Dashboard queries should preserve this label when diagnosing an
   individual lane and aggregate it only when displaying total semaphore
-  pressure.
+  pressure. `tikv_coprocessor_waiting_for_semaphore` is managed by an RAII
+  `WaitingGuard` so cancelled or timed-out semaphore waiters always decrement
+  the gauge.
 - `tracker.rs` is the best place to understand slow logs, exec details, request
   lifetime accounting, and the distinction between schedule wait, snapshot
   wait, suspend time, and processing time.
