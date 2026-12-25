@@ -1,12 +1,19 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
-use std::{env, io, num::NonZero, str::FromStr, sync::Arc};
+use std::{env, io, num::NonZero, path::PathBuf, str::FromStr, sync::Arc};
 
 use async_trait::async_trait;
 use azure_core::{
     credentials::{Secret, TokenCredential},
-    http::{ClientOptions, Transport},
+    error::ErrorKind,
+    http::{
+        ClientMethodOptions, ClientOptions, Context, Request, Transport,
+        policies::{Policy, PolicyResult},
+    },
 };
-use azure_identity::ClientSecretCredential;
+use azure_identity::{
+    ClientAssertion, ClientAssertionCredential, ClientAssertionCredentialOptions,
+    ClientSecretCredential,
+};
 use azure_storage_blob::{
     BlobContainerClient, BlobServiceClient, BlobServiceClientOptions,
     models::{
@@ -32,7 +39,8 @@ use tikv_util::{
 use tokio::time::{Duration, timeout};
 
 use crate::token_credentials::{
-    default_credentials::DefaultAzureCredential, shared_key::SharedKeyPolicy,
+    credential_error_summary, default_credentials::DefaultAzureCredential,
+    shared_key::SharedKeyPolicy,
 };
 
 const ENV_CLIENT_ID: &str = "AZURE_CLIENT_ID";
@@ -40,6 +48,8 @@ const ENV_TENANT_ID: &str = "AZURE_TENANT_ID";
 const ENV_CLIENT_SECRET: &str = "AZURE_CLIENT_SECRET";
 const ENV_ACCOUNT_NAME: &str = "AZURE_STORAGE_ACCOUNT";
 const ENV_SHARED_KEY: &str = "AZURE_STORAGE_KEY";
+const ENV_FEDERATED_TOKEN_FILE: &str = "AZURE_FEDERATED_TOKEN_FILE";
+const ENV_FEDERATED_TOKEN: &str = "AZURE_FEDERATED_TOKEN";
 
 /// CredentialInfo saves the credential variables from the environment:
 /// client_id:      $AZURE_CLIENT_ID,
@@ -200,19 +210,76 @@ impl BlobConfig for Config {
     }
 }
 
+// WorkloadIdentityCredential 1.0 reads the file at construction and caches
+// the assertion for ten minutes. Let the SDK cache access tokens, but read
+// the current projected file on each actual token exchange.
+#[derive(Debug)]
+struct FileAssertion(PathBuf);
+
+#[async_trait]
+impl ClientAssertion for FileAssertion {
+    async fn secret(&self, _: Option<ClientMethodOptions<'_>>) -> azure_core::Result<String> {
+        tokio::fs::read_to_string(&self.0)
+            .await
+            .map_err(|e| azure_core::Error::new(ErrorKind::Credential, e))
+    }
+}
+
+// azure_identity 1.0 borrows error_description as &str. An escaped string
+// fails deserialization and loses the HTTP status. Capture the final response
+// after SDK retries, leaving successful token exchanges to the SDK.
+#[derive(Debug)]
+struct TokenResponsePolicy;
+
+#[async_trait]
+impl Policy for TokenResponsePolicy {
+    #[allow(elided_lifetimes_in_paths)]
+    async fn send(
+        &self,
+        ctx: &Context,
+        request: &mut Request,
+        next: &[Arc<dyn Policy>],
+    ) -> PolicyResult {
+        let response = next[0].send(ctx, request, &next[1..]).await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        Err(ErrorKind::HttpResponse {
+            status,
+            error_code: None,
+            raw_response: Some(Box::new(response.try_into_raw_response().await?)),
+        }
+        .into_error())
+    }
+}
+
+fn blob_error_message(error: &azure_core::Error) -> String {
+    if matches!(error.kind(), ErrorKind::Credential) {
+        // The retry policy wraps credential failures in a generic error. Only
+        // surface structured causes, never the token response or file path.
+        format!(
+            "failed to obtain Azure access token: {}",
+            credential_error_summary(error)
+        )
+    } else {
+        // Debug can include transport URLs containing SAS tokens.
+        error.to_string()
+    }
+}
+
 enum RequestError {
-    InvalidInput(Box<dyn std::error::Error + Send + Sync>, String),
+    InvalidInput(azure_core::Error, String),
     TimeOut(String),
 }
 
 impl From<RequestError> for io::Error {
     fn from(err: RequestError) -> Self {
         match err {
-            RequestError::InvalidInput(e, tag) => {
-                // The SDK's Display omits the transport error source, whose
-                // Debug representation can include a URL containing a SAS token.
-                Self::new(io::ErrorKind::InvalidInput, format!("{}: {}", tag, &e))
-            }
+            RequestError::InvalidInput(e, tag) => Self::new(
+                io::ErrorKind::InvalidInput,
+                format!("{tag}: {}", blob_error_message(&e)),
+            ),
             RequestError::TimeOut(msg) => Self::new(io::ErrorKind::TimedOut, msg),
         }
     }
@@ -368,9 +435,14 @@ impl AzureStorage {
         Self::new_with_options(config, blob_client_options()?)
     }
 
-    fn new_with_options(
+    fn new_with_options(config: Config, client_options: ClientOptions) -> io::Result<AzureStorage> {
+        Self::new_with_identity_options(config, client_options, Default::default())
+    }
+
+    fn new_with_identity_options(
         config: Config,
         mut client_options: ClientOptions,
+        mut identity_options: ClientAssertionCredentialOptions,
     ) -> io::Result<AzureStorage> {
         Self::check_config(&config)?;
         let account_name = config.get_account_name()?;
@@ -382,8 +454,8 @@ impl AzureStorage {
             .unwrap_or_else(|| format!("https://{}.blob.core.windows.net", account_name));
         let mut service_url = url::Url::parse(&endpoint).map_err(io::Error::other)?;
         let credential: Option<Arc<dyn TokenCredential>>;
-        // Keep the existing precedence: SAS, explicit shared key, environment
-        // client secret, environment shared key, then the default identity chain.
+        // Explicit SAS > explicit shared key > environment client secret >
+        // workload identity > environment shared key > default identity chain.
         if let Some(sas_token) = &config.sas_token {
             service_url
                 .query_pairs_mut()
@@ -391,7 +463,7 @@ impl AzureStorage {
                     sas_token.trim_start_matches('?').as_bytes(),
                 ));
             credential = None;
-        } else if let (Some(_), Some(shared_key)) = (&config.account_name, &config.shared_key) {
+        } else if let Some(shared_key) = &config.shared_key {
             client_options.per_try_policies.push(Arc::new(
                 SharedKeyPolicy::new(account_name.clone(), shared_key.to_string())
                     .map_err(io::Error::other)?,
@@ -407,6 +479,32 @@ impl AzureStorage {
                 )
                 .map_err(io::Error::other)?,
             );
+        } else if let Some(path) = env::var_os(ENV_FEDERATED_TOKEN_FILE).filter(|p| !p.is_empty()) {
+            if env::var_os(ENV_FEDERATED_TOKEN).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cannot set both AZURE_FEDERATED_TOKEN and AZURE_FEDERATED_TOKEN_FILE",
+                ));
+            }
+            identity_options
+                .client_options
+                .per_call_policies
+                .push(Arc::new(TokenResponsePolicy));
+            // The SDK validates the tenant, client ID and HTTPS authority host.
+            let workload = ClientAssertionCredential::new(
+                env::var(ENV_TENANT_ID).unwrap_or_default(),
+                env::var(ENV_CLIENT_ID).unwrap_or_default(),
+                FileAssertion(path.into()),
+                Some(identity_options),
+            )
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid Azure workload identity configuration, check AZURE_TENANT_ID, \
+                     AZURE_CLIENT_ID and AZURE_AUTHORITY_HOST",
+                )
+            })?;
+            credential = Some(workload);
         } else if let (Some(env_account), Some(shared_key)) =
             (&config.env_account_name, &config.env_shared_key)
         {
@@ -500,7 +598,7 @@ impl AzureStorage {
             response.body.collect().await
         };
         let stream = stream::once(
-            t.map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{}", e))),
+            t.map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, blob_error_message(&e))),
         )
         .boxed()
         .into_async_read();
@@ -562,7 +660,8 @@ mod tests {
     };
 
     use azure_core::http::{
-        AsyncRawResponse, Body, HttpClient, Method, Request, Transport, headers::Headers,
+        AsyncRawResponse, Body, FixedRetryOptions, HttpClient, Method, RetryOptions,
+        headers::Headers,
     };
     use futures::AsyncReadExt;
 
@@ -1090,17 +1189,189 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_azblob_config() {
+    #[derive(Debug, Default)]
+    struct MockIdentity {
+        assertions: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl HttpClient for MockIdentity {
+        async fn execute_request(&self, request: &Request) -> azure_core::Result<AsyncRawResponse> {
+            assert_eq!(request.method(), Method::Post);
+            assert_eq!(
+                request.url().as_str(),
+                "https://login.example.com/tenant/oauth2/v2.0/token"
+            );
+            let Body::Bytes(body) = request.body() else {
+                panic!("expected form data")
+            };
+            let form: std::collections::HashMap<_, _> =
+                url::form_urlencoded::parse(body).into_owned().collect();
+            assert_eq!(form["client_id"], "client");
+            assert_eq!(form["scope"], "https://storage.azure.com/.default");
+            assert_eq!(form["grant_type"], "client_credentials");
+            assert_eq!(
+                form["client_assertion_type"],
+                "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+            );
+            let mut assertions = self.assertions.lock().unwrap();
+            let assertion = &form["client_assertion"];
+            let (status, body) = match assertion.as_str() {
+                // The SDK must get a chance to retry before TokenResponsePolicy
+                // turns the final response into a credential error.
+                "first" if assertions.is_empty() => (503, "private response"),
+                "first" => (
+                    200,
+                    r#"{"access_token":"short-lived","expires_in":10,"token_type":"Bearer"}"#,
+                ),
+                "rotated" => (
+                    200,
+                    r#"{"access_token":"new-token","expires_in":3600,"token_type":"Bearer"}"#,
+                ),
+                "rejected_escaped" => (
+                    401,
+                    r#"{"error":"invalid_client","error_description":"private response\r\nTrace ID: secret","error_codes":[70021]}"#,
+                ),
+                "malformed" => (200, r#"{"expires_in":"private response"}"#),
+                _ => (
+                    401,
+                    r#"{"error":"invalid_client","error_description":"private response"}"#,
+                ),
+            };
+            assertions.push(assertion.clone());
+            Ok(AsyncRawResponse::from_bytes(
+                status.into(),
+                Headers::new(),
+                body,
+            ))
+        }
+    }
+
+    async fn check_workload_identity(config: Config, file: &std::path::Path) {
+        let identity = Arc::new(MockIdentity::default());
+        let blobs = Arc::new(MockTransport::default());
+        let storage = AzureStorage::new_with_identity_options(
+            config,
+            ClientOptions {
+                transport: Some(Transport::new(blobs.clone())),
+                ..Default::default()
+            },
+            ClientAssertionCredentialOptions {
+                client_options: ClientOptions {
+                    transport: Some(Transport::new(identity.clone())),
+                    retry: RetryOptions::fixed(FixedRetryOptions {
+                        delay: time::Duration::milliseconds(1),
+                        max_retries: 1,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+        let upload = || storage.put("file", PutResource(Box::new(&b"data"[..])), 4);
+        for (assertion, expected) in [
+            (None, "NotFound"),
+            (Some("rejected"), "401"),
+            (Some("rejected_escaped"), "401"),
+            (Some("malformed"), "could not parse Azure identity response"),
+        ] {
+            if let Some(assertion) = assertion {
+                std::fs::write(file, assertion).unwrap();
+            }
+            let read = storage
+                .get_part("file", 20, 4)
+                .read_to_end(&mut Vec::new())
+                .await
+                .unwrap_err();
+            for error in [read, upload().await.unwrap_err()] {
+                let message = error.to_string();
+                assert!(message.contains(expected), "{message}");
+                if assertion == Some("rejected_escaped") {
+                    assert!(message.contains("AADSTS70021"), "{message}");
+                }
+                assert!(!message.contains("private response"));
+                assert!(!message.contains("secret"));
+                assert!(!message.contains("rejected"));
+                assert!(!message.contains(file.to_str().unwrap()));
+            }
+            let attempts = std::mem::take(&mut *identity.assertions.lock().unwrap());
+            match assertion {
+                Some(assertion) => assert_eq!(attempts, [assertion; 2]),
+                None => assert!(attempts.is_empty()),
+            }
+        }
+        assert!(blobs.requests.lock().unwrap().is_empty());
+
+        // A short-lived token triggers a real SDK refresh without sleeping.
+        std::fs::write(file, "first").unwrap();
+        upload().await.unwrap();
+        std::fs::write(file, "rotated").unwrap();
+        let mut data = Vec::new();
+        storage
+            .get_part("file", 20, 4)
+            .read_to_end(&mut data)
+            .await
+            .unwrap();
+        assert_eq!(data, b"data");
+        std::fs::remove_file(file).unwrap();
+        upload().await.unwrap();
+        assert_eq!(
+            *identity.assertions.lock().unwrap(),
+            ["first", "first", "rotated"]
+        );
+        let requests = blobs.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        for (request, expected) in
+            requests
+                .iter()
+                .zip(["Bearer short-lived", "Bearer new-token", "Bearer new-token"])
+        {
+            assert_eq!(request.url().host_str(), Some("storage.example"));
+            assert_eq!(
+                request.headers().get_optional_str(&"authorization".into()),
+                Some(expected)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_azblob_config() {
+        // The SDK also reads AZURE_AUTHORITY_HOST in parallel KMS tests.
+        // Run all environment mutations in a process dedicated to this test.
+        const CHILD: &str = "TIKV_TEST_AZBLOB_CONFIG_CHILD";
+        if env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "azblob::tests::test_azblob_config",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "Azure configuration test failed: {status}"
+            );
+            return;
+        }
+        for name in [
+            ENV_ACCOUNT_NAME,
+            ENV_SHARED_KEY,
+            ENV_CLIENT_ID,
+            ENV_TENANT_ID,
+            ENV_CLIENT_SECRET,
+            ENV_FEDERATED_TOKEN_FILE,
+            "AZURE_AUTHORITY_HOST",
+            ENV_FEDERATED_TOKEN,
+        ] {
+            env::remove_var(name);
+        }
         let container_name = StringNonEmpty::static_str("container");
         let mut bucket = BucketConf::default(container_name);
         bucket.endpoint = Some(StringNonEmpty::static_str("http://127.0.0.1:10000/user"));
         bucket.prefix = Some(StringNonEmpty::static_str("backup 02/prefix"));
-        env::remove_var(ENV_ACCOUNT_NAME);
-        env::remove_var(ENV_SHARED_KEY);
-        env::remove_var(ENV_CLIENT_ID);
-        env::remove_var(ENV_TENANT_ID);
-        env::remove_var(ENV_CLIENT_SECRET);
         let config = Config::default(bucket.clone());
 
         assert_eq!(config.account_name.is_none(), true);
@@ -1139,11 +1410,62 @@ mod tests {
         assert_eq!(debug_str.contains("<client_secret>"), false);
         assert_eq!(debug_str.contains("cGFzc3dk"), false);
 
-        env::remove_var(ENV_ACCOUNT_NAME);
-        env::remove_var(ENV_SHARED_KEY);
-        env::remove_var(ENV_CLIENT_ID);
+        // A configured workload identity wins over an environment storage key.
+        // A missing token file is checked lazily when a token is requested.
+        let dir = tempfile::tempdir().unwrap();
+        let token_file = dir.path().join("token");
+        env::set_var(ENV_FEDERATED_TOKEN_FILE, &token_file);
+        env::set_var(ENV_TENANT_ID, "tenant");
+        env::set_var(ENV_CLIENT_ID, "client");
+        env::set_var(ENV_CLIENT_SECRET, "");
+        let mut input = InputConfig::default();
+        input.set_bucket("container".to_owned());
+        input.set_account_name("explicitaccount".to_owned());
+        let config = Config::from_input(input).unwrap();
+        assert_eq!(config.get_account_name().unwrap(), "explicitaccount");
+        env::set_var("AZURE_AUTHORITY_HOST", "https://login.example.com/");
+        let storage = AzureStorage::new(config.clone()).unwrap();
+        assert_eq!(
+            storage.container_client.url().host_str(),
+            Some("explicitaccount.blob.core.windows.net")
+        );
+        let mut custom = config.clone();
+        custom.bucket.endpoint = Some(StringNonEmpty::static_str("https://storage.example"));
+        check_workload_identity(custom, &token_file).await;
+
+        // Invalid workload configuration must not fall back to the environment key.
+        for (name, value) in [
+            (ENV_CLIENT_ID, ""),
+            (ENV_TENANT_ID, ""),
+            (ENV_TENANT_ID, "invalid tenant"),
+            ("AZURE_AUTHORITY_HOST", "http://login.example.com/"),
+            (ENV_FEDERATED_TOKEN, "inline-token"),
+        ] {
+            let old = env::var_os(name);
+            env::set_var(name, value);
+            assert!(AzureStorage::new(config.clone()).is_err());
+            match old {
+                Some(old) => env::set_var(name, old),
+                None => env::remove_var(name),
+            }
+        }
+
+        // Higher priority credentials bypass even an invalid workload identity.
         env::remove_var(ENV_TENANT_ID);
-        env::remove_var(ENV_CLIENT_SECRET);
+        let mut explicit_config = config.clone();
+        explicit_config.shared_key = Some(StringNonEmpty::static_str("cGFzc3dk"));
+        AzureStorage::new(explicit_config.clone()).unwrap();
+        explicit_config.account_name = None;
+        AzureStorage::new(explicit_config.clone()).unwrap();
+        explicit_config.shared_key = None;
+        explicit_config.sas_token = Some(StringNonEmpty::static_str("sig=test"));
+        AzureStorage::new(explicit_config).unwrap();
+        env::set_var(ENV_TENANT_ID, "tenant");
+        env::set_var(ENV_CLIENT_SECRET, "client-secret");
+        env::set_var(ENV_FEDERATED_TOKEN, "conflicting-inline-token");
+        let mut secret_config = config;
+        secret_config.credential_info = Config::load_credential_info();
+        AzureStorage::new(secret_config).unwrap();
     }
 
     #[ignore = "no available azure cloud service for the test env."]

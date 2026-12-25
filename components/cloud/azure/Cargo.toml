@@ -26,9 +26,10 @@ slog = { workspace = true }
 slog-global = { workspace = true }
 tikv_util = { workspace = true }
 time = { version = "0.3", features = ["local-offset", "formatting", "macros"] }
-tokio = { version = "1.5", features = ["time"] }
+tokio = { version = "1.5", features = ["fs", "time"] }
 url = "2.0"
 uuid = { version = "1.0", features = ["v4"] }
 
 [dev-dependencies]
+tempfile = "3.0"
 tokio = { version = "1.5", features = ["test-util"] }
