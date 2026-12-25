@@ -834,6 +834,7 @@ dependencies = [
  "serde_json",
  "slog",
  "slog-global",
+ "tempfile",
  "tikv_util",
  "time 0.3.47",
  "tokio",

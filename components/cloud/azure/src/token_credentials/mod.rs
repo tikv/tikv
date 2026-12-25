@@ -60,7 +60,7 @@ fn authentication_error_summary(status: StatusCode, body: &[u8]) -> String {
 }
 
 /// Summarize structured causes without formatting arbitrary SDK error messages.
-fn credential_error_summary(error: &azure_core::Error) -> String {
+pub(super) fn credential_error_summary(error: &azure_core::Error) -> String {
     let mut cause: &(dyn std::error::Error + 'static) = error;
     loop {
         if let Some(error) = cause.downcast_ref::<azure_core::Error>() {
@@ -79,6 +79,10 @@ fn credential_error_summary(error: &azure_core::Error) -> String {
         }
         if let Some(error) = cause.downcast_ref::<std::io::Error>() {
             return format!("I/O error ({:?})", error.kind());
+        }
+        if cause.is::<serde_json::Error>() {
+            // Deserializer messages can include values from the token response.
+            return "could not parse Azure identity response".to_owned();
         }
         if let Some(error) = cause.downcast_ref::<std::env::VarError>() {
             return match error {
