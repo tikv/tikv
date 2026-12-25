@@ -294,8 +294,8 @@ impl LockManagerTrait for LockManager {
 
         // If it is the first lock the transaction tries to lock, it won't cause
         // deadlock.
-        // When wait_info is caused by a shared-locked key, it must be shrink-only, so
-        // it's ok to do deadlock detection.
+        // Queued writers and upgraders block new shared holders locally.
+        // Legacy shrink-only wrappers also drain without adding holders.
         if !is_first_lock {
             self.detector_scheduler
                 .detect(start_ts, wait_info, diag_ctx);
@@ -390,7 +390,40 @@ mod tests {
         DiagnosticContext {
             key: key.to_owned(),
             resource_group_tag: resource_group_tag.to_owned(),
+            requested_lock_mode: Default::default(),
             tracker,
+        }
+    }
+
+    #[test]
+    fn test_dump_requested_lock_modes() {
+        use kvproto::deadlock::RequestedLockMode::{Exclusive, Shared, Upgrade};
+
+        let lock_mgr = start_lock_manager();
+        for mode in [Shared, Exclusive, Upgrade] {
+            let (waiter, _, done) = new_test_waiter(10.into(), 20.into(), 20);
+            let token = lock_mgr.allocate_token();
+            let mut ctx = waiter.diag_ctx;
+            ctx.requested_lock_mode = mode;
+            lock_mgr.wait_for(
+                token,
+                1,
+                RegionEpoch::default(),
+                1,
+                waiter.start_ts,
+                waiter.wait_info,
+                true,
+                Some(WaitTimeout::Default),
+                waiter.cancel_callback,
+                ctx,
+            );
+            let (cb, entries) = tikv_util::future::paired_future_callback();
+            lock_mgr.dump_wait_for_entries(cb);
+            let entries = block_on(entries).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].get_requested_lock_mode(), mode);
+            lock_mgr.remove_lock_wait(token);
+            block_on(done).unwrap_err();
         }
     }
 

@@ -68,7 +68,7 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
     allow_lock_with_conflict: bool,
     is_shared_lock_req: bool,
     is_shared_lock_upgrade: bool,
-    has_pending_upgrader: bool,
+    blocks_shared_admission: impl FnOnce(&Key) -> bool,
     expected_commit_ts: Option<TimeStamp>,
 ) -> MvccResult<(PessimisticLockKeyResult, OldValue, bool)> {
     fail_point!("acquire_pessimistic_lock", |err| Err(
@@ -226,9 +226,6 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
                             );
                         }
                     }
-                    if !is_shared_lock_upgrade && !shared_locks.is_shrink_only() {
-                        return Err(ErrorInner::NotInShrinkMode(shared_locks).into());
-                    }
                     let lock_info = shared_locks.into_lock_info(key.into_raw()?);
                     return Err(ErrorInner::KeyIsLocked(lock_info).into());
                 } else {
@@ -252,7 +249,8 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
                         )
                         .map(|(res, old_value)| (res, old_value, true));
                     }
-                    if has_pending_upgrader || shared_locks.is_shrink_only() {
+                    // Legacy wrappers drain independently of the local wait queue.
+                    if shared_locks.is_shrink_only() || blocks_shared_admission(&key) {
                         let lock_info = shared_locks.into_lock_info(key.into_raw()?);
                         return Err(ErrorInner::KeyIsLocked(lock_info).into());
                     }
@@ -405,14 +403,11 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
     // do it when val exists
     let key_locked = if !lock_only_if_exists || val.is_some() {
         if is_shared_lock_req {
-            let (mut shared_locks, is_new) = match current_shared_locks {
-                Some(l) => (l, false),
-                None => (SharedLocks::new(), true),
-            };
-            shared_locks
-                .insert_lock(lock.into_lock())
-                .map_err(MvccError::from)?;
-            txn.put_shared_locks(key, &shared_locks, is_new);
+            txn.insert_shared_lock(
+                key,
+                current_shared_locks.unwrap_or_default(),
+                lock.into_lock(),
+            )?;
         } else {
             txn.put_pessimistic_lock(key, lock, true);
         }
@@ -723,13 +718,18 @@ fn handle_existing_shared_lock<S: Snapshot>(
     )?;
 
     if for_update_ts > sub_lock.for_update_ts {
+        let primary_grew = primary.len() > sub_lock.primary.len();
         let mut refreshed = sub_lock.clone();
         primary.clone_into(&mut refreshed.primary);
         refreshed.for_update_ts = for_update_ts;
         refreshed.ttl = lock_ttl.max(refreshed.ttl);
         refreshed.min_commit_ts = min_commit_ts.max(refreshed.min_commit_ts);
         shared_locks.update_lock(refreshed)?;
-        txn.put_shared_locks(key, &shared_locks, false);
+        if primary_grew {
+            txn.update_shared_locks_checked(key, &shared_locks, false, for_update_ts)?;
+        } else {
+            txn.put_shared_locks(key, &shared_locks, false);
+        }
     } else {
         MVCC_DUPLICATE_CMD_COUNTER_VEC
             .acquire_pessimistic_lock_shared
@@ -833,7 +833,7 @@ pub mod tests {
             true,
             false,
             false,
-            false,
+            |_| false,
             None,
         );
         if res.is_ok() {
@@ -908,7 +908,7 @@ pub mod tests {
             false,
             false,
             false,
-            false,
+            |_| false,
             None,
         )
         .unwrap();
@@ -1119,7 +1119,7 @@ pub mod tests {
             false,
             is_shared_lock_req,
             false,
-            false,
+            |_| false,
             None,
         )
         .unwrap_err()
@@ -1177,7 +1177,7 @@ pub mod tests {
             false,
             true,
             false,
-            false,
+            |_| false,
             None,
         )
         .unwrap();
@@ -1809,7 +1809,7 @@ pub mod tests {
                         false,
                         false,
                         false,
-                        false,
+                        |_| false,
                         None,
                     )
                     .unwrap();
@@ -1865,7 +1865,7 @@ pub mod tests {
             false,
             false,
             false,
-            false,
+            |_| false,
             None,
         )
         .unwrap();
@@ -1904,7 +1904,7 @@ pub mod tests {
             false,
             false,
             false,
-            false,
+            |_| false,
             None,
         )
         .unwrap();
@@ -1952,7 +1952,7 @@ pub mod tests {
                             false,
                             false,
                             false,
-                            false,
+                            |_| false,
                             None,
                         )?;
                         Ok(old_value)
@@ -2010,7 +2010,7 @@ pub mod tests {
             false,
             false,
             false,
-            false,
+            |_| false,
             None,
         )
         .unwrap_err();
@@ -2049,7 +2049,7 @@ pub mod tests {
             false,
             false,
             false,
-            false,
+            |_| false,
             None,
         )
         .unwrap_err();
@@ -3050,7 +3050,7 @@ pub mod tests {
             force,
             false,
             upgrade,
-            false,
+            |_| false,
             None,
         )?;
         let modifies = txn.into_modifies();
@@ -3344,7 +3344,7 @@ pub mod tests {
                 false,
                 true,
                 false,
-                false,
+                |_| false,
                 None,
             )
             .unwrap();
@@ -3492,7 +3492,7 @@ pub mod tests {
             false,
             true,
             false,
-            false,
+            |_| false,
             None,
         )
         .unwrap();
@@ -3566,7 +3566,7 @@ pub mod tests {
             false,
             false,
             true,
-            false,
+            |_| false,
             None,
         )
         .unwrap();
@@ -3608,7 +3608,7 @@ pub mod tests {
                 false,
                 true,
                 false,
-                false,
+                |_| false,
                 None,
             )
         };
@@ -3683,11 +3683,11 @@ pub mod tests {
 
         let err = must_err(&mut engine, key, pk, 30, 30);
         match err {
-            MvccError(box ErrorInner::NotInShrinkMode(shared_locks)) => {
-                assert!(!shared_locks.is_shrink_only());
-                assert_eq!(shared_locks.len(), 1);
+            MvccError(box ErrorInner::KeyIsLocked(info)) => {
+                assert_eq!(info.get_shared_lock_infos().len(), 1);
+                assert_eq!(info.get_shared_lock_infos()[0].get_lock_version(), 10);
             }
-            other => panic!("expected NotInShrinkMode, got {:?}", other),
+            other => panic!("expected KeyIsLocked, got {:?}", other),
         }
     }
 
@@ -3728,5 +3728,67 @@ pub mod tests {
             }
             other => panic!("expected KeyIsLocked, got {:?}", other),
         }
+
+        pessimistic_rollback::tests::must_success(&mut engine, key, 5, 15);
+        must_acquire_shared_pessimistic_lock(&mut engine, key, pk, 20, 20, 3000);
+        assert!(!load_shared_locks(&mut engine, key).is_shrink_only());
+    }
+
+    #[test]
+    fn test_shared_lock_capacity_bytes_exclude_requester() {
+        use crate::storage::mvcc::txn::MAX_SHARED_LOCK_BYTES;
+
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"full";
+        let now = TimeStamp::compose(111, 0);
+        let large = vec![b'b'; MAX_SHARED_LOCK_BYTES - 400];
+        let original = [b'a'; 200];
+        must_acquire_shared_pessimistic_lock(&mut engine, key, &original, 10, 15, 100);
+        must_acquire_shared_pessimistic_lock(&mut engine, key, &large, 20, 25, 200);
+        must_acquire_shared_pessimistic_lock(&mut engine, key, b"d", 40, 45, 200);
+        let primary = [b'c'; 256];
+        // Both a new member and an existing member growing its primary need space.
+        for ts in [30, 40] {
+            let err = must_err_shared_lock(&mut engine, key, &primary, ts, now);
+            let MvccError(box ErrorInner::SharedLockCapacityExceeded(info)) = err else {
+                panic!("expected expired peer")
+            };
+            assert_eq!(info.get_shared_lock_infos().len(), 1);
+            assert_eq!(info.get_shared_lock_infos()[0].lock_version, 10);
+        }
+
+        // Growing the only expired member cannot resolve itself.
+        let err = must_err_shared_lock(&mut engine, key, &[b'a'; 512], 10, now);
+        assert!(err.to_string().contains("encoded shared lock exceeds"));
+        let mut holders = load_shared_locks(&mut engine, key);
+        assert_eq!(holders.len(), 3);
+        assert_eq!(
+            holders.get_lock(&10.into()).unwrap().unwrap().primary,
+            original
+        );
+        pessimistic_rollback::tests::must_success(&mut engine, key, 10, 15);
+        must_acquire_shared_pessimistic_lock(&mut engine, key, &primary, 30, now, 200);
+    }
+
+    #[test]
+    fn test_shared_lock_renewal_primary_growth_respects_size_limit() {
+        use crate::storage::mvcc::txn::MAX_SHARED_LOCK_BYTES;
+
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"shared";
+        let large = vec![b'b'; MAX_SHARED_LOCK_BYTES - 200];
+        must_acquire_shared_pessimistic_lock(&mut engine, key, b"a", 10, 15, 3000);
+        must_acquire_shared_pessimistic_lock(&mut engine, key, &large, 20, 25, 3000);
+
+        let err = must_err_shared_lock(&mut engine, key, &[b'c'; 256], 10, 30);
+        assert!(err.to_string().contains("encoded shared lock exceeds"));
+        must_acquire_shared_pessimistic_lock(&mut engine, key, b"a", 10, 35, 3000);
+        let mut holders = load_shared_locks(&mut engine, key);
+        assert_eq!(
+            holders.get_lock(&10.into()).unwrap().unwrap().for_update_ts,
+            35.into()
+        );
+        pessimistic_rollback::tests::must_success(&mut engine, key, 10, 35);
+        assert_eq!(load_shared_locks(&mut engine, key).len(), 1);
     }
 }

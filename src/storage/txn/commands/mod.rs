@@ -519,8 +519,8 @@ pub struct WriteResultLockInfo {
     pub hash_for_latch: u64,
     /// Whether the pending request is trying to acquire a shared lock.
     pub is_shared_lock_request: bool,
-    /// A pending upgrader blocked this shared reader at the MVCC check.
-    pub blocked_by_upgrader: bool,
+    /// Only readers blocked by the local gate may retry when it opens.
+    pub blocked_by_admission_gate: bool,
     /// If a request is woken up after waiting for some lock, and it encounters
     /// another lock again after resuming, this field will carry the token
     /// that was already allocated before.
@@ -551,7 +551,7 @@ impl WriteResultLockInfo {
             parameters,
             hash_for_latch,
             is_shared_lock_request,
-            blocked_by_upgrader: false,
+            blocked_by_admission_gate: false,
             lock_wait_token: LockWaitToken(None),
             req_states: None,
         }

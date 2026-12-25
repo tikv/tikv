@@ -228,9 +228,22 @@ High-risk contracts:
   that request, under key latches and with matching term and region version.
   Successful apply evicts every overwritten in-memory lock in that term and
   version, including marks retained across a split.
-- While an explicit upgrader is queued, its slot closes admission to new
-  shared holders. Removing the upgrader wakes registered shared readers for a
-  client retry. Partial resolutions publish the final holder set under the key
+- Ordinary writers and explicit upgraders wait on shared holders on the
+  first conflict without rewriting the wrapper. While either is queued,
+  the local wait queue blocks new shared holders. Existing holders can
+  replay. When the last writer or upgrade reservation leaves and shared
+  holders remain, retry registered readers outside the queue guard. Recheck
+  admission before enqueue and after waiter registration to cover
+  concurrent cancellation. A new open shared wrapper also registers
+  readers queued behind the previous exclusive lock. Keep registrations
+  until dequeue, including across exclusive takeover, so an unpaired
+  deletion can wake readers even when no writer remains.
+  Delayed wake-up skips newer registrations in start-ts order
+  and stops at the first eligible resumable request.
+  Ordinary writers have no retry reservation. Their preference ends between
+  waits and does not transfer to a new leader. Legacy `SHRINK_ONLY` wrappers
+  still reject newcomers until drained, independently of the queue.
+- Partial resolutions publish the final holder set under the key
   latch after apply. When a write deletes the entire shared lock, wait for
   apply before notifying a pending upgrader of `SharedLockLost`, then wake
   remaining waiters through the normal release path.
@@ -241,9 +254,19 @@ High-risk contracts:
   `UpgradeReservation` grace window (default 200ms) so concurrent readers do
   not overtake the upgrader's retry; duplicate or competing upgrade waits fail
   fast and increment `tikv_lock_upgrade_conflict_total`.
-- Shared pessimistic locks, upgrades, and transitions of a shared wrapper
-  to shrink-only take effect on Raft apply. Requests that change this state
-  bypass in-memory pessimistic locking and pipelined responses.
+- Shared pessimistic locks and upgrades take effect on Raft apply.
+  These writes bypass in-memory pessimistic locking and pipelined responses.
+- Shared lock admission is limited to 1,024 holders per key and a 1 MiB
+  encoded Lock CF value. Growing a primary also checks the byte limit.
+  On overflow, immediately return foreign members whose positive TTL
+  elapsed before the later of the request's start and for-update timestamps
+  for client-side status checks. Ignore maximum timestamp sentinels.
+  If none qualify, abort. Only the resolver can confirm primary expiry.
+  Other renewals, preparation and release can proceed at capacity.
+- Shared waits allow at most 1,024 waiters and 16,384 waiter/holder pairs
+  per key. If the holder set grows, retain the oldest registrations that
+  fit. Rejected and evicted waiters receive `SharedLockWaitQueueFull`,
+  reported to clients as `ServerIsBusy`.
 - Region bounds, snapshot context, and flashback/max-ts safety must remain
   enforced.
 - Max-ts relational validation must use the same whole-millisecond precision as
