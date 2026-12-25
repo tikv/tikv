@@ -5,8 +5,7 @@ use std::{
     future::Future,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-        mpsc::SyncSender,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -66,10 +65,11 @@ pub enum ReadPool {
     },
     Yatp {
         pool: yatp::ThreadPool<TaskCell>,
+        pool_thread_limit: (usize, usize),
         running_tasks: [IntGauge; TaskPriority::PRIORITY_COUNT],
         running_threads: IntGauge,
-        max_tasks: usize,
-        pool_size: usize,
+        max_tasks: Arc<AtomicUsize>,
+        pool_size: Arc<AtomicUsize>,
         resource_ctl: Option<Arc<ResourceController>>,
         resource_manager: Option<Arc<ResourceGroupManager>>,
         time_slice_inspector: Arc<TimeSliceInspector>,
@@ -90,6 +90,7 @@ impl ReadPool {
             },
             ReadPool::Yatp {
                 pool,
+                pool_thread_limit,
                 running_tasks,
                 running_threads,
                 max_tasks,
@@ -99,10 +100,11 @@ impl ReadPool {
                 time_slice_inspector,
             } => ReadPoolHandle::Yatp {
                 remote: pool.remote().clone(),
+                pool_thread_limit: *pool_thread_limit,
                 running_tasks: running_tasks.clone(),
                 running_threads: running_threads.clone(),
-                max_tasks: *max_tasks,
-                pool_size: *pool_size,
+                max_tasks: max_tasks.clone(),
+                pool_size: pool_size.clone(),
                 resource_ctl: resource_ctl.clone(),
                 resource_manager: resource_manager.clone(),
                 time_slice_inspector: time_slice_inspector.clone(),
@@ -120,10 +122,11 @@ pub enum ReadPoolHandle {
     },
     Yatp {
         remote: Remote<TaskCell>,
+        pool_thread_limit: (usize, usize),
         running_tasks: [IntGauge; TaskPriority::PRIORITY_COUNT],
         running_threads: IntGauge,
-        max_tasks: usize,
-        pool_size: usize,
+        max_tasks: Arc<AtomicUsize>,
+        pool_size: Arc<AtomicUsize>,
         resource_ctl: Option<Arc<ResourceController>>,
         resource_manager: Option<Arc<ResourceGroupManager>>,
         time_slice_inspector: Arc<TimeSliceInspector>,
@@ -138,7 +141,7 @@ async fn admission_and_enqueue(
     resource_limiter: Option<Arc<ResourceLimiter>>,
     task_priority: TaskPriority,
     gauge: IntGauge,
-    max_tasks: usize,
+    max_tasks: Arc<AtomicUsize>,
     remote: Remote<TaskCell>,
     mut task_cell: TaskCell,
     running_tasks: Vec<IntGauge>,
@@ -170,7 +173,7 @@ async fn admission_and_enqueue(
         }
     }
     // After admission (and any sleep), check pool capacity and evict if needed.
-    if gauge.get() as usize >= max_tasks {
+    if gauge.get() as usize >= max_tasks.load(Ordering::Relaxed) {
         // Only computed when the request is actually being rejected.
         let evicted = if resource_ctl.is_some() {
             remote.try_evict_lowest(estimated_priority)
@@ -322,7 +325,7 @@ impl ReadPoolHandle {
                     resource_limiter,
                     task_priority,
                     gauge_for_spawn,
-                    *max_tasks,
+                    max_tasks.clone(),
                     remote.clone(),
                     task_cell,
                     running_tasks.to_vec(),
@@ -383,7 +386,7 @@ impl ReadPoolHandle {
             ReadPoolHandle::FuturePools {
                 read_pool_normal, ..
             } => read_pool_normal.get_pool_size(),
-            ReadPoolHandle::Yatp { pool_size, .. } => *pool_size,
+            ReadPoolHandle::Yatp { pool_size, .. } => pool_size.load(Ordering::Relaxed),
         }
     }
 
@@ -396,11 +399,31 @@ impl ReadPoolHandle {
                 running_tasks,
                 pool_size,
                 ..
-            } => running_tasks.iter().map(|r| r.get()).sum::<i64>() as usize / *pool_size,
+            } => {
+                running_tasks.iter().map(|r| r.get()).sum::<i64>() as usize
+                    / pool_size.load(Ordering::Relaxed)
+            }
         }
     }
 
-    pub fn scale_pool_size(&mut self, max_thread_count: usize) {
+    fn clamp_thread_count(&self, requested: usize) -> usize {
+        let ReadPoolHandle::Yatp {
+            pool_thread_limit: (min, max),
+            ..
+        } = self
+        else {
+            unreachable!()
+        };
+        // YATP treats a request for zero workers as a request for the maximum.
+        if requested == 0 {
+            *max
+        } else {
+            requested.clamp(*min, *max)
+        }
+    }
+
+    pub fn scale_pool_size(&mut self, max_thread_count: usize) -> usize {
+        let effective = self.clamp_thread_count(max_thread_count);
         match self {
             ReadPoolHandle::FuturePools { .. } => {
                 unreachable!()
@@ -412,12 +435,18 @@ impl ReadPoolHandle {
                 pool_size,
                 ..
             } => {
-                remote.scale_workers(max_thread_count);
-                *max_tasks = max_tasks
-                    .saturating_div(*pool_size)
-                    .saturating_mul(max_thread_count);
-                running_threads.set(max_thread_count as i64);
-                *pool_size = max_thread_count;
+                remote.scale_workers(effective);
+                let prev_pool_size = pool_size.load(Ordering::Relaxed);
+                let prev_max_tasks = max_tasks.load(Ordering::Relaxed);
+                max_tasks.store(
+                    prev_max_tasks
+                        .saturating_div(prev_pool_size)
+                        .saturating_mul(effective),
+                    Ordering::Relaxed,
+                );
+                running_threads.set(effective as i64);
+                pool_size.store(effective, Ordering::Relaxed);
+                effective
             }
         }
     }
@@ -432,7 +461,10 @@ impl ReadPoolHandle {
                 pool_size,
                 ..
             } => {
-                *max_tasks = tasks_per_thread.saturating_mul(*pool_size);
+                max_tasks.store(
+                    tasks_per_thread.saturating_mul(pool_size.load(Ordering::Relaxed)),
+                    Ordering::Relaxed,
+                );
             }
         }
     }
@@ -692,9 +724,11 @@ pub fn build_yatp_read_pool_with_name<E: Engine, R: FlowStatsReporter>(
     } else {
         builder.build_multi_level_pool()
     };
+    let pool_thread_limit = pool.thread_count_limit();
     let time_slice_inspector = Arc::new(TimeSliceInspector::new(&unified_read_pool_name));
     ReadPool::Yatp {
         pool,
+        pool_thread_limit,
         running_tasks: TaskPriority::priorities().map(|p| {
             UNIFIED_READ_POOL_RUNNING_TASKS
                 .with_label_values(&[&unified_read_pool_name, p.as_str()])
@@ -705,10 +739,12 @@ pub fn build_yatp_read_pool_with_name<E: Engine, R: FlowStatsReporter>(
             running_threads.set(config.max_thread_count as _);
             running_threads
         },
-        max_tasks: config
-            .max_tasks_per_worker
-            .saturating_mul(config.max_thread_count),
-        pool_size: config.max_thread_count,
+        max_tasks: Arc::new(AtomicUsize::new(
+            config
+                .max_tasks_per_worker
+                .saturating_mul(config.max_thread_count),
+        )),
+        pool_size: Arc::new(AtomicUsize::new(config.max_thread_count)),
         resource_ctl,
         resource_manager,
         time_slice_inspector,
@@ -842,7 +878,10 @@ struct ReadPoolConfigRunner {
     // measurements cover. `on_timeout` re-picks it after the adjustment, which
     // is what keeps it equal to the elapsed time rather than the next period.
     interval: Duration,
-    sender: SyncSender<usize>,
+    // The value reflects the capacity already applied to the pool. Resize
+    // transitions do not need to be queued because consumers only need the
+    // current capacity.
+    current_pool_size: Arc<AtomicUsize>,
     handle: ReadPoolHandle,
     cpu_time_tracker: ReadPoolCpuTimeTracker,
     process_stats: ProcessStat,
@@ -863,13 +902,15 @@ impl Runnable for ReadPoolConfigRunner {
     type Task = Task;
     fn run(&mut self, task: Self::Task) {
         match task {
-            Task::PoolSize(s) => {
-                if s != self.core_thread_count {
-                    self.handle.scale_pool_size(s);
-                    self.core_thread_count = s;
-                    self.cur_thread_count = s;
-                    self.notify_pool_size_change(s);
+            Task::PoolSize(requested) => {
+                let effective = self.handle.clamp_thread_count(requested);
+                if effective != requested {
+                    warn!("read pool size clamped to YATP limits";
+                          "requested" => requested, "effective" => effective);
                 }
+                self.core_thread_count = effective;
+                self.max_thread_count = effective;
+                self.set_thread_count(effective);
             }
             Task::AutoAdjust(s) => {
                 self.auto_adjust = s;
@@ -1041,10 +1082,14 @@ impl ReadPoolConfigRunner {
 
     /// Resizes the pool, no-op if it is already at `new_thread_count`.
     fn set_thread_count(&mut self, new_thread_count: usize) {
-        if new_thread_count != self.cur_thread_count {
-            self.handle.scale_pool_size(new_thread_count);
-            self.notify_pool_size_change(new_thread_count);
-            self.cur_thread_count = new_thread_count;
+        let effective = self.handle.clamp_thread_count(new_thread_count);
+        if effective != self.cur_thread_count {
+            let effective = self.handle.scale_pool_size(effective);
+            // Publish after the handle reflects the new capacity. A single atomic
+            // value cannot lose the final state when several resizes happen before
+            // the split controller refreshes.
+            self.current_pool_size.store(effective, Ordering::Relaxed);
+            self.cur_thread_count = effective;
         }
     }
 
@@ -1052,13 +1097,6 @@ impl ReadPoolConfigRunner {
     /// turned off and the ladder is no longer allowed to move it.
     fn reset_thread_count(&mut self) {
         self.set_thread_count(self.core_thread_count);
-    }
-
-    fn notify_pool_size_change(&self, new_thread_count: usize) {
-        // it's unlikely to send failed.
-        if let Err(e) = self.sender.try_send(new_thread_count) {
-            warn!("notify read pool thread count change failed"; "err" => ?e);
-        }
     }
 }
 
@@ -1087,22 +1125,25 @@ pub struct ReadPoolConfigManager {
 impl ReadPoolConfigManager {
     pub fn new(
         handle: ReadPoolHandle,
-        sender: SyncSender<usize>,
+        current_pool_size: Arc<AtomicUsize>,
         worker: &Worker,
         min_thread_count: usize,
         max_thread_count: usize,
         auto_adjust: bool,
         cpu_threshold: f64,
     ) -> Self {
+        let max_thread_count = handle.clamp_thread_count(max_thread_count);
+        let cur_thread_count = handle.get_normal_pool_size();
+        current_pool_size.store(cur_thread_count, Ordering::Relaxed);
         let runner = ReadPoolConfigRunner {
             interval: CONTROL_TICK,
-            sender,
+            current_pool_size,
             handle,
             cpu_time_tracker: ReadPoolCpuTimeTracker::new(&get_unified_read_pool_name()),
             process_stats: ProcessStat::cur_proc_stat().unwrap(),
             min_thread_count,
             core_thread_count: max_thread_count,
-            cur_thread_count: max_thread_count,
+            cur_thread_count,
             max_thread_count,
             auto_adjust,
             cpu_threshold,
@@ -1464,6 +1505,163 @@ mod tests {
     }
 
     #[test]
+    fn test_online_resize_clamps_to_yatp_startup_limit() {
+        use crossbeam::channel::{RecvTimeoutError, unbounded};
+
+        let name = "test-yatp-online-resize";
+        let config = UnifiedReadPoolConfig {
+            min_thread_count: 1,
+            max_thread_count: 2,
+            max_tasks_per_worker: 2,
+            auto_adjust_pool_size: true,
+            ..Default::default()
+        };
+        let pool = build_yatp_read_pool_with_name(
+            &config,
+            DummyReporter,
+            TestEngineBuilder::new().build().unwrap(),
+            None,
+            None,
+            CleanupMethod::InPlace,
+            name.to_owned(),
+            false,
+        );
+        let ReadPool::Yatp {
+            pool: yatp_pool, ..
+        } = &pool
+        else {
+            unreachable!()
+        };
+        let (_, startup_limit) = yatp_pool.thread_count_limit();
+        let handle = pool.handle();
+        let storage_handle = handle.clone();
+        let mut runner = ReadPoolConfigRunner {
+            interval: CONTROL_TICK,
+            current_pool_size: Arc::new(AtomicUsize::new(config.max_thread_count)),
+            handle,
+            cpu_time_tracker: ReadPoolCpuTimeTracker::new(name),
+            process_stats: ProcessStat::cur_proc_stat().unwrap(),
+            min_thread_count: config.min_thread_count,
+            core_thread_count: config.max_thread_count,
+            cur_thread_count: config.max_thread_count,
+            max_thread_count: config.max_thread_count,
+            auto_adjust: config.auto_adjust_pool_size,
+            cpu_threshold: config.cpu_threshold,
+        };
+
+        runner.run(Task::MaxTasksPerWorker(3));
+        runner.run(Task::PoolSize(startup_limit + 1));
+
+        let published_size = runner.current_pool_size.load(Ordering::Relaxed);
+        assert_eq!(published_size, startup_limit);
+        assert_eq!(runner.core_thread_count, published_size);
+        assert_eq!(runner.max_thread_count, published_size);
+        assert_eq!(runner.cur_thread_count, published_size);
+        assert_eq!(
+            UNIFIED_READ_POOL_RUNNING_THREADS
+                .with_label_values(&[name])
+                .get(),
+            published_size as i64
+        );
+        for handle in [&runner.handle, &storage_handle, &pool.handle()] {
+            assert_eq!(handle.get_normal_pool_size(), published_size);
+            let ReadPoolHandle::Yatp { max_tasks, .. } = handle else {
+                unreachable!()
+            };
+            assert_eq!(max_tasks.load(Ordering::Relaxed), published_size * 3);
+        }
+
+        // Block inside each poll so an arrived task occupies a YATP worker.
+        // Dropping release_tx also unblocks every task if an assertion fails.
+        let active = Arc::new(AtomicUsize::new(0));
+        let (arrived_tx, arrived_rx) = unbounded();
+        let (release_tx, release_rx) = unbounded();
+        let timeout = Duration::from_secs(5);
+        for id in 0..published_size + 2 {
+            let (active, arrived_tx, release_rx) =
+                (active.clone(), arrived_tx.clone(), release_rx.clone());
+            let task = async move {
+                active.fetch_add(1, Ordering::SeqCst);
+                let _ = arrived_tx.send(());
+                let _ = release_rx.recv();
+                active.fetch_sub(1, Ordering::SeqCst);
+            };
+            block_on(storage_handle.spawn(
+                task,
+                CommandPri::Normal,
+                id as u64,
+                TaskMetadata::default(),
+                None,
+            ))
+            .unwrap();
+        }
+        for _ in 0..published_size {
+            arrived_rx.recv_timeout(timeout).unwrap();
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                arrived_rx.recv_timeout(Duration::from_millis(50)),
+                Err(RecvTimeoutError::Timeout)
+            );
+            assert_eq!(active.load(Ordering::SeqCst), published_size);
+            release_tx.send(()).unwrap();
+            arrived_rx.recv_timeout(timeout).unwrap();
+        }
+        drop(release_tx);
+        let drain_started = Instant::now();
+        while runner.running_tasks() != 0 {
+            assert!(drain_started.saturating_elapsed() < timeout);
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        runner.set_thread_count(1);
+        assert_eq!(runner.cur_thread_count, 1);
+        assert_eq!(runner.current_pool_size.load(Ordering::Relaxed), 1);
+        assert_eq!(storage_handle.get_normal_pool_size(), 1);
+        assert_eq!(runner.core_thread_count, startup_limit);
+        assert_eq!(runner.max_thread_count, startup_limit);
+
+        runner.run(Task::AutoAdjust(false));
+        runner.adjust_pool_size();
+        assert_eq!(runner.cur_thread_count, startup_limit);
+        assert_eq!(
+            runner.current_pool_size.load(Ordering::Relaxed),
+            startup_limit
+        );
+        assert_eq!(storage_handle.get_normal_pool_size(), startup_limit);
+
+        let pending_submission = storage_handle.spawn(
+            async {},
+            CommandPri::Normal,
+            published_size as u64 + 2,
+            TaskMetadata::default(),
+            None,
+        );
+        runner.run(Task::PoolSize(1));
+        runner.run(Task::MaxTasksPerWorker(1));
+        assert_eq!(runner.core_thread_count, 1);
+        assert_eq!(runner.max_thread_count, 1);
+        assert_eq!(runner.cur_thread_count, 1);
+
+        let (release_tx, release_rx) = oneshot::channel();
+        block_on(storage_handle.spawn(
+            async move {
+                let _ = release_rx.await;
+            },
+            CommandPri::Normal,
+            published_size as u64 + 3,
+            TaskMetadata::default(),
+            None,
+        ))
+        .unwrap();
+        assert!(matches!(
+            block_on(pending_submission),
+            Err(ReadPoolError::UnifiedReadPoolFull)
+        ));
+        release_tx.send(()).unwrap();
+    }
+
+    #[test]
     fn test_yatp_scale_down() {
         let config = UnifiedReadPoolConfig {
             min_thread_count: 1,
@@ -1632,7 +1830,7 @@ mod tests {
         // Create ReadPoolConfigRunner with a real CPU tracker first
         let mut runner = ReadPoolConfigRunner {
             interval: Duration::from_secs(10),
-            sender: std::sync::mpsc::sync_channel(10).0,
+            current_pool_size: Arc::new(AtomicUsize::new(config.min_thread_count)),
             handle: handle.clone(),
             cpu_time_tracker: ReadPoolCpuTimeTracker::new("test-pool"),
             process_stats: ProcessStat::cur_proc_stat().unwrap(),
@@ -1781,7 +1979,7 @@ mod tests {
         let worker = Worker::new("test-worker");
         let mut runner = ReadPoolConfigRunner {
             interval: Duration::from_secs(10),
-            sender: std::sync::mpsc::sync_channel(10).0,
+            current_pool_size: Arc::new(AtomicUsize::new(config.max_thread_count)),
             handle: handle.clone(),
             cpu_time_tracker: ReadPoolCpuTimeTracker::new("test-pool"),
             process_stats: ProcessStat::cur_proc_stat().unwrap(),
@@ -1860,7 +2058,7 @@ mod tests {
         let worker = Worker::new("test-worker");
         let mut runner = ReadPoolConfigRunner {
             interval: Duration::from_secs(10),
-            sender: std::sync::mpsc::sync_channel(10).0,
+            current_pool_size: Arc::new(AtomicUsize::new(2)),
             handle: handle.clone(),
             cpu_time_tracker: ReadPoolCpuTimeTracker::new("test-pool"),
             process_stats: ProcessStat::cur_proc_stat().unwrap(),
@@ -1931,7 +2129,7 @@ mod tests {
         let worker = Worker::new("test-worker");
         let runner = ReadPoolConfigRunner {
             interval: Duration::from_secs(10),
-            sender: std::sync::mpsc::sync_channel(10).0,
+            current_pool_size: Arc::new(AtomicUsize::new(config.max_thread_count)),
             handle,
             cpu_time_tracker: ReadPoolCpuTimeTracker::new("test-pool"),
             process_stats: ProcessStat::cur_proc_stat().unwrap(),
@@ -2624,9 +2822,7 @@ mod tests {
     }
 
     #[test]
-    fn test_auto_adjust_disable_notifies_pool_size_change() {
-        use std::sync::mpsc::sync_channel;
-
+    fn test_auto_adjust_disable_updates_pool_size() {
         let config = UnifiedReadPoolConfig {
             min_thread_count: 2,
             max_thread_count: 8,
@@ -2646,8 +2842,6 @@ mod tests {
         );
         let handle = pool.handle();
 
-        let (tx, rx) = sync_channel(10);
-
         let core_thread_count = config.max_thread_count;
         let max_thread_count = config.max_thread_count;
         let process_stats = match tikv_util::sys::cpu_time::ProcessStat::cur_proc_stat() {
@@ -2657,7 +2851,7 @@ mod tests {
 
         let mut runner = ReadPoolConfigRunner {
             interval: CONTROL_TICK,
-            sender: tx,
+            current_pool_size: Arc::new(AtomicUsize::new(5)),
             handle,
             cpu_time_tracker: ReadPoolCpuTimeTracker::new("test"),
             process_stats,
@@ -2672,25 +2866,17 @@ mod tests {
         runner.cur_thread_count = 5;
         runner.run(Task::AutoAdjust(false));
 
-        // The config change only records the flag now; sizing the pool belongs
-        // to adjust_pool_size.
+        // The config task only changes the gate. The timer owns pool sizing.
         assert_eq!(runner.cur_thread_count, 5);
-        assert!(
-            rx.try_recv().is_err(),
-            "disabling auto-adjust should not resize the pool by itself"
-        );
+        assert_eq!(runner.current_pool_size.load(Ordering::Relaxed), 5);
 
-        // With no resource manager this takes the early-return path, which
-        // restores the configured size.
+        // The next timer tick restores the configured size and publishes it to
+        // the split controller.
         runner.adjust_pool_size();
-
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(size) => assert_eq!(size, core_thread_count),
-            Err(_) => {
-                panic!("No pool size change notification received when auto-adjust was disabled.")
-            }
-        }
-
         assert_eq!(runner.cur_thread_count, core_thread_count);
+        assert_eq!(
+            runner.current_pool_size.load(Ordering::Relaxed),
+            core_thread_count
+        );
     }
 }
