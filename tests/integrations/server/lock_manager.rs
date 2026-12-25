@@ -111,25 +111,6 @@ pub(super) fn must_kv_shared_pessimistic_lock(
     assert!(resp.errors.is_empty(), "{:?}", resp.get_errors());
 }
 
-fn force_shared_lock_shrink_only(client: &TikvClient, ctx: Context, key: Vec<u8>, ts: u64) {
-    let mut req = PessimisticLockRequest::default();
-    req.set_context(ctx);
-    let mut mutation = Mutation::default();
-    mutation.set_op(Op::PessimisticLock);
-    mutation.set_key(key.clone());
-    req.set_mutations(vec![mutation].into());
-    req.primary_lock = key;
-    req.start_version = ts;
-    req.for_update_ts = ts;
-    req.lock_ttl = 20;
-    req.is_first_lock = false;
-    req.wait_timeout = 1000;
-    let resp = client.kv_pessimistic_lock(&req).unwrap();
-    assert!(resp.region_error.is_none());
-    assert_eq!(resp.errors.len(), 1);
-    assert!(resp.errors[0].has_locked(), "{:?}", resp.errors[0]);
-}
-
 fn async_pessimistic_lock_resumable(
     client: Arc<TikvClient>,
     ctx: Context,
@@ -532,6 +513,68 @@ fn test_detect_deadlock_when_updating_wait_info() {
 }
 
 #[test]
+fn test_shared_lock_writer_timeout_reopens_admission() {
+    let mut cluster = new_cluster_for_deadlock_test_with_lock_wait_timeout(3, 2000);
+    let key = b"writer-timeout";
+    let (client, ctx) = build_leader_client(&mut cluster, key);
+    must_kv_shared_pessimistic_lock(&client, ctx.clone(), key.to_vec(), 10);
+
+    let mut req = PessimisticLockRequest::default();
+    req.set_context(ctx.clone());
+    req.set_primary_lock(key.to_vec());
+    req.set_start_version(20);
+    req.set_for_update_ts(20);
+    req.set_wait_timeout(1000);
+    let mut mutation = Mutation::default();
+    mutation.set_op(Op::PessimisticLock);
+    mutation.set_key(key.to_vec());
+    req.set_mutations(vec![mutation].into());
+    let writer = client.kv_pessimistic_lock_async(&req).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        let waits = client
+            .get_lock_wait_info(&GetLockWaitInfoRequest::default())
+            .unwrap();
+        if waits
+            .entries
+            .iter()
+            .any(|e| e.txn == 20 && e.wait_for_txn == 10)
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    req.mut_mutations()[0].set_op(Op::SharedPessimisticLock);
+    req.set_start_version(30);
+    req.set_for_update_ts(30);
+    req.set_wait_timeout(-1);
+    let nowait = client.kv_pessimistic_lock(&req).unwrap();
+    assert!(nowait.errors[0].has_locked());
+
+    req.set_wait_timeout(2000);
+    let reader = client.kv_pessimistic_lock(&req).unwrap();
+    assert_eq!(
+        reader.errors[0].get_conflict().get_reason(),
+        WriteConflictReason::PessimisticRetry
+    );
+    let timeout = futures::executor::block_on(writer).unwrap();
+    assert!(timeout.errors[0].has_locked());
+
+    req.set_wait_timeout(-1);
+    let retry = client.kv_pessimistic_lock(&req).unwrap();
+    assert!(
+        !retry.has_region_error() && retry.errors.is_empty(),
+        "{:?}",
+        retry
+    );
+    for ts in [10, 30] {
+        must_kv_pessimistic_rollback(&client, ctx.clone(), key.to_vec(), ts, ts);
+    }
+}
+
+#[test]
 fn test_shared_lock_deadlock_basic() {
     use kvproto::kvrpcpb::PessimisticLockKeyResultType::*;
 
@@ -543,9 +586,6 @@ fn test_shared_lock_deadlock_basic() {
 
     must_kv_shared_pessimistic_lock(&client, ctx.clone(), key1.to_vec(), 10);
     must_kv_shared_pessimistic_lock(&client, ctx.clone(), key2.to_vec(), 20);
-    // Mark both shared-lock sets as shrink-only so waiters can be tracked safely.
-    force_shared_lock_shrink_only(&client, ctx.clone(), key1.to_vec(), 100);
-    force_shared_lock_shrink_only(&client, ctx.clone(), key2.to_vec(), 101);
 
     // txn10 tries to lock key2 and should wait on txn20's shared lock.
     let rx_txn10_k2 = async_pessimistic_lock_resumable(client.clone(), ctx.clone(), key2, 10);
@@ -592,8 +632,6 @@ fn test_shared_lock_deadlock_cleanup_partial_edges() {
 
     must_kv_shared_pessimistic_lock(&client, ctx.clone(), key_a.to_vec(), 10);
     must_kv_shared_pessimistic_lock(&client, ctx.clone(), key_a.to_vec(), 20);
-    // key_a has multiple shared locks; make it shrink-only for deadlock tracking.
-    force_shared_lock_shrink_only(&client, ctx.clone(), key_a.to_vec(), 102);
 
     // txn30 holds key_b to form a cycle later.
     must_kv_pessimistic_lock(&client, ctx.clone(), key_b.to_vec(), 30);
@@ -674,8 +712,6 @@ fn test_shared_lock_deadlock_with_update_waiter() {
 
     must_kv_shared_pessimistic_lock(&client, ctx.clone(), key_a.to_vec(), 10);
     must_kv_shared_pessimistic_lock(&client, ctx.clone(), key_a.to_vec(), 20);
-    // Prepare shared locks on key_a in shrink-only mode.
-    force_shared_lock_shrink_only(&client, ctx.clone(), key_a.to_vec(), 103);
 
     // txn40 holds key_b, then waits on key_a. txn30 also waits on key_a and has
     // higher priority. Keep 40's first wait shorter than 30 so 40 times out

@@ -45,6 +45,10 @@ pub enum ErrorInner {
     #[error("key is locked (backoff or cleanup) {0:?}")]
     KeyIsLocked(kvrpcpb::LockInfo),
 
+    // Return these candidates for resolution without entering lock wait.
+    #[error("shared lock capacity exceeded {0:?}")]
+    SharedLockCapacityExceeded(kvrpcpb::LockInfo),
+
     #[error("{0}")]
     BadFormat(#[source] txn_types::Error),
 
@@ -205,9 +209,6 @@ pub enum ErrorInner {
     #[error("{0}")]
     InvalidMaxTsUpdate(#[from] concurrency_manager::InvalidMaxTsUpdate),
 
-    #[error("key is locked by shared locks without shrink-only flag: {0:?}")]
-    NotInShrinkMode(SharedLocks),
-
     #[error("{0:?}")]
     Other(#[from] Box<dyn error::Error + Sync + Send>),
 }
@@ -218,6 +219,9 @@ impl ErrorInner {
             ErrorInner::Kv(e) => e.maybe_clone().map(ErrorInner::Kv),
             ErrorInner::Codec(e) => e.maybe_clone().map(ErrorInner::Codec),
             ErrorInner::KeyIsLocked(info) => Some(ErrorInner::KeyIsLocked(info.clone())),
+            ErrorInner::SharedLockCapacityExceeded(info) => {
+                Some(ErrorInner::SharedLockCapacityExceeded(info.clone()))
+            }
             ErrorInner::BadFormat(e) => e.maybe_clone().map(ErrorInner::BadFormat),
             ErrorInner::TxnLockNotFound {
                 start_ts,
@@ -363,9 +367,6 @@ impl ErrorInner {
                 ErrorInner::GenerationOutOfOrder(*gen, key.clone(), lock_info.clone()),
             ),
             ErrorInner::InvalidMaxTsUpdate(e) => Some(ErrorInner::InvalidMaxTsUpdate(e.clone())),
-            ErrorInner::NotInShrinkMode(shared_locks) => {
-                Some(ErrorInner::NotInShrinkMode(shared_locks.clone()))
-            }
             ErrorInner::Io(_) | ErrorInner::Other(_) => None,
         }
     }
@@ -452,7 +453,9 @@ impl ErrorCodeExt for Error {
             ErrorInner::Kv(e) => e.error_code(),
             ErrorInner::Io(_) => error_code::storage::IO,
             ErrorInner::Codec(e) => e.error_code(),
-            ErrorInner::KeyIsLocked(_) => error_code::storage::KEY_IS_LOCKED,
+            ErrorInner::KeyIsLocked(_) | ErrorInner::SharedLockCapacityExceeded(_) => {
+                error_code::storage::KEY_IS_LOCKED
+            }
             ErrorInner::BadFormat(e) => e.error_code(),
             ErrorInner::Committed { .. } => error_code::storage::COMMITTED,
             ErrorInner::PessimisticLockRolledBack { .. } => {
@@ -478,7 +481,6 @@ impl ErrorCodeExt for Error {
             ErrorInner::PrimaryMismatch(_) => error_code::storage::PRIMARY_MISMATCH,
             ErrorInner::GenerationOutOfOrder(..) => error_code::storage::GENERATION_OUT_OF_ORDER,
             ErrorInner::InvalidMaxTsUpdate(_) => error_code::storage::INVALID_MAX_TS_UPDATE,
-            ErrorInner::NotInShrinkMode(_) => error_code::storage::KEY_IS_LOCKED,
             ErrorInner::Other(_) => error_code::storage::UNKNOWN,
         }
     }

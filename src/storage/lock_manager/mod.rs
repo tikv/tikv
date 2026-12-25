@@ -44,6 +44,7 @@ pub struct DiagnosticContext {
     /// same statement) Currently it is the encoded SQL digest if the client
     /// is TiDB
     pub resource_group_tag: Vec<u8>,
+    pub requested_lock_mode: kvproto::deadlock::RequestedLockMode,
     /// The tracker is used to track and collect the lock wait details.
     pub tracker: TrackerToken,
 }
@@ -190,6 +191,8 @@ pub trait LockManager: Clone + Send + Sync + 'static {
 #[derive(Clone)]
 pub struct MockLockManager {
     allocated_token: Arc<AtomicU64>,
+    #[cfg(test)]
+    pub(crate) remove_lock_wait_calls: Arc<AtomicU64>,
     waiters: Arc<Mutex<HashMap<LockWaitToken, (KeyLockWaitInfo, CancellationCallback)>>>,
 }
 
@@ -197,6 +200,8 @@ impl MockLockManager {
     pub fn new() -> Self {
         Self {
             allocated_token: Arc::new(AtomicU64::new(1)),
+            #[cfg(test)]
+            remove_lock_wait_calls: Arc::default(),
             waiters: Arc::new(Mutex::new(HashMap::default())),
         }
     }
@@ -234,7 +239,10 @@ impl LockManager for MockLockManager {
 
     fn update_wait_for(&self, _updated_items: Vec<UpdateWaitForEvent>) {}
 
-    fn remove_lock_wait(&self, _token: LockWaitToken) {}
+    fn remove_lock_wait(&self, _token: LockWaitToken) {
+        #[cfg(test)]
+        self.remove_lock_wait_calls.fetch_add(1, Ordering::SeqCst);
+    }
 
     fn dump_wait_for_entries(&self, cb: Callback) {
         cb(vec![])
