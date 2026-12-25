@@ -7,12 +7,24 @@ use prometheus_static_metric::*;
 make_static_metric! {
     pub label_enum MvccConflictKind {
         prewrite_write_conflict,
+        expected_commit_ts_mismatch,
         rolled_back,
         commit_lock_not_found,
         rollback_committed,
         acquire_pessimistic_lock_conflict,
         pipelined_acquire_pessimistic_lock_amend_fail,
         pipelined_acquire_pessimistic_lock_amend_success,
+    }
+
+    pub label_enum RowVersionCheckKind {
+        acquire_pessimistic_lock,
+        prewrite,
+        amend_pessimistic_lock,
+        skip_locked,
+    }
+
+    pub struct RowVersionCheckCounter: LocalIntCounter {
+        "type" => RowVersionCheckKind,
     }
 
     pub label_enum MvccDuplicateCommandKind {
@@ -71,7 +83,18 @@ make_static_metric! {
     }
 }
 
+thread_local! {
+    pub static TLS_ROW_VERSION_CHECKS: RowVersionCheckCounter =
+        RowVersionCheckCounter::from(&MVCC_ROW_VERSION_CHECK_COUNTER);
+}
+
 lazy_static! {
+    static ref MVCC_ROW_VERSION_CHECK_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "tikv_storage_mvcc_row_version_check_total",
+        "Number of row version comparisons and skips per mutation, including retries",
+        &["type"]
+    )
+    .unwrap();
     pub static ref MVCC_VERSIONS_HISTOGRAM: HistogramVec = register_histogram_vec!(
         "tikv_storage_mvcc_versions",
         "Histogram of versions for each key",

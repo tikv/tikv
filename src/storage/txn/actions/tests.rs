@@ -141,9 +141,9 @@ pub fn must_prewrite_put_impl_with_should_not_exist<E: Engine>(
     let mut reader = SnapshotReader::new(ts, snapshot, true);
 
     let mutation = if should_not_exist {
-        Mutation::Insert((Key::from_raw(key), value.to_vec()), assertion)
+        Mutation::Insert((Key::from_raw(key), value.to_vec()), assertion.into())
     } else {
-        Mutation::Put((Key::from_raw(key), value.to_vec()), assertion)
+        Mutation::Put((Key::from_raw(key), value.to_vec()), assertion.into())
     };
     let txn_kind = if for_update_ts.is_zero() {
         TransactionKind::Optimistic(false)
@@ -680,9 +680,9 @@ pub fn must_prewrite_put_err_impl_with_should_not_exist<E: Engine>(
     let mut txn = MvccTxn::new(ts, cm);
     let mut reader = SnapshotReader::new(ts, snapshot, true);
     let mutation = if should_not_exist {
-        Mutation::Insert((Key::from_raw(key), value.to_vec()), assertion)
+        Mutation::Insert((Key::from_raw(key), value.to_vec()), assertion.into())
     } else {
-        Mutation::Put((Key::from_raw(key), value.to_vec()), assertion)
+        Mutation::Put((Key::from_raw(key), value.to_vec()), assertion.into())
     };
     let commit_kind = if secondary_keys.is_some() {
         CommitKind::Async(max_commit_ts.into())

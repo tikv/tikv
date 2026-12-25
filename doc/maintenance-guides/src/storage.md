@@ -111,6 +111,14 @@ High-risk contracts:
 - `mvcc/mod.rs` defines MVCC errors and public surface.
 - `mvcc/reader/*` owns reads, scanners, point getters, and conflict detection.
 - `mvcc/txn.rs` owns write-side MVCC mutation handling.
+- A mutation with `expected_row_version` checks the last committed data
+  version at lock acquisition or prewrite. A missing row has version zero.
+  Prewrite can reuse the result when `skip_if_locked` is set and this transaction
+  holds the pessimistic lock. A missing lock requires comparison during amendment.
+- Keep the value and its commit timestamp together through lock waits. The
+  original request's `return_value_commit_ts` flag controls response encoding.
+  The initial lock command excludes waiting keys from its byte estimate.
+  Resumed batches skip this estimate because they can span resource tags.
 
 ### Raw KV
 
@@ -273,6 +281,14 @@ High-risk contracts:
 
 - scheduler latency, latch wait, and pending-write signals
 - MVCC conflict, read, and GC-related metrics
+  - `tikv_storage_mvcc_conflict_counter{type="expected_commit_ts_mismatch"}`
+    counts rejected comparisons, including attempts that TiDB later retries.
+  - `tikv_storage_mvcc_row_version_check_total` counts each comparison by
+    `type` (`acquire_pessimistic_lock`, `prewrite` including Flush, or
+    `amend_pessimistic_lock`). `skip_locked` counts prewrites that reuse a
+    held lock. An amendment is counted once, even when the request allowed
+    skipping. Scheduler workers flush these local counters on their metrics
+    tick. A single row can contribute at both lock acquisition and prewrite.
 - flow-control and memory-quota behavior
   - `tikv_scheduler_memtable` is refreshed during active `memtable_init` tick
     recovery checks and `tikv_scheduler_l0` is refreshed during L0 recovery

@@ -4233,6 +4233,8 @@ pub mod test_util {
             .unwrap_or_else(|| keys[0].0.clone().to_raw().unwrap());
         let for_update_ts: TimeStamp = for_update_ts.into();
         commands::AcquirePessimisticLock::new(
+            vec![],
+            false,
             keys,
             primary,
             start_ts.into(),
@@ -4508,7 +4510,7 @@ mod tests {
     use errors::extract_key_error;
     use futures::executor::block_on;
     use kvproto::{
-        kvrpcpb::{Assertion, AssertionLevel, CommandPri, Op, PrewriteRequestPessimisticAction::*},
+        kvrpcpb::{AssertionLevel, CommandPri, Op, PrewriteRequestPessimisticAction::*},
         metapb::RegionEpoch,
     };
     use parking_lot::Mutex;
@@ -6008,41 +6010,38 @@ mod tests {
         let writes = vec![
             // (Mutation, StartTS, CommitTS)
             (
-                Mutation::Put((Key::from_raw(b"k"), b"v@1".to_vec()), Assertion::None),
+                Mutation::make_put(Key::from_raw(b"k"), b"v@1".to_vec()),
                 *ts.incr(),
                 *ts.incr(),
             ),
             (
-                Mutation::Put((Key::from_raw(b"k"), b"v@3".to_vec()), Assertion::None),
+                Mutation::make_put(Key::from_raw(b"k"), b"v@3".to_vec()),
                 *ts.incr(),
                 *ts.incr(),
             ),
             (
-                Mutation::Put((Key::from_raw(b"k"), b"v@5".to_vec()), Assertion::None),
+                Mutation::make_put(Key::from_raw(b"k"), b"v@5".to_vec()),
                 *ts.incr(),
                 *ts.incr(),
             ),
             (
-                Mutation::Put((Key::from_raw(b"k"), b"v@7".to_vec()), Assertion::None),
+                Mutation::make_put(Key::from_raw(b"k"), b"v@7".to_vec()),
                 *ts.incr(),
                 *ts.incr(),
             ),
             (
-                Mutation::Delete(Key::from_raw(b"k"), Assertion::None),
+                Mutation::make_delete(Key::from_raw(b"k")),
                 *ts.incr(),
                 *ts.incr(),
             ),
             (
-                Mutation::Put((Key::from_raw(b"k"), b"v@11".to_vec()), Assertion::None),
+                Mutation::make_put(Key::from_raw(b"k"), b"v@11".to_vec()),
                 *ts.incr(),
                 *ts.incr(),
             ),
             // Non-short value
             (
-                Mutation::Put(
-                    (Key::from_raw(b"k"), vec![b'v'; SHORT_VALUE_MAX_LEN + 1]),
-                    Assertion::None,
-                ),
+                Mutation::make_put(Key::from_raw(b"k"), vec![b'v'; SHORT_VALUE_MAX_LEN + 1]),
                 *ts.incr(),
                 *ts.incr(),
             ),
@@ -8524,6 +8523,8 @@ mod tests {
             storage
                 .sched_txn_command(
                     commands::AcquirePessimisticLock::new(
+                        vec![],
+                        false,
                         vec![
                             (Key::from_raw(b"a"), false, false),
                             (Key::from_raw(b"b"), false, false),
@@ -9601,7 +9602,7 @@ mod tests {
         let results_values = |res: Vec<Option<Value>>| {
             PessimisticLockResults(
                 res.into_iter()
-                    .map(PessimisticLockKeyResult::Value)
+                    .map(|v| PessimisticLockKeyResult::Value(v.map(|v| (v, 20.into()))))
                     .collect::<Vec<_>>(),
             )
         };
@@ -9998,61 +9999,30 @@ mod tests {
             (3, true, true),
         ] {
             let key = |i| vec![b'k', case_num, i];
-            let expected_results = if return_values {
-                vec![
-                    Res::Value(Some(b"v1".to_vec())),
-                    Res::LockedWithConflict {
-                        value: Some(b"v2".to_vec()),
-                        conflict_ts: 40.into(),
-                    },
-                    Res::Value(None),
-                    Res::LockedWithConflict {
-                        value: Some(b"v4".to_vec()),
-                        conflict_ts: 40.into(),
-                    },
-                    Res::LockedWithConflict {
-                        value: None,
-                        conflict_ts: 30.into(),
-                    },
-                    Res::Value(Some(b"v6".to_vec())),
-                ]
-            } else if check_existence {
-                vec![
-                    Res::Existence(true),
-                    Res::LockedWithConflict {
-                        value: Some(b"v2".to_vec()),
-                        conflict_ts: 40.into(),
-                    },
-                    Res::Existence(false),
-                    Res::LockedWithConflict {
-                        value: Some(b"v4".to_vec()),
-                        conflict_ts: 40.into(),
-                    },
-                    Res::LockedWithConflict {
-                        value: None,
-                        conflict_ts: 30.into(),
-                    },
-                    Res::Existence(true),
-                ]
-            } else {
-                vec![
-                    Res::Empty,
-                    Res::LockedWithConflict {
-                        value: Some(b"v2".to_vec()),
-                        conflict_ts: 40.into(),
-                    },
-                    Res::Empty,
-                    Res::LockedWithConflict {
-                        value: Some(b"v4".to_vec()),
-                        conflict_ts: 40.into(),
-                    },
-                    Res::LockedWithConflict {
-                        value: None,
-                        conflict_ts: 30.into(),
-                    },
-                    Res::Empty,
-                ]
+            let normal = |value: Option<&[u8]>| {
+                if return_values {
+                    Res::Value(value.map(|v| (v.to_vec(), 20.into())))
+                } else if check_existence {
+                    Res::Existence(value.is_some())
+                } else {
+                    Res::Empty
+                }
             };
+            let conflict = |v: &[u8]| Res::LockedWithConflict {
+                value: Some(Box::new((v.to_vec(), 40.into()))),
+                conflict_ts: 40.into(),
+            };
+            let expected_results = [
+                normal(Some(b"v1")),
+                conflict(b"v2"),
+                normal(None),
+                conflict(b"v4"),
+                Res::LockedWithConflict {
+                    value: None,
+                    conflict_ts: 30.into(),
+                },
+                normal(Some(b"v6")),
+            ];
 
             // k1 & k2
             for (i, k) in &[(0, key(1)), (1, key(2))] {
@@ -10645,6 +10615,8 @@ mod tests {
         storage
             .sched_txn_command(
                 commands::AcquirePessimisticLock::new(
+                    vec![],
+                    false,
                     vec![
                         (Key::from_raw(b"foo"), false, false),
                         (Key::from_raw(&k), false, false),
@@ -10741,6 +10713,8 @@ mod tests {
                 storage
                     .sched_txn_command(
                         commands::AcquirePessimisticLock::new(
+                            vec![],
+                            false,
                             vec![(k.clone(), false, false)],
                             k.to_raw().unwrap(),
                             lock_ts.into(),
@@ -11335,6 +11309,8 @@ mod tests {
         storage
             .sched_txn_command(
                 commands::AcquirePessimisticLock::new(
+                    vec![],
+                    false,
                     vec![(key1.clone(), false, false)],
                     k1.to_vec(),
                     1.into(),
@@ -11359,6 +11335,8 @@ mod tests {
         storage
             .sched_txn_command(
                 commands::AcquirePessimisticLock::new(
+                    vec![],
+                    false,
                     vec![(key2.clone(), false, false)],
                     k2.to_vec(),
                     10.into(),
@@ -11594,6 +11572,8 @@ mod tests {
             ],
 
             command: AcquirePessimisticLock::new(
+                vec![],
+                false,
                 keys.iter()
                     .map(|&it| (Key::from_raw(it), true, false))
                     .collect(),
@@ -11623,6 +11603,8 @@ mod tests {
             ],
 
             command: AcquirePessimisticLock::new(
+                vec![],
+                false,
                 keys.iter()
                     .map(|&it| (Key::from_raw(it), true, false))
                     .collect(),

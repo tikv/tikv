@@ -1,9 +1,40 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
+use kvproto::kvrpcpb::WriteConflictReason;
 use tikv_kv::Snapshot;
 use txn_types::{Key, LastChange, OldValue, TimeStamp, Write, WriteType};
 
-use crate::storage::mvcc::{MvccTxn, Result, SnapshotReader, TxnCommitRecord};
+use crate::storage::mvcc::{
+    ErrorInner, MvccTxn, Result, SnapshotReader, TxnCommitRecord,
+    metrics::{MVCC_CONFLICT_COUNTER, RowVersionCheckKind, TLS_ROW_VERSION_CHECKS},
+};
+
+/// Callers must resolve the Write CF head first: Some is a visible Put,
+/// None means deleted or absent and compares as version zero.
+pub(super) fn check_row_version(
+    kind: RowVersionCheckKind,
+    start_ts: TimeStamp,
+    key: &Key,
+    primary: &[u8],
+    expected: TimeStamp,
+    current: Option<&(Write, TimeStamp)>,
+) -> Result<()> {
+    TLS_ROW_VERSION_CHECKS.with(|checks| checks.get(kind).inc());
+    let actual = current.map_or(TimeStamp::zero(), |(_, ts)| *ts);
+    if actual == expected {
+        return Ok(());
+    }
+    MVCC_CONFLICT_COUNTER.expected_commit_ts_mismatch.inc();
+    Err(ErrorInner::WriteConflict {
+        start_ts,
+        conflict_start_ts: current.map_or(TimeStamp::zero(), |(w, _)| w.start_ts),
+        conflict_commit_ts: actual,
+        key: key.to_raw()?,
+        primary: primary.to_vec(),
+        reason: WriteConflictReason::ExpectedCommitTsMismatch,
+    }
+    .into())
+}
 
 /// Returns the new `LastChange` according to this write record. If it is
 /// unknown from the given write, try iterate to the last change and find the

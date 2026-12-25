@@ -2502,14 +2502,14 @@ txn_command_future!(future_prewrite, PrewriteRequest, PrewriteResponse, (v, resp
 });
 txn_command_future!(future_acquire_pessimistic_lock, PessimisticLockRequest, PessimisticLockResponse,
     (req) {
-        let mode = req.get_wake_up_mode()
+        let (mode, return_value_commit_ts) = (req.get_wake_up_mode(), req.get_return_value_commit_ts())
     };
     (v, resp, tracker) {{
         match v {
             Ok(Ok(res)) => {
                 match mode {
                     PessimisticLockWakeUpMode::WakeUpModeForceLock => {
-                        let (res, error) = res.into_pb();
+                        let (res, error) = res.into_pb(return_value_commit_ts);
                         resp.set_results(res.into());
                         if let Some(e) = error {
                             if let Some(region_error) = extract_region_error_from_error(&e.0) {
@@ -2520,7 +2520,8 @@ txn_command_future!(future_acquire_pessimistic_lock, PessimisticLockRequest, Pes
                         }
                     }
                     PessimisticLockWakeUpMode::WakeUpModeNormal => {
-                        let (values, not_founds) = res.into_legacy_values_and_not_founds();
+                        let (values, not_founds, versions) = res.into_legacy_values(return_value_commit_ts);
+                        resp.set_value_commit_ts(versions);
                         resp.set_values(values.into());
                         resp.set_not_founds(not_founds);
                     }

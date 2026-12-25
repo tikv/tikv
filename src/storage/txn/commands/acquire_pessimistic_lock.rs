@@ -34,6 +34,10 @@ command! {
                 check_existence, lock_only_if_exists, ctx),
         }
         content => {
+            /// Sparse (index into `keys`, expected commit ts) pairs in strictly increasing index order.
+            expected_versions: Vec<(usize, TimeStamp)>,
+            /// Include the optional commit timestamps in response size accounting.
+            return_value_commit_ts: bool,
             /// The set of keys to lock.
             /// (Key, bool, bool) means (key, should_not_exist, is_shared_lock)
             keys: Vec<(Key, bool, bool)>,
@@ -58,6 +62,7 @@ command! {
         }
         in_heap => {
             primary,
+            expected_versions,
             keys,
         }
 }
@@ -132,7 +137,11 @@ impl AcquirePessimisticLock {
             Vec::new()
         };
         let mut non_writing_upgrade_keys = Vec::new();
-        for (k, should_not_exist, is_shared_lock) in keys {
+        let mut expected_versions = self.expected_versions.into_iter().peekable();
+        for (i, (k, should_not_exist, is_shared_lock)) in keys.into_iter().enumerate() {
+            let expected_commit_ts = expected_versions
+                .next_if(|(idx, _)| *idx == i)
+                .map(|(_, ts)| ts);
             let mut blocked_by_admission_gate = false;
             match acquire_pessimistic_lock(
                 &mut txn,
@@ -155,6 +164,7 @@ impl AcquirePessimisticLock {
                         lock_wait_queues.is_some_and(|queues| queues.blocks_shared_admission(key));
                     blocked_by_admission_gate
                 },
+                expected_commit_ts,
             ) {
                 Ok((key_res, old_value, key_locked)) => {
                     if !key_locked && !release_upgrade_keys.is_empty() {
@@ -173,6 +183,7 @@ impl AcquirePessimisticLock {
                 }
                 Err(MvccError(box MvccErrorInner::KeyIsLocked(lock_info))) => {
                     let request_parameters = PessimisticLockParameters {
+                        expected_commit_ts,
                         pb_ctx: ctx.clone(),
                         primary: self.primary.clone(),
                         start_ts,
@@ -250,7 +261,9 @@ impl AcquirePessimisticLock {
 
         let rows = if res.is_ok() { total_keys } else { 0 };
 
-        record_network_out_bytes(res.as_ref().map_or(0, |v| v.estimate_resp_size()));
+        if let Ok(results) = &res {
+            record_network_out_bytes(results.estimate_resp_size(self.return_value_commit_ts));
+        }
         let pr = ProcessResult::PessimisticLockRes { res };
 
         let response_policy = pessimistic_lock_response_policy(&modifies);
@@ -344,6 +357,25 @@ mod tests {
     }
 
     #[test]
+    fn test_sparse_expected_versions() {
+        let mut req = kvrpcpb::PessimisticLockRequest::default();
+        for ts in [None, Some(0), None, Some(110)] {
+            let m = req.mut_mutations().push_default();
+            m.set_op(kvrpcpb::Op::PessimisticLock);
+            if let Some(ts) = ts {
+                m.mut_expected_row_version().set_commit_ts(ts);
+            }
+        }
+        let Command::AcquirePessimisticLock(cmd) = TypedCommand::from(req).cmd else {
+            unreachable!()
+        };
+        assert_eq!(
+            cmd.expected_versions,
+            [(1, TimeStamp::zero()), (3, 110.into())]
+        );
+    }
+
+    #[test]
     fn test_pessimistic_with_return_values() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let mut statistics = Statistics::default();
@@ -402,10 +434,8 @@ mod tests {
             let for_update_ts = start_ts + 50;
             let pk = k1.to_vec();
             let keys = vec![k1, k2, k3, k4, k5];
-            let expects: Vec<PessimisticLockKeyResult> = [Some(v2), Some(v2), None, None, None]
-                .iter()
-                .map(|v| PessimisticLockKeyResult::Value(v.map(|b| b.to_vec())))
-                .collect();
+            let expects = [Some(v2), Some(v2), None, None, None]
+                .map(|v| PessimisticLockKeyResult::Value(v.map(|v| (v.to_vec(), 40.into()))));
             let res = pessimistic_lock(
                 &mut engine,
                 &mut statistics,
@@ -490,6 +520,8 @@ mod tests {
         // A NOWAIT exclusive lock on an open shared wrapper must fail without
         // emitting modifies or flipping the wrapper to shrink-only.
         let nowait_cmd = AcquirePessimisticLock::new(
+            vec![],
+            false,
             vec![(Key::from_raw(key), false, false)],
             pk.to_vec(),
             9.into(),
@@ -701,6 +733,8 @@ mod tests {
 
         let snap = engine.snapshot(Default::default()).unwrap();
         let cmd = AcquirePessimisticLock::new(
+            vec![],
+            false,
             vec![(Key::from_raw(key), false, true)],
             key.to_vec(),
             5.into(),
@@ -755,6 +789,8 @@ mod tests {
         for (keys, allow_lock_with_conflict) in cases {
             let snap = engine.snapshot(Default::default()).unwrap();
             let cmd = AcquirePessimisticLock::new(
+                vec![],
+                false,
                 keys,
                 key_a.to_vec(),
                 5.into(),
@@ -815,17 +851,23 @@ mod tests {
 
         let queues = LockWaitQueues::new(MockLockManager::new());
 
-        // Both synchronous SharedLockLost (wrong primary) and non-writing
-        // `lock_only_if_exists` miss must release the reservation and wake the
-        // blocked reader immediately even with the expiry future unpolled.
-        for (primary, lock_only_if_exists) in
-            [(b"wrong-pk".as_slice(), false), (pk.as_slice(), true)]
-        {
+        // A wrong primary (SharedLockLost), a row version mismatch, and a
+        // lock_only_if_exists miss all leave the upgrade unwritten. Each must
+        // release the reservation and wake the reader without polling the
+        // expiry timer.
+        for (primary, lock_only_if_exists, expected) in [
+            (b"wrong-pk".as_slice(), false, vec![]),
+            (pk.as_slice(), false, vec![(0, 9.into())]),
+            (pk.as_slice(), true, vec![(0, TimeStamp::zero())]),
+        ] {
             let (reader, expiries) = install_upgrade_reservation(&queues, key, 10, 20, Some(30));
             assert_eq!(expiries.len(), 1);
             assert!(queues.has_reservations());
 
+            let seeks = statistics.write.seek;
             let typed = AcquirePessimisticLock::new(
+                expected,
+                false,
                 vec![(Key::from_raw(key), false, false)],
                 primary.to_vec(),
                 10.into(),
@@ -869,6 +911,17 @@ mod tests {
                     }
                     other => panic!("unexpected process result: {:?}", other),
                 }
+            } else if primary == pk {
+                assert!(matches!(
+                    result,
+                    Err(Error(box ErrorInner::Mvcc(MvccError(
+                        box MvccErrorInner::WriteConflict {
+                            reason: kvrpcpb::WriteConflictReason::ExpectedCommitTsMismatch,
+                            ..
+                        },
+                    ))))
+                ));
+                assert_eq!(statistics.write.seek, seeks + 1);
             } else {
                 match result {
                     Err(Error(box ErrorInner::Mvcc(MvccError(
@@ -887,6 +940,9 @@ mod tests {
             expect_write_conflict(&wakeup.unwrap_err().0, 0, 0);
             drop(expiries);
         }
+        crate::storage::mvcc::metrics::TLS_ROW_VERSION_CHECKS.with(|checks| {
+            assert_eq!(checks.acquire_pessimistic_lock.get(), 2);
+        });
     }
 
     fn must_process_acquire_pessimistic_cmd<E: Engine>(
@@ -902,6 +958,8 @@ mod tests {
         let snap = engine.snapshot(Default::default()).unwrap();
         let concurrency_manager = ConcurrencyManager::new_for_test(start_ts.into());
         let cmd = AcquirePessimisticLock::new(
+            vec![],
+            false,
             vec![(Key::from_raw(key), false, shared)],
             pk.to_vec(),
             start_ts.into(),

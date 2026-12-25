@@ -1427,6 +1427,7 @@ pub(crate) mod tests {
             );
 
             let parameters = PessimisticLockParameters {
+                expected_commit_ts: None,
                 pb_ctx: Default::default(),
                 primary: key.to_owned(),
                 start_ts,
