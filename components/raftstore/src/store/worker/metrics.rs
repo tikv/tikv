@@ -53,6 +53,7 @@ make_static_metric! {
         peer_id_mismatch,
         term_mismatch,
         lease_expire,
+        ptp_fence,
         no_region,
         no_lease,
         epoch,
