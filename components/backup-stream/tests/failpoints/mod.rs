@@ -27,7 +27,7 @@ mod all {
             keys::{KeyValue, MetaKey},
             store::{Keys, MetaStore},
         },
-        router::{FlushState, StreamTaskHandler, TaskSelector},
+        router::{CollectorHandle, FlushState, TaskSelector},
     };
     use encryption::{FileConfig, MasterKeyConfig};
     use futures::executor::block_on;
@@ -85,6 +85,7 @@ mod all {
             suite.must_register_task(1, "test_basic");
             suite.sync();
             let round2 = suite.write_records(256, 128, 1).await;
+            suite.resolve_regions();
             suite.force_flush_files("test_basic");
             suite.wait_for_flush();
             (round1, round2)
@@ -122,12 +123,13 @@ mod all {
             })
         });
         suite.run(|| {
-            Task::ModifyObserve(backup_stream::ObserveOp::Start {
+            Task::ModifyObserve(backup_stream::ObserveOp::BecomeLeader {
                 region: suite.cluster.get_region(&make_record_key(1, 886)),
             })
         });
         fail::cfg("scan_after_get_snapshot", "off").unwrap();
         std::thread::sleep(Duration::from_secs(1));
+        suite.resolve_regions();
         suite.force_flush_files("frequent_initial_scan");
         suite.wait_for_flush();
         std::thread::sleep(Duration::from_secs(1));
@@ -135,19 +137,34 @@ mod all {
         assert!(c > commit_ts.into_inner(), "{} vs {}", c, commit_ts);
     }
 
-    #[test]
-    fn initial_region_scan_does_not_deadlock_when_operator_queue_fills() {
-        defer! {{
-            fail::remove("log_backup_region_operator_buffer_size");
-        }}
-        fail::cfg("log_backup_region_operator_buffer_size", "return(2)").unwrap();
+    fn block_at(
+        name: &str,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        let (started_tx, started_rx) = sync_channel(1);
+        let (release_tx, release_rx) = sync_channel(1);
+        let release_rx = Mutex::new(release_rx);
+        fail::cfg_callback(name, move || {
+            started_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap();
+        })
+        .unwrap();
+        (started_rx, release_tx)
+    }
 
+    #[test]
+    fn register_regions_while_checkpoint_lookup_is_blocked() {
         let mut suite = SuiteBuilder::new_named("initial_region_scan_no_deadlock")
             .nodes(1)
             .build();
-        // This is the #19615 pattern scaled down: more leader regions than the
-        // subscription operator queue can hold. Without a nonblocking handoff
-        // from the region collector, registration waits forever here.
+        defer! { fail::remove("get_last_checkpoint_of") }
+        let (started, release) = block_at("get_last_checkpoint_of");
         for i in 1..=8 {
             suite.must_split(&make_split_key_at_record(1, i * 10));
         }
@@ -160,13 +177,22 @@ mod all {
         ))
         .unwrap();
 
-        assert!(
-            suite.wait_with_router_timeout(
-                move |r| r.get_task_handler(task).is_ok(),
-                Duration::from_secs(30),
-            ),
-            "log backup task registration did not finish; region initialization may be deadlocked"
-        );
+        let timeout = Duration::from_secs(10);
+        started.recv_timeout(timeout).unwrap();
+        // The scan pool is waiting for the first checkpoint. Endpoint must
+        // finish registering the remaining Regions and resolve without them.
+        let (tx, rx) = sync_channel(1);
+        suite.run(|| {
+            let tx = tx.clone();
+            Task::ModifyObserve(backup_stream::ObserveOp::ResolveRegions {
+                min_ts: suite.tso(),
+                callback: Box::new(move |r| tx.send(r.resolve_results().len()).unwrap()),
+            })
+        });
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), 0);
+        fail::remove("get_last_checkpoint_of");
+        release.send(()).unwrap();
+        suite.resolve_regions();
         suite.cluster.shutdown();
     }
     #[test]
@@ -180,6 +206,7 @@ mod all {
         suite.must_register_task(1, "region_failure");
         suite.must_shuffle_leader(1);
         let keys2 = run_async_test(suite.write_records(256, 128, 1));
+        suite.resolve_regions();
         suite.force_flush_files("region_failure");
         suite.wait_for_flush();
         suite.check_for_write_records(
@@ -204,6 +231,7 @@ mod all {
         .unwrap();
         suite.must_register_task(1, "initial_scan_failure");
         let keys2 = run_async_test(suite.write_records(256, 128, 1));
+        suite.resolve_regions();
         suite.force_flush_files("initial_scan_failure");
         suite.wait_for_flush();
         suite.check_for_write_records(
@@ -232,6 +260,7 @@ mod all {
         let keys2 = run_async_test(suite.write_records(256, 128, 1));
         // Let's make sure the retry has been triggered...
         std::thread::sleep(Duration::from_secs(2));
+        suite.resolve_regions();
         suite.force_flush_files("fail_to_refresh_region");
         suite.wait_for_flush();
         suite.check_for_write_records(
@@ -298,6 +327,7 @@ mod all {
         suite.sync();
         suite.wait_with_router(move |r| r.get_task_handler("retry_abort").is_ok());
         let items = run_async_test(suite.write_records(0, 128, 1));
+        suite.resolve_regions();
         suite.force_flush_files("retry_abort");
         suite.wait_for_flush();
         suite.check_for_write_records(suite.flushed_files.path(), items.iter().map(Vec::as_slice));
@@ -323,6 +353,7 @@ mod all {
         // Let's wait enough time for observing the split operation.
         std::thread::sleep(Duration::from_secs(2));
         let round2 = run_async_test(suite.write_records(256, 128, 1));
+        suite.resolve_regions();
         suite.force_flush_files("failure_and_split");
         suite.wait_for_flush();
         suite.check_for_write_records(
@@ -332,6 +363,274 @@ mod all {
         let cp = suite.global_checkpoint();
         assert!(cp > 512, "it is {}", cp);
         suite.cluster.shutdown();
+    }
+
+    #[test]
+    fn flush_now_includes_apply_already_queued_on_endpoint() {
+        let task = "flush_queued_apply";
+        let mut suite = SuiteBuilder::new_named(task)
+            .cfg(|c| c.num_threads = 4)
+            .nodes(1)
+            .build();
+        suite.must_register_task(1, task);
+        suite.resolve_regions();
+
+        // Hold a committed batch between resolver update and Data enqueue.
+        let (started, applying) = sync_channel(1);
+        let (release, gate) = sync_channel(1);
+        let gate = Mutex::new(gate);
+        fail::cfg_callback("log_backup_batch_delay", move || {
+            started.send(()).unwrap();
+            gate.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap();
+        })
+        .unwrap();
+        defer! { fail::remove("log_backup_batch_delay") }
+        let records = run_async_test(suite.write_records(0, 1, 1));
+        applying.recv_timeout(Duration::from_secs(10)).unwrap();
+        suite.for_each_log_backup_cli(|_, client| {
+            let mut response = client.flush_now_async(Default::default()).unwrap();
+            let early = run_async_test(async {
+                tokio::time::timeout(Duration::from_secs(1), &mut response).await
+            });
+            release.send(()).unwrap();
+            assert!(
+                early.is_err(),
+                "FlushNow overtook an apply batch: {early:?}"
+            );
+            let result = block_on(response).unwrap();
+            assert!(result.results[0].success);
+        });
+        suite.check_for_write_records(
+            suite.flushed_files.path(),
+            records.iter().map(Vec::as_slice),
+        );
+    }
+
+    #[test]
+    fn apply_enqueues_without_waiting_for_temp_file() {
+        let task = "apply_without_ack";
+        let mut suite = SuiteBuilder::new_named(task)
+            .nodes(1)
+            .cfg(|cfg| cfg.num_threads = 4)
+            .build();
+        suite.must_register_task(1, task);
+        run_async_test(suite.force_flush_files_and_wait(task));
+
+        let (started, writing) = sync_channel(1);
+        let (resume, wait) = sync_channel(1);
+        let wait = Mutex::new(wait);
+        fail::cfg_callback("before_generate_temp_file", move || {
+            started.send(()).unwrap();
+            wait.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap();
+        })
+        .unwrap();
+        defer! { fail::remove("before_generate_temp_file") }
+        // One short value produces a single write to CF_WRITE.
+        let records = run_async_test(suite.write_records(0, 1, 1));
+        writing.recv_timeout(Duration::from_secs(10)).unwrap();
+        let flush = suite.force_flush_files_and_wait(task);
+        // Endpoint can process ForceFlush while the collector is in on_data.
+        // The queued data must still precede the flush in the output.
+        let progressed = suite.wait_with_timeout(|_| true, Duration::from_secs(5));
+        resume.send(()).unwrap();
+        assert!(progressed);
+        run_async_test(flush);
+        suite.check_for_write_records(
+            suite.flushed_files.path(),
+            records.iter().map(Vec::as_slice),
+        );
+    }
+
+    #[test]
+    fn write_error_during_upload() {
+        let task = "write_error_during_upload";
+        let mut suite = SuiteBuilder::new_named(task)
+            .nodes(1)
+            .cfg(|cfg| {
+                cfg.num_threads = 4;
+                cfg.min_ts_interval = ReadableDuration::days(1);
+            })
+            .build();
+        let cli = suite.get_meta_cli();
+        let mut definition = suite.simple_task(task);
+        // Write directly to the temp file so the error occurs before seal.
+        definition
+            .info
+            .set_compression_type(kvproto::brpb::CompressionType::Unknown);
+        run_async_test(cli.insert_task_with_range(
+            &definition,
+            &[(&make_table_key(1, b""), &make_table_key(2, b""))],
+        ))
+        .unwrap();
+        suite.wait_with_router(move |r| r.has_task(task));
+        run_async_test(suite.force_flush_files_and_wait(task));
+
+        fail::cfg("after_moving_to_flushing_files", "pause").unwrap();
+        defer! { fail::remove("after_moving_to_flushing_files") }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        suite.run(|| Task::ForceFlush(TaskSelector::All, tx.clone()));
+        drop(tx);
+        assert!(task_handler(&suite, task).is_flushing());
+
+        std::fs::remove_dir(suite.temp_files.path().join("1").join(task)).unwrap();
+        fail::cfg("log_backup_always_swap_out", "return").unwrap();
+        defer! { fail::remove("log_backup_always_swap_out") }
+        run_async_test(suite.write_records(0, 1, 1));
+
+        let timeout = Duration::from_secs(10);
+        let result = run_async_test(async {
+            tokio::time::timeout(timeout, rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        assert!(
+            result
+                .error
+                .unwrap()
+                .to_string()
+                .contains("waiting to be paused")
+        );
+        fail::remove("after_moving_to_flushing_files");
+        assert!(suite.wait_with_router_timeout(move |r| !r.has_task(task), timeout));
+        let err = run_async_test(cli.get_last_error_of(task, 1))
+            .unwrap()
+            .unwrap();
+        assert!(err.error_message.contains("failed to record event"));
+        assert_eq!(suite.global_checkpoint(), 0);
+    }
+
+    #[test]
+    fn scan_locks_after_live_unlock() {
+        let task = "scan_locks_after_live_unlock";
+        let mut suite = SuiteBuilder::new_named(task)
+            .nodes(1)
+            .cfg(|cfg| {
+                cfg.num_threads = 4;
+                cfg.min_ts_interval = ReadableDuration::days(1);
+                // Each short-value prewrite produces a lock-only batch and hits quota.
+                cfg.initial_scan_pending_memory_quota = ReadableSize(1);
+            })
+            .build();
+        let first = make_record_key(1, 1);
+        let second = make_record_key(1, 2);
+        let first_ts = suite.tso();
+        let second_ts = suite.tso();
+        for (key, ts) in [(&first, first_ts), (&second, second_ts)] {
+            suite.must_kv_prewrite(
+                1,
+                vec![mutation(key.clone(), Suite::PROMISED_SHORT_VALUE.to_vec())],
+                key.clone(),
+                ts,
+            );
+        }
+
+        let timeout = Duration::from_secs(10);
+        let (snapshot, resume) = block_at("scan_after_get_snapshot");
+        defer! { fail::remove("scan_after_get_snapshot") }
+        let (writing, release) = block_at("before_generate_temp_file");
+        defer! { fail::remove("before_generate_temp_file") }
+        let (batch, batches) = std::sync::mpsc::channel();
+        fail::cfg_callback("scan_and_async_send::about_to_consume", move || {
+            batch.send(()).unwrap();
+        })
+        .unwrap();
+        defer! { fail::remove("scan_and_async_send::about_to_consume") }
+
+        suite.must_register_task(1, task);
+        snapshot.recv_timeout(timeout).unwrap();
+        let commit_ts = suite.tso();
+        suite.just_commit_a_key(first.clone(), first_ts, commit_ts);
+        // The unlock has reached Endpoint, but Collector is still writing the commit.
+        writing.recv_timeout(timeout).unwrap();
+        resume.send(()).unwrap();
+        batches.recv_timeout(timeout).unwrap();
+        // Forward the barrier even though no data survives lock filtering.
+        let early = batches.recv_timeout(Duration::from_millis(500));
+        release.send(()).unwrap();
+        assert_eq!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+        batches.recv_timeout(timeout).unwrap();
+        suite.resolve_regions();
+        run_async_test(suite.force_flush_files_and_wait(task));
+        // Replay must remove exactly the lock committed after the snapshot.
+        assert_eq!(suite.global_checkpoint(), second_ts.into_inner());
+        let encoded = Key::from_raw(&first).append_ts(commit_ts);
+        suite.check_for_write_records(
+            suite.flushed_files.path(),
+            std::iter::once(encoded.as_encoded().as_slice()),
+        );
+    }
+
+    #[test]
+    fn stale_scan_data_after_resume() {
+        let task = "stale_scan_after_resume";
+        let mut suite = SuiteBuilder::new_named(task)
+            .nodes(1)
+            .cfg(|cfg| {
+                cfg.num_threads = 4;
+                cfg.initial_scan_concurrency = 2;
+            })
+            .build();
+        let records = run_async_test(suite.write_records(0, 1, 1));
+        let timeout = Duration::from_secs(10);
+        // Pause after the old scan's last cancellation check but before it
+        // schedules ScanData. The new scan observes the same Region and range.
+        let point = "scan_and_async_send::about_to_consume";
+        let (ready, release) = block_at(point);
+        defer! { fail::remove(point) }
+        suite.must_register_task(1, task);
+        ready.recv_timeout(timeout).unwrap();
+        fail::remove(point);
+        let cli = suite.get_meta_cli();
+        run_async_test(cli.pause(task)).unwrap();
+        assert!(suite.wait_with_router_timeout(move |r| !r.has_task(task), timeout));
+        run_async_test(cli.resume(task)).unwrap();
+        assert!(suite.wait_with_router_timeout(move |r| r.has_task(task), timeout));
+        suite.resolve_regions();
+        run_async_test(suite.force_flush_files_and_wait(task));
+        suite.check_for_write_records(
+            suite.flushed_files.path(),
+            records.iter().map(Vec::as_slice),
+        );
+
+        // The new Collector already has the record. A stale batch must never
+        // reach its temp files, even with an identical task name.
+        let written = Arc::new(AtomicBool::new(false));
+        let recorded = written.clone();
+        fail::cfg_callback("before_generate_temp_file", move || {
+            recorded.store(true, Ordering::SeqCst);
+        })
+        .unwrap();
+        defer! { fail::remove("before_generate_temp_file") }
+        release.send(()).unwrap();
+        assert!(suite.wait_with_timeout(
+            |ep| ep.initial_scan_semaphore.available_permits() == 2,
+            timeout
+        ));
+        run_async_test(suite.force_flush_files_and_wait(task));
+        assert!(!written.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn idle_subscriber_disconnects_without_flush() {
+        use backup_stream::metrics::ACTIVE_SUBSCRIPTION_NUMBER;
+
+        let task = "idle_subscriber";
+        let suite = SuiteBuilder::new_named(task).nodes(1).build();
+        suite.must_register_task(1, task);
+        let timeout = Duration::from_secs(10);
+        suite.for_each_log_backup_cli(|_, client| {
+            let mut stream = client.subscribe_flush_event(&Default::default()).unwrap();
+            assert!(suite.wait_with_timeout(|_| ACTIVE_SUBSCRIPTION_NUMBER.get() == 1, timeout));
+            stream.cancel();
+            assert!(suite.wait_with_timeout(|_| ACTIVE_SUBSCRIPTION_NUMBER.get() == 0, timeout));
+        });
     }
 
     #[test]
@@ -354,6 +653,7 @@ mod all {
         })
         .unwrap();
         suite.must_register_task(1, "memory_quota");
+        suite.resolve_regions();
         suite.force_flush_files("memory_quota");
         suite.wait_for_flush();
         suite.check_for_write_records(
@@ -402,6 +702,7 @@ mod all {
             .unwrap();
             defer! { fail::remove("after_moving_to_flushing_files") }
             let _pause = gate.lock().unwrap();
+            suite.resolve_regions();
             suite.force_flush_files("resolve_during_flushing");
             commit_ts = suite.tso();
             for _ in &suite.endpoints {
@@ -422,7 +723,7 @@ mod all {
                     Box::new(move || tx.send(()).unwrap()),
                     Box::new(move |ep| {
                         let ep = ep.downcast_mut::<super::TestEndpoint>().unwrap();
-                        ep.checkpoint_mgr
+                        ep.task_observer
                             .get_resolved_ts()
                             .is_some_and(|ts| ts > commit_ts)
                     }),
@@ -436,6 +737,7 @@ mod all {
         // transfer the leader, make sure everything has been flushed.
         suite.must_shuffle_leader(1);
         suite.wait_with(|cfg| cfg.initial_scan_semaphore.available_permits() > 0);
+        suite.resolve_regions();
         suite.force_flush_files("resolve_during_flushing");
         suite.wait_for_flush();
         let enc_key = Key::from_raw(&key).append_ts(commit_ts);
@@ -448,6 +750,10 @@ mod all {
     #[test]
     fn commit_during_flushing() {
         let mut suite = SuiteBuilder::new_named("commit_during_flushing")
+            .cfg(|cfg| {
+                cfg.min_ts_interval = ReadableDuration::days(1);
+                cfg.num_threads = 4;
+            })
             .nodes(1)
             .build();
         suite.must_register_task(1, "commit_during_flushing");
@@ -462,16 +768,20 @@ mod all {
             key.clone(),
             start_ts,
         );
-        fail::cfg("subscription_manager_resolve_regions", "pause").unwrap();
+        suite.resolve_regions();
         let commit_ts = suite.tso();
-        suite.force_flush_files("commit_during_flushing");
-        suite.sync();
-        suite.sync();
-        fail::cfg("log_backup_batch_delay", "return(2000)").unwrap();
+        fail::cfg("subscription_manager_resolve_regions", "pause").unwrap();
+        defer! { fail::remove("subscription_manager_resolve_regions") }
+        suite.run(|| Task::RegionCheckpointsOp(RegionCheckpointOperation::PrepareMinTsForResolve));
         suite.just_commit_a_key(key.clone(), start_ts, commit_ts);
-        fail::remove("subscription_manager_resolve_regions");
-        suite.wait_for_flush();
         let enc_key = Key::from_raw(&key).append_ts(commit_ts);
+        // A forced flush can finish while the next resolve is blocked.
+        run_async_test(suite.force_flush_files_and_wait("commit_during_flushing"));
+        assert_eq!(suite.global_checkpoint(), start_ts.into_inner());
+        fail::remove("subscription_manager_resolve_regions");
+        suite.resolve_regions();
+        // Even without new data a later flush can publish the new checkpoint.
+        run_async_test(suite.force_flush_files_and_wait("commit_during_flushing"));
         assert!(
             suite.global_checkpoint() > commit_ts.into_inner(),
             "{} {:?}",
@@ -543,6 +853,7 @@ mod all {
 
         fail::remove("log_backup_always_swap_out");
 
+        suite.resolve_regions();
         suite.force_flush_files("encryption");
         suite.sync();
         suite.wait_for_flush();
@@ -552,7 +863,7 @@ mod all {
         );
     }
 
-    fn task_handler(suite: &Suite, task: &'static str) -> Arc<StreamTaskHandler> {
+    fn task_handler(suite: &Suite, task: &'static str) -> Arc<CollectorHandle> {
         let (tx, rx) = sync_channel(1);
         suite.wait_with_router(move |router| {
             tx.send(router.get_task_handler(task).unwrap()).unwrap();
@@ -564,8 +875,6 @@ mod all {
     #[test]
     fn pause_and_resume() {
         let task = "pause_and_resume";
-        // The endpoint gets half the threads. The checkpoint failpoint blocks
-        // one worker, so the pause watcher needs a second worker.
         let mut suite = SuiteBuilder::new_named(task)
             .nodes(1)
             .cfg(|cfg| {
@@ -583,18 +892,7 @@ mod all {
         let cli = suite.get_meta_cli();
         let timeout = Duration::from_secs(10);
         {
-            let (started_tx, started_rx) = sync_channel(1);
-            let (release_tx, release_rx) = sync_channel(1);
-            let release_rx = Mutex::new(release_rx);
-            fail::cfg_callback("get_last_checkpoint_of", move || {
-                started_tx.send(()).unwrap();
-                release_rx
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(Duration::from_secs(30))
-                    .unwrap();
-            })
-            .unwrap();
+            let (started_rx, release_tx) = block_at("get_last_checkpoint_of");
             defer! { fail::remove("get_last_checkpoint_of") }
 
             suite.must_register_task(1, task);
@@ -604,8 +902,8 @@ mod all {
             release_tx.send(()).unwrap();
         }
 
-        // Let the old Start and any scan it launched finish while the router
-        // has no ranges. Only a fresh scan on resume can back up the records.
+        // The paused task has no subscriptions, even if the old lookup is
+        // still returning. Only a fresh scan on resume can back up the records.
         let (tx, rx) = sync_channel(1);
         suite.run(|| {
             let tx = tx.clone();
@@ -617,12 +915,14 @@ mod all {
         rx.recv_timeout(timeout).unwrap();
         // An earlier resume retry must not restart a task paused again since.
         suite.wait_with(move |ep| {
-            ep.on_resume(task.to_owned());
+            ep.task_observer
+                .on_resume(task.to_owned(), &mut ep.range_router);
             true
         });
         assert!(suite.wait_with_router_timeout(move |router| !router.has_task(task), timeout));
         run_async_test(cli.resume(task)).unwrap();
         assert!(suite.wait_with_router_timeout(move |router| router.has_task(task), timeout));
+        suite.resolve_regions();
         run_async_test(suite.force_flush_files_and_wait(task));
         suite.check_for_write_records(suite.flushed_files.path(), keys.iter().map(Vec::as_slice));
     }
@@ -669,14 +969,17 @@ mod all {
         let resolved = || {
             Task::RegionCheckpointsOp(RegionCheckpointOperation::Resolved {
                 instance_id: old.instance_id(),
-                checkpoints: checkpoints.clone(),
+                resolved: backup_stream::ResolvedRegions::new(
+                    TimeStamp::zero(),
+                    checkpoints.clone(),
+                ),
                 start_time: Instant::now(),
             })
         };
         suite.run(resolved);
         assert!(suite.wait_with_timeout(
             move |ep| {
-                ep.checkpoint_mgr
+                ep.task_observer
                     .get_resolved_ts()
                     .is_some_and(|ts| ts.into_inner() > published)
             },
@@ -689,24 +992,33 @@ mod all {
             .unwrap()
             .unwrap();
         suite.wait_with(move |ep| {
-            ep.on_resume(task.to_owned());
-            ep.on_register(definition.clone());
+            ep.task_observer
+                .on_resume(task.to_owned(), &mut ep.range_router);
+            ep.task_observer
+                .on_register(definition.clone(), &mut ep.range_router);
             true
         });
         assert!(Arc::ptr_eq(&old, &task_handler(suite, task)));
 
         // The 31st failure triggers a fatal pause. Keep the report failing
-        // so the handler stays registered while more writes arrive.
+        // so the collector stays registered while more writes arrive.
         for _ in 0..30 {
             fail_flush(suite);
         }
-        assert_eq!(old.try_start_flush(), Err(FlushState::PendingPause));
-        let size = old.total_size();
+        assert_eq!(old.flush_state(), Some(FlushState::PendingPause));
+        let wrote = Arc::new(AtomicBool::new(false));
+        let flag = wrote.clone();
+        fail::cfg_callback("before_generate_temp_file", move || {
+            flag.store(true, Ordering::SeqCst);
+        })
+        .unwrap();
+        defer! { fail::remove("before_generate_temp_file") }
         unflushed.extend(run_async_test(suite.write_records(12, 2, 1)));
         let mut rx = force_flush(suite);
+        // Inspect runs after Data and ForceFlush in the collector mailbox.
         suite.sync();
-        assert_eq!(old.total_size(), size);
-        // No flush can complete while the pause report is pending.
+        assert_eq!(old.flush_state(), Some(FlushState::PendingPause));
+        assert!(!wrote.load(Ordering::SeqCst));
         let error = rx.try_recv().unwrap().error.unwrap();
         assert!(error.to_string().contains("waiting to be paused"));
         assert!(rx.is_closed());
@@ -719,6 +1031,8 @@ mod all {
         defer! { fail::remove("failed_to_get_task") }
         run_async_test(suite.get_meta_cli().resume(task)).unwrap();
         assert!(suite.wait_with_router_timeout(move |router| router.has_task(task), timeout));
+        // Holding a sender across pause/resume must not keep the actor alive.
+        assert_eq!(old.flush_state(), None);
         // A retry from the old instance must not pause the resumed task.
         suite.run(|| {
             Task::FatalError(
@@ -728,12 +1042,13 @@ mod all {
         });
         suite.run(resolved);
         assert!(suite.wait_with_timeout(
-            |ep| ep.checkpoint_mgr.get_resolved_ts().is_none(),
+            |ep| ep.task_observer.get_resolved_ts().is_none(),
             Duration::from_secs(5),
         ));
-        assert_eq!(suite.global_checkpoint(), published);
+        assert_eq!(suite.global_checkpoint(), 0);
         assert!(!run_async_test(suite.get_meta_cli().check_task_paused(task)).unwrap());
         drop(old);
+        suite.resolve_regions();
         run_async_test(suite.force_flush_files_and_wait(task));
         suite.check_for_write_records(
             suite.flushed_files.path(),
@@ -747,8 +1062,10 @@ mod all {
         suite.must_register_task(1, "test_fatal_error");
         suite.sync();
         run_async_test(suite.write_records(0, 1, 1));
+        suite.resolve_regions();
         suite.force_flush_files("test_fatal_error");
         suite.wait_for_flush();
+        let checkpoint = suite.global_checkpoint();
         run_async_test(suite.advance_global_checkpoint("test_fatal_error")).unwrap();
         fail::cfg("log-backup-upload-error", "1*return(not my fault)->off").unwrap();
         let (victim, endpoint) = suite.endpoints.iter().next().unwrap();
@@ -808,7 +1125,7 @@ mod all {
             run_async_test(suite.get_meta_cli().check_task_paused("test_fatal_error")).unwrap();
         assert!(paused);
         let safepoints = suite.cluster.pd_client.gc_safepoints.rl();
-        let checkpoint = suite.global_checkpoint();
+        assert_eq!(suite.global_checkpoint(), 0);
 
         assert!(
             safepoints.iter().any(|sp| {
@@ -886,6 +1203,7 @@ mod all {
         })
         .unwrap();
         defer! { fail::remove("before_update_flush_safe_point") }
+        suite.resolve_regions();
         suite.force_flush_files(task);
         uploaded.recv_timeout(Duration::from_secs(10)).unwrap();
         // A new flush reuses the checkpoint read before uploading, even
@@ -896,7 +1214,7 @@ mod all {
         suite.run(|| Task::RegionCheckpointsOp(RegionCheckpointOperation::PrepareMinTsForResolve));
         let resolved = suite.wait_with_timeout(
             move |ep| {
-                ep.checkpoint_mgr
+                ep.task_observer
                     .get_resolved_ts()
                     .is_some_and(|ts| ts > next)
             },
@@ -924,6 +1242,7 @@ mod all {
         suite.must_register_task(1, task);
         let first = run_async_test(suite.write_records(0, 2, 1));
         let first_ts = suite.tso();
+        suite.resolve_regions();
 
         // Simulate a successful PUT whose response was lost. Retrying must
         // preserve the original manifest, including the generated log paths.
@@ -960,7 +1279,7 @@ mod all {
         suite.run(|| Task::RegionCheckpointsOp(RegionCheckpointOperation::PrepareMinTsForResolve));
         assert!(suite.wait_with_timeout(
             move |ep| {
-                ep.checkpoint_mgr
+                ep.task_observer
                     .get_resolved_ts()
                     .is_some_and(|ts| ts > second_ts)
             },
@@ -990,9 +1309,53 @@ mod all {
 
     // Unload releases the waiter before an in-flight upload finishes. The
     // upload drops its handler after scheduling cleanup and completion.
-    fn wait_for_old_flush(suite: &Suite, old: Weak<StreamTaskHandler>) {
+    fn wait_for_old_flush(suite: &Suite, old: Weak<CollectorHandle>) {
         assert!(suite.wait_with_timeout(move |_| old.strong_count() == 0, Duration::from_secs(30)));
         suite.sync();
+    }
+
+    #[test]
+    fn pause_before_upload_cancels_only_the_old_flush() {
+        let task = "pause_before_upload";
+        let mut suite = SuiteBuilder::new_named(task)
+            .nodes(1)
+            .cfg(|cfg| cfg.num_threads = 4)
+            .build();
+        suite.must_register_task(1, task);
+        let records = run_async_test(suite.write_records(0, 1, 1));
+        suite.resolve_regions();
+
+        let timeout = Duration::from_secs(10);
+        let (paused, release) = block_at("delay_on_flush");
+        defer! { fail::remove("delay_on_flush") }
+        let (upload, uploads) = std::sync::mpsc::channel();
+        fail::cfg_callback("after_moving_to_flushing_files", move || {
+            upload.send(()).unwrap()
+        })
+        .unwrap();
+        defer! { fail::remove("after_moving_to_flushing_files") }
+        let old = Arc::downgrade(&task_handler(&suite, task));
+        suite.force_flush_files(task);
+        paused.recv_timeout(timeout).unwrap();
+
+        // Release the old batch only after a same-name registration exists.
+        let cli = suite.get_meta_cli();
+        run_async_test(cli.pause(task)).unwrap();
+        assert!(suite.wait_with_router_timeout(move |r| !r.has_task(task), timeout));
+        run_async_test(cli.resume(task)).unwrap();
+        assert!(suite.wait_with_router_timeout(move |r| r.has_task(task), timeout));
+        fail::remove("delay_on_flush");
+        release.send(()).unwrap();
+        wait_for_old_flush(&suite, old);
+        assert!(uploads.try_recv().is_err());
+
+        suite.resolve_regions();
+        run_async_test(suite.force_flush_files_and_wait(task));
+        uploads.try_recv().unwrap();
+        suite.check_for_write_records(
+            suite.flushed_files.path(),
+            records.iter().map(Vec::as_slice),
+        );
     }
 
     #[test]
@@ -1020,6 +1383,7 @@ mod all {
         run_async_test(suite.write_records(0, 1, 1));
 
         let old = Arc::downgrade(&task_handler(&suite, task));
+        suite.resolve_regions();
         suite.force_flush_files(task);
         paused_rx
             .recv_timeout(Duration::from_secs(10))
@@ -1077,6 +1441,7 @@ mod all {
         run_async_test(suite.write_records(0, 1, 1));
 
         let old = Arc::downgrade(&task_handler(&suite, task));
+        suite.resolve_regions();
         suite.force_flush_files(task);
         update_paused_rx
             .recv_timeout(Duration::from_secs(10))
