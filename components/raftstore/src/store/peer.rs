@@ -5307,7 +5307,16 @@ where
         let peer = match peers.len() {
             0 => transfer_leader.get_peer(),
             1 => peers.first().unwrap(),
-            _ => peers.choose(&mut rand::thread_rng()).unwrap(),
+            // Several peers are equally caught up. `peer` is the one PD
+            // prefers, for example the one on the store with the lowest read
+            // load, so take it if it is one of them. A PD without a preference
+            // sets `peer` to a random one of `peers`, which keeps the choice
+            // random.
+            _ => peers
+                .iter()
+                .find(|p| p.id == transfer_leader.get_peer().id)
+                .copied()
+                .unwrap_or_else(|| peers.choose(&mut rand::thread_rng()).unwrap()),
         };
 
         let transferred = if peer.id == self.peer.id {
