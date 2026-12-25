@@ -58,6 +58,17 @@ High-risk contracts:
 - `ProcessResult` and callback completion semantics
 - `TxnStatusCache` and max-ts related assumptions
 - raw KV API version and TTL rules from `config.rs`
+- transactional resource-metering ranges use raw keys normalized to forward
+  `[lower, upper)` bounds. Point gets retain Region-level accounting. Batch
+  gets with at least two distinct keys attribute CPU to `[min, max + 0x00)`,
+  where the zero byte is appended to the raw maximum. Merged point gets use
+  this range only when the store, Region, and peer match across the batch.
+  For mixed-Region `batch_get_command` batches, the CPU tag charges the entire
+  batch to the Region of one randomly sampled request.
+  Scans encode absent bounds as empty and omit attribution for malformed
+  bounds, an explicitly empty exclusive upper bound, and empty, inverted, or
+  single-key ranges. A scan with an explicit empty lower bound and no upper
+  bound can attribute CPU to the entire Region. RawKV ranges are best-effort.
 
 ## Start Here
 
@@ -327,6 +338,9 @@ Start triage with:
 
 - There is heavy inline unit-test coverage across MVCC, txn commands, latches,
   lock waiting, raw MVCC, and scheduler helpers.
+- `storage::tests::test_txn_raw` covers transactional range attribution,
+  including reverse scans, absent and explicitly empty bounds, batch extrema,
+  and mixed peers.
 - Integration tests often belong in `components/test_storage`.
 - Hot-path metrics exist throughout scheduler, MVCC, read pools, and flow
   control.

@@ -51,6 +51,13 @@ pub(crate) mod metrics;
 
 pub const MAX_THREAD_REGISTER_RETRY: u32 = 10;
 
+/// Returns whether the raw bounds identify a single key. Two empty bounds
+/// represent an unbounded range.
+pub fn is_raw_point_range(start: &[u8], end: &[u8]) -> bool {
+    (!start.is_empty() && start == end)
+        || (end.len() == start.len() + 1 && end[start.len()] == 0 && end.starts_with(start))
+}
+
 /// This structure is used as a label to distinguish different request contexts.
 ///
 /// In order to associate `ResourceMeteringTag` with a certain piece of code
@@ -218,13 +225,15 @@ impl ResourceTagFactory {
         }
     }
 
-    // create a new tag with key ranges for a read request.
+    /// Creates a tag with raw key ranges for a read request.
+    ///
+    /// See [`TagInfos::raw_key_ranges`] for the range contract.
     pub fn new_tag_with_key_ranges(
         &self,
         context: &kvproto::kvrpcpb::Context,
-        key_ranges: Vec<(Vec<u8>, Vec<u8>)>,
+        raw_key_ranges: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> ResourceMeteringTag {
-        let tag_infos = TagInfos::from_rpc_context_with_key_ranges(context, key_ranges);
+        let tag_infos = TagInfos::from_rpc_context_with_key_ranges(context, raw_key_ranges);
         ResourceMeteringTag {
             infos: Arc::new(tag_infos),
             resource_tag_factory: self.clone(),
@@ -323,8 +332,14 @@ pub struct TagInfos {
     pub store_id: u64,
     pub region_id: u64,
     pub peer_id: u64,
-    // Only a read request contains the key ranges.
-    pub key_ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Forward raw `[start, end)` ranges used to attribute CPU time within a
+    /// Region. Transactional storage encodes absent bounds as empty and omits
+    /// ranges with an explicitly empty exclusive upper bound. Coprocessor
+    /// uses both bounds as supplied and requires `start < end`. Both omit raw
+    /// single-key ranges. Coprocessor also omits prefix-next point lookups on
+    /// integer-handle rows and unique indexes. Tags with no ranges still
+    /// attribute CPU time to `region_id`. RawKV bounds are best-effort.
+    pub raw_key_ranges: Vec<(Vec<u8>, Vec<u8>)>,
     pub extra_attachment: Arc<Vec<u8>>,
 }
 
@@ -335,22 +350,22 @@ impl TagInfos {
             store_id: peer.get_store_id(),
             peer_id: peer.get_id(),
             region_id: context.get_region_id(),
-            key_ranges: vec![],
+            raw_key_ranges: vec![],
             extra_attachment: Arc::new(Vec::from(context.get_resource_group_tag())),
         }
     }
 
-    // create a TagInfos with start and end keys for a read request.
+    /// Creates tag information with raw key ranges for a read request.
     pub fn from_rpc_context_with_key_ranges(
         context: &kvproto::kvrpcpb::Context,
-        key_ranges: Vec<(Vec<u8>, Vec<u8>)>,
+        raw_key_ranges: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Self {
         let peer = context.get_peer();
         Self {
             store_id: peer.get_store_id(),
             peer_id: peer.get_id(),
             region_id: context.get_region_id(),
-            key_ranges,
+            raw_key_ranges,
             extra_attachment: Arc::new(Vec::from(context.get_resource_group_tag())),
         }
     }
@@ -358,13 +373,34 @@ impl TagInfos {
 
 impl HeapSize for TagInfos {
     fn approximate_heap_size(&self) -> usize {
-        self.key_ranges.approximate_heap_size() + self.extra_attachment.approximate_heap_size()
+        self.raw_key_ranges.approximate_heap_size() + self.extra_attachment.approximate_heap_size()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_is_raw_point_range() {
+        for (start, end, expected) in [
+            (b"".as_slice(), b"".as_slice(), false),
+            (b"", b"\0", true),
+            (b"k", b"k", true),
+            (b"k", b"k\0", true),
+            (b"k\xff", b"k\xff\0", true),
+            (b"k", b"", false),
+            (b"k", b"l", false),
+            (b"k", b"k\x01", false),
+            (b"k", b"l\0", false),
+        ] {
+            assert_eq!(
+                is_raw_point_range(start, end),
+                expected,
+                "{start:?}..{end:?}"
+            );
+        }
+    }
 
     #[test]
     fn test_attach() {
@@ -377,7 +413,7 @@ mod tests {
                     store_id: 1,
                     region_id: 2,
                     peer_id: 3,
-                    key_ranges: vec![],
+                    raw_key_ranges: vec![],
                     extra_attachment: Arc::new(b"12345".to_vec()),
                 }),
                 resource_tag_factory,
@@ -415,7 +451,7 @@ mod tests {
                     store_id: 1,
                     region_id: 2,
                     peer_id: 3,
-                    key_ranges: vec![],
+                    raw_key_ranges: vec![],
                     extra_attachment: Arc::new(b"block-read-only".to_vec()),
                 }),
                 resource_tag_factory,
