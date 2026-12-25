@@ -158,8 +158,6 @@ pub struct PrewriteResult {
 pub struct PessimisticLockParameters {
     /// None skips validation. Some(0) requires an absent row.
     pub expected_commit_ts: Option<TimeStamp>,
-    /// A resumed batch may contain keys from requests with different options.
-    pub return_value_commit_ts: bool,
     pub pb_ctx: kvrpcpb::Context,
     pub primary: Vec<u8>,
     pub start_ts: TimeStamp,
@@ -214,7 +212,7 @@ pub enum PessimisticLockKeyResult {
 }
 
 impl PessimisticLockKeyResult {
-    pub(crate) fn estimate_resp_size(&self, return_value_commit_ts: bool) -> u64 {
+    fn estimate_resp_size(&self, return_value_commit_ts: bool) -> u64 {
         let (row, overhead) = match self {
             // No response is sent until the waiter finishes.
             Self::Waiting => return 0,

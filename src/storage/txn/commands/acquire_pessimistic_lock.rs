@@ -175,7 +175,6 @@ impl AcquirePessimisticLock {
                 Err(MvccError(box MvccErrorInner::KeyIsLocked(lock_info))) => {
                     let request_parameters = PessimisticLockParameters {
                         expected_commit_ts,
-                        return_value_commit_ts: self.return_value_commit_ts,
                         pb_ctx: ctx.clone(),
                         primary: self.primary.clone(),
                         start_ts,

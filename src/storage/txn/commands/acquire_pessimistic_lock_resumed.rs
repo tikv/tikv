@@ -7,7 +7,6 @@ use std::{
 
 // #[PerformanceCriticalPath]
 use kvproto::kvrpcpb::ExtraOp;
-use resource_metering::record_network_out_bytes;
 use txn_types::{Key, OldValues, TimeStamp, insert_old_value_if_resolved};
 
 use crate::storage::{
@@ -100,7 +99,6 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLockR
 
         let total_keys = self.items.len();
         let mut res = PessimisticLockResults::with_capacity(total_keys);
-        let mut response_bytes = 0;
         let mut encountered_locks = vec![];
         let need_old_value = context.extra_op == ExtraOp::ReadOldValue;
         let mut old_values = OldValues::default();
@@ -142,8 +140,7 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLockR
             let txn = txn.as_mut().unwrap();
             let reader = reader.as_mut().unwrap();
 
-            let return_value_commit_ts = params.return_value_commit_ts;
-            let result = match acquire_pessimistic_lock(
+            match acquire_pessimistic_lock(
                 txn,
                 reader,
                 key.clone(),
@@ -177,6 +174,7 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLockR
                     } else {
                         new_locked_keys.push(key.clone());
                     }
+                    res.push(key_res);
 
                     insert_old_value_if_resolved(
                         &mut old_values,
@@ -185,15 +183,14 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLockR
                         old_value,
                         None,
                     );
-                    key_res
                 }
                 Err(MvccError(box MvccErrorInner::KeyIsLocked(lock_info))) => {
                     let mut lock_info =
                         WriteResultLockInfo::new(lock_info, params, key, should_not_exist, false);
                     lock_info.lock_wait_token = lock_wait_token;
                     lock_info.req_states = Some(req_states);
+                    res.push(PessimisticLockKeyResult::Waiting);
                     encountered_locks.push(lock_info);
-                    PessimisticLockKeyResult::Waiting
                 }
                 Err(MvccError(box MvccErrorInner::NotInShrinkMode(shared_locks))) => {
                     // TODO(slock): Currently we just let the resumed item wait without setting the
@@ -208,8 +205,8 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLockR
                     );
                     lock_info.lock_wait_token = lock_wait_token;
                     lock_info.req_states = Some(req_states);
+                    res.push(PessimisticLockKeyResult::Waiting);
                     encountered_locks.push(lock_info);
-                    PessimisticLockKeyResult::Waiting
                 }
                 Err(e) => {
                     // Failed without acquiring the lock. Only pass the wakeup along
@@ -233,13 +230,12 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLockR
                             true,
                         )));
                     }
-                    PessimisticLockKeyResult::Failed(StorageError::from(Error::from(e)).into())
+                    res.push(PessimisticLockKeyResult::Failed(
+                        StorageError::from(Error::from(e)).into(),
+                    ));
                 }
             };
-            response_bytes += result.estimate_resp_size(return_value_commit_ts);
-            res.push(result);
         }
-        record_network_out_bytes(response_bytes);
 
         if let Some(mut txn) = txn {
             if !txn.is_empty() {
@@ -400,7 +396,6 @@ mod tests {
         assert!(for_update_ts >= start_ts);
         let parameters = PessimisticLockParameters {
             expected_commit_ts: None,
-            return_value_commit_ts: return_values,
             pb_ctx: Context::default(),
             primary: key.to_vec(),
             start_ts,
@@ -476,7 +471,7 @@ mod tests {
             &mut engine,
             vec![
                 make_lock_waiting(b"k1", 31, 31, false, false),
-                make_lock_waiting(b"k2", 32, 32, true, false),
+                make_lock_waiting(b"k2", 32, 32, false, false),
                 make_lock_waiting(b"k3", 33, 33, true, false),
                 make_lock_waiting(b"k4", 34, 34, false, true),
                 make_lock_waiting(b"k5", 35, 35, false, false),

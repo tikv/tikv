@@ -116,10 +116,9 @@ High-risk contracts:
   Prewrite can reuse the result when `skip_if_locked` is set and this transaction
   holds the pessimistic lock. A missing lock requires comparison during amendment.
 - Keep the value and its commit timestamp together through lock waits. The
-  `return_value_commit_ts` flag controls response encoding and the estimated
-  network bytes independently of version checks. A waiting key contributes
-  no response bytes until it finishes. Resumed Force Lock batches use each
-  original request's flag when estimating the response size.
+  original request's `return_value_commit_ts` flag controls response encoding.
+  The initial lock command excludes waiting keys from its byte estimate.
+  Resumed batches skip this estimate because they can span resource tags.
 
 ### Raw KV
 
