@@ -200,7 +200,8 @@ pub enum PessimisticLockKeyResult {
     LockedWithConflict {
         /// The previous value and its commit timestamp. The Put that wrote
         /// this value can be older than the conflicting Lock or Rollback.
-        value: Option<(Value, TimeStamp)>,
+        /// Box only conflict rows to keep batch results compact.
+        value: Option<Box<(Value, TimeStamp)>>,
         /// The `commit_ts` of the latest Write record found on this key. This
         /// is also the actual `for_update_ts` written to the lock.
         conflict_ts: TimeStamp,
@@ -218,11 +219,12 @@ impl PessimisticLockKeyResult {
             Self::Waiting => return 0,
             Self::Empty | Self::Failed(_) => return 1,
             Self::Existence(_) => return 2,
-            Self::Value(row) => (row, 0),
-            Self::LockedWithConflict { value, .. } => (value, 10), // type, existence, conflict_ts
+            Self::Value(row) => (row.as_ref(), 0),
+            // Type, existence and conflict_ts.
+            Self::LockedWithConflict { value, .. } => (value.as_deref(), 10),
         };
         let version_bytes = if return_value_commit_ts { 8 } else { 0 };
-        overhead + version_bytes + row.as_ref().map_or(0, |(v, _)| v.len() as u64)
+        overhead + version_bytes + row.map_or(0, |(v, _)| v.len() as u64)
     }
 
     pub fn new_success(
@@ -232,7 +234,10 @@ impl PessimisticLockKeyResult {
         value: Option<(Value, TimeStamp)>,
     ) -> Self {
         if let Some(conflict_ts) = locked_with_conflict_ts {
-            Self::LockedWithConflict { value, conflict_ts }
+            Self::LockedWithConflict {
+                value: value.map(Box::new),
+                conflict_ts,
+            }
         } else if need_value {
             Self::Value(value)
         } else if need_check_existence {
@@ -303,7 +308,7 @@ impl PessimisticLockKeyResult {
         let expected_conflict_ts = expected_conflict_ts.into();
         match self {
             Self::LockedWithConflict { value, conflict_ts }
-                if value.as_ref().map(|(v, _)| v.as_slice()) == expected_value
+                if value.as_deref().map(|(v, _)| v.as_slice()) == expected_value
                     && *conflict_ts == expected_conflict_ts => {}
             x => panic!(
                 "pessimistic lock key result not match, expected LockedWithConflict{{ value: {:?}, conflict_ts: {} }}, got {:?}",
@@ -366,7 +371,7 @@ impl PessimisticLockResults {
                             kvrpcpb::PessimisticLockKeyResultType::LockResultLockedWithConflict,
                         );
                         res_pb.set_locked_with_conflict_ts(conflict_ts.into_inner());
-                        value
+                        value.map(|row| *row)
                     }
                     PessimisticLockKeyResult::Waiting => unreachable!(),
                     PessimisticLockKeyResult::Failed(e) => {
@@ -507,7 +512,7 @@ mod tests {
         let force = PessimisticLockResults(vec![
             Value(Some((vec![1], 90.into()))),
             LockedWithConflict {
-                value: Some((vec![2], 110.into())),
+                value: Some(Box::new((vec![2], 110.into()))),
                 conflict_ts: 120.into(),
             },
         ]);

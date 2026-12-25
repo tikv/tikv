@@ -103,11 +103,6 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
         })?;
     }
 
-    // When `need_value` is set, the value need to be loaded of course. If
-    // `need_check_existence` and `need_old_value` are both set, we also load
-    // the value even if `need_value` is false, so that it avoids
-    // `load_old_value` doing repeated work.
-    let mut need_load_value = need_value || (need_check_existence && need_old_value);
     let (mut current_lock, from_in_memory) = reader.load_lock_with_source(&key)?;
     if is_shared_lock_upgrade {
         // An ordinary X may use the current statement timestamp. An upgrade
@@ -283,9 +278,6 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
                     conflict_commit_ts: commit_ts,
                 });
                 for_update_ts = commit_ts;
-                // Force Lock returns the value even for a lock-only request so
-                // TiDB can retry the statement from its cache without another RPC.
-                need_load_value = true;
             } else {
                 return Err(ErrorInner::WriteConflict {
                     start_ts: reader.start_ts,
@@ -357,7 +349,9 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
         last_change = LastChange::NotExist;
         None
     };
-    if need_load_value || need_check_existence || expected_commit_ts.is_some() {
+    // Force Lock also returns the row so TiDB can retry from its cache.
+    let return_value = need_value || conflict_info.is_some();
+    if return_value || need_check_existence || expected_commit_ts.is_some() {
         prev_write = reader.data_write_from(&key, prev_write)?;
         if let Some(expected) = expected_commit_ts {
             check_row_version(
@@ -370,24 +364,19 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
             )?;
         }
     }
-    let val = match prev_write.take_if(|_| need_load_value || need_check_existence) {
-        Some((write, ts)) if need_load_value => Some((reader.load_data(&key, write)?, ts)),
-        Some((_, ts)) => Some((vec![], ts)),
-        None => None,
-    };
     if !tls_can_enable(LAST_CHANGE_TS) {
         last_change = LastChange::Unknown;
     }
 
-    let old_value = load_old_value(
+    let (val, old_value) = load_lock_values(
         need_old_value,
-        need_load_value,
-        val.as_ref(),
+        return_value,
+        need_check_existence,
         reader,
         &key,
         for_update_ts,
         true,
-        prev_write.map(|(write, _)| write),
+        prev_write,
     )?;
     let lock = PessimisticLock {
         primary: primary.into(),
@@ -435,27 +424,35 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
     ))
 }
 
-fn load_old_value<S: Snapshot>(
+fn load_lock_values<S: Snapshot>(
     need_old_value: bool,
-    value_loaded: bool,
-    val: Option<&(Value, TimeStamp)>,
+    return_value: bool,
+    need_check_existence: bool,
     reader: &mut SnapshotReader<S>,
     key: &Key,
     for_update_ts: TimeStamp,
     prev_write_loaded: bool,
-    prev_write: Option<Write>,
-) -> MvccResult<OldValue> {
-    if !need_old_value {
-        return Ok(OldValue::Unspecified);
-    }
-    if value_loaded {
-        Ok(match val {
+    mut prev_write: Option<(Write, TimeStamp)>,
+) -> MvccResult<(Option<(Value, TimeStamp)>, OldValue)> {
+    // Share one value read between the existence check and CDC.
+    let need_load_value = return_value || (need_check_existence && need_old_value);
+    let val = match prev_write.take_if(|_| need_load_value || need_check_existence) {
+        Some((write, ts)) if need_load_value => Some((reader.load_data(key, write)?, ts)),
+        Some((_, ts)) => Some((vec![], ts)),
+        None => None,
+    };
+    let old_value = if !need_old_value {
+        OldValue::Unspecified
+    } else if need_load_value {
+        match &val {
             Some((val, _)) => OldValue::Value { value: val.clone() },
             None => OldValue::None,
-        })
+        }
     } else {
-        reader.get_old_value(key, for_update_ts, prev_write_loaded, prev_write)
-    }
+        let write = prev_write.map(|(write, _)| write);
+        reader.get_old_value(key, for_update_ts, prev_write_loaded, write)?
+    };
+    Ok((val, old_value))
 }
 
 enum ExistingLockRequest {
@@ -493,9 +490,6 @@ fn handle_existing_exclusive_lock<S: Snapshot>(
         .into());
     }
 
-    let mut val = None;
-    let mut need_load_value = need_value || (need_check_existence && need_old_value);
-
     if matches!(request, ExistingLockRequest::SharedRead) && for_update_ts < lock.for_update_ts {
         let mut ts = TimeStamp::max();
         while let Some((commit_ts, write)) = reader.seek_write(&key, ts)? {
@@ -523,23 +517,25 @@ fn handle_existing_exclusive_lock<S: Snapshot>(
     let requested_for_update_ts = for_update_ts;
     let locked_with_conflict_ts = if allow_lock_with_conflict && for_update_ts < lock.for_update_ts
     {
-        need_load_value = true;
         for_update_ts = lock.for_update_ts;
         Some(lock.for_update_ts)
     } else {
         None
     };
 
-    if let Some((write, commit_ts)) = read_locked_row(
+    let return_value = need_value || locked_with_conflict_ts.is_some();
+    let (prev_write, prev_write_loaded) = read_locked_row(
         reader,
         &key,
         primary,
         expected_commit_ts,
         lock.for_update_ts,
-        (need_load_value || need_check_existence || should_not_exist).then_some(for_update_ts),
-    )? {
+        for_update_ts,
+        return_value || need_check_existence || should_not_exist,
+    )?;
+    if let Some((ref write, commit_ts)) = prev_write {
         if should_not_exist {
-            check_data_constraint(reader, should_not_exist, &write, commit_ts, &key).or_else(
+            check_data_constraint(reader, should_not_exist, write, commit_ts, &key).or_else(
                 |e| {
                     if is_already_exist(&e) && commit_ts > requested_for_update_ts {
                         let conflict_info = ConflictInfo {
@@ -556,22 +552,16 @@ fn handle_existing_exclusive_lock<S: Snapshot>(
                 },
             )?;
         }
-        if need_load_value {
-            val = Some((reader.load_data(&key, write)?, commit_ts));
-        } else if need_check_existence {
-            val = Some((vec![], commit_ts));
-        }
     }
-
-    let old_value = load_old_value(
+    let (val, old_value) = load_lock_values(
         need_old_value,
-        need_load_value,
-        val.as_ref(),
+        return_value,
+        need_check_existence,
         reader,
         &key,
         for_update_ts,
-        false,
-        None,
+        prev_write_loaded,
+        prev_write,
     )?;
 
     lock.ttl = lock.ttl.max(lock_ttl);
@@ -623,17 +613,18 @@ fn handle_existing_exclusive_lock<S: Snapshot>(
     ))
 }
 
-// The held lock excludes newer committed changes. A retry with an older
-// read_ts still needs the latest row for validation and the older row for
-// its response.
+// The held lock excludes newer commits. Only older retries need a different
+// snapshot after validation. The flag distinguishes a known miss from no read
+// so CDC can reuse either a row or its absence.
 fn read_locked_row<S: Snapshot>(
     reader: &mut SnapshotReader<S>,
     key: &Key,
     primary: &[u8],
     expected_commit_ts: Option<TimeStamp>,
     held_for_update_ts: TimeStamp,
-    read_ts: Option<TimeStamp>,
-) -> MvccResult<Option<(Write, TimeStamp)>> {
+    for_update_ts: TimeStamp,
+    need_row: bool,
+) -> MvccResult<(Option<(Write, TimeStamp)>, bool)> {
     if let Some(expected) = expected_commit_ts {
         let current = reader.get_write_with_commit_ts(key, TimeStamp::max())?;
         check_row_version(
@@ -644,13 +635,14 @@ fn read_locked_row<S: Snapshot>(
             expected,
             current.as_ref(),
         )?;
-        if read_ts.is_some_and(|ts| ts >= held_for_update_ts) {
-            return Ok(current);
+        if for_update_ts >= held_for_update_ts {
+            return Ok((current, true));
         }
     }
-    match read_ts {
-        Some(ts) => reader.get_write_with_commit_ts(key, ts),
-        None => Ok(None),
+    if need_row {
+        Ok((reader.get_write_with_commit_ts(key, for_update_ts)?, true))
+    } else {
+        Ok((None, false))
     }
 }
 
@@ -689,32 +681,27 @@ fn handle_existing_shared_lock<S: Snapshot>(
         .into());
     }
 
-    let need_load_value = need_value || (need_check_existence && need_old_value);
-    let mut val = None;
-    if let Some((write, commit_ts)) = read_locked_row(
+    let (prev_write, prev_write_loaded) = read_locked_row(
         reader,
         &key,
         primary,
         expected_commit_ts,
         sub_lock.for_update_ts,
-        (need_load_value || need_check_existence || should_not_exist).then_some(for_update_ts),
-    )? {
-        check_data_constraint(reader, should_not_exist, &write, commit_ts, &key)?;
-        if need_load_value {
-            val = Some((reader.load_data(&key, write)?, commit_ts));
-        } else if need_check_existence {
-            val = Some((vec![], commit_ts));
-        }
+        for_update_ts,
+        need_value || need_check_existence || should_not_exist,
+    )?;
+    if let Some((ref write, commit_ts)) = prev_write {
+        check_data_constraint(reader, should_not_exist, write, commit_ts, &key)?;
     }
-    let old_value = load_old_value(
+    let (val, old_value) = load_lock_values(
         need_old_value,
-        need_load_value,
-        val.as_ref(),
+        need_value,
+        need_check_existence,
         reader,
         &key,
         for_update_ts,
-        false,
-        None,
+        prev_write_loaded,
+        prev_write,
     )?;
 
     if for_update_ts > sub_lock.for_update_ts {
@@ -1884,7 +1871,7 @@ pub mod tests {
                 .unwrap();
         }
 
-        // Lock again.
+        // On relock, version validation and CDC should share one Write CF seek.
         let mut txn = MvccTxn::new(start_ts, cm);
         let snapshot = engine.snapshot(Default::default()).unwrap();
         let mut reader = SnapshotReader::new(start_ts, snapshot, true);
@@ -1905,9 +1892,10 @@ pub mod tests {
             false,
             false,
             |_| false,
-            None,
+            Some(11.into()),
         )
         .unwrap();
+        assert_eq!(reader.take_statistics().write.seek, 1);
         assert_eq!(
             res.1,
             OldValue::Value {
@@ -2372,7 +2360,7 @@ pub mod tests {
             .assert_empty();
         let force_lock = must_succeed_allow_lock_with_conflict;
         let expected = PessimisticLockKeyResult::LockedWithConflict {
-            value: Some((b"v1".to_vec(), 20.into())),
+            value: Some(Box::new((b"v1".to_vec(), 20.into()))),
             conflict_ts: 50.into(),
         };
         for ts in [40, 15] {

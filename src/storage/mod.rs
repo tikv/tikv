@@ -9999,61 +9999,30 @@ mod tests {
             (3, true, true),
         ] {
             let key = |i| vec![b'k', case_num, i];
-            let expected_results = if return_values {
-                vec![
-                    Res::Value(Some((b"v1".to_vec(), 20.into()))),
-                    Res::LockedWithConflict {
-                        value: Some((b"v2".to_vec(), 40.into())),
-                        conflict_ts: 40.into(),
-                    },
-                    Res::Value(None),
-                    Res::LockedWithConflict {
-                        value: Some((b"v4".to_vec(), 40.into())),
-                        conflict_ts: 40.into(),
-                    },
-                    Res::LockedWithConflict {
-                        value: None,
-                        conflict_ts: 30.into(),
-                    },
-                    Res::Value(Some((b"v6".to_vec(), 20.into()))),
-                ]
-            } else if check_existence {
-                vec![
-                    Res::Existence(true),
-                    Res::LockedWithConflict {
-                        value: Some((b"v2".to_vec(), 40.into())),
-                        conflict_ts: 40.into(),
-                    },
-                    Res::Existence(false),
-                    Res::LockedWithConflict {
-                        value: Some((b"v4".to_vec(), 40.into())),
-                        conflict_ts: 40.into(),
-                    },
-                    Res::LockedWithConflict {
-                        value: None,
-                        conflict_ts: 30.into(),
-                    },
-                    Res::Existence(true),
-                ]
-            } else {
-                vec![
-                    Res::Empty,
-                    Res::LockedWithConflict {
-                        value: Some((b"v2".to_vec(), 40.into())),
-                        conflict_ts: 40.into(),
-                    },
-                    Res::Empty,
-                    Res::LockedWithConflict {
-                        value: Some((b"v4".to_vec(), 40.into())),
-                        conflict_ts: 40.into(),
-                    },
-                    Res::LockedWithConflict {
-                        value: None,
-                        conflict_ts: 30.into(),
-                    },
-                    Res::Empty,
-                ]
+            let normal = |value: Option<&[u8]>| {
+                if return_values {
+                    Res::Value(value.map(|v| (v.to_vec(), 20.into())))
+                } else if check_existence {
+                    Res::Existence(value.is_some())
+                } else {
+                    Res::Empty
+                }
             };
+            let conflict = |v: &[u8]| Res::LockedWithConflict {
+                value: Some(Box::new((v.to_vec(), 40.into()))),
+                conflict_ts: 40.into(),
+            };
+            let expected_results = [
+                normal(Some(b"v1")),
+                conflict(b"v2"),
+                normal(None),
+                conflict(b"v4"),
+                Res::LockedWithConflict {
+                    value: None,
+                    conflict_ts: 30.into(),
+                },
+                normal(Some(b"v6")),
+            ];
 
             // k1 & k2
             for (i, k) in &[(0, key(1)), (1, key(2))] {
