@@ -1682,7 +1682,15 @@ impl Decimal {
         }
         if end_idx < bs.len() {
             if bs[end_idx] == b'e' || bs[end_idx] == b'E' {
-                let exp = convert::bytes_to_int_without_context(&bs[end_idx + 1..])?;
+                let exp_bytes = &bs[end_idx + 1..];
+                let exp = convert::bytes_to_int_without_context(exp_bytes).unwrap_or_else(|_| {
+                    // Once the exponent overflows i64, only its sign affects the result.
+                    if exp_bytes.iter().find(|&&c| c != b' ' && c != b'\t') == Some(&b'-') {
+                        i64::MIN
+                    } else {
+                        i64::MAX
+                    }
+                });
                 if exp > i64::from(i32::MAX) / 2 {
                     d = Res::Overflow(max_or_min_dec(
                         d.negative,
@@ -3065,6 +3073,14 @@ mod tests {
              Res::Overflow("999999999999999999999999999999999999999999999999999999999999999999999999999999999")),
             (WORD_BUF_LEN, b"-1e1073741823",
              Res::Overflow("-999999999999999999999999999999999999999999999999999999999999999999999999999999999")),
+            (WORD_BUF_LEN, b"1e9223372036854775808",
+             Res::Overflow("999999999999999999999999999999999999999999999999999999999999999999999999999999999")),
+            (WORD_BUF_LEN, b"1e18446744073709551620",
+             Res::Overflow("999999999999999999999999999999999999999999999999999999999999999999999999999999999")),
+            (WORD_BUF_LEN, b"-1e9223372036854775808",
+             Res::Overflow("-999999999999999999999999999999999999999999999999999999999999999999999999999999999")),
+            (WORD_BUF_LEN, b"1e-9223372036854775809", Res::Truncated("0")),
+            (WORD_BUF_LEN, b"-1e-9223372036854775809", Res::Truncated("0")),
             (WORD_BUF_LEN, b"135999696916777530000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
              Res::Overflow("0")),
             (WORD_BUF_LEN, b"-0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002932935661422768",
@@ -3083,12 +3099,6 @@ mod tests {
             let d = Decimal::from_bytes_with_word_buf(dec, word_buf_len).unwrap();
             let res = d.map(|d| d.to_string_value());
             assert_eq!(res, exp.map(|s| s.to_owned()));
-        }
-
-        // error cases
-        let cases = vec![b"1e18446744073709551620"];
-        for case in cases {
-            Decimal::from_bytes(case).unwrap_err();
         }
     }
 
@@ -3794,6 +3804,31 @@ mod tests {
         assert_eq!(val, max, "expect: {:?}, got: {:?}", val, max);
         assert_eq!(ctx.warnings.warning_cnt, 1);
         assert_eq!(ctx.warnings.warnings[0].get_code(), ERR_DATA_OUT_OF_RANGE);
+
+        let exponent_overflow_cases: Vec<(&[u8], bool)> = vec![
+            (b"1e9223372036854775808", false),
+            (b"-1e9223372036854775808", true),
+        ];
+        for (s, negative) in exponent_overflow_cases {
+            let mut ctx =
+                EvalContext::new(Arc::new(EvalConfig::from_flag(Flag::OVERFLOW_AS_WARNING)));
+            let val: Decimal = s.convert(&mut ctx).unwrap();
+            let max = max_or_min_dec(negative, WORD_BUF_LEN * DIGITS_PER_WORD, 0);
+            assert_eq!(val, max, "expect: {:?}, got: {:?}", max, val);
+            assert_eq!(ctx.warnings.warning_cnt, 1);
+            assert_eq!(ctx.warnings.warnings[0].get_code(), ERR_DATA_OUT_OF_RANGE);
+        }
+
+        let exponent_truncation_cases: Vec<&[u8]> =
+            vec![b"1e-9223372036854775809", b"-1e-9223372036854775809"];
+        for s in exponent_truncation_cases {
+            let mut ctx =
+                EvalContext::new(Arc::new(EvalConfig::from_flag(Flag::TRUNCATE_AS_WARNING)));
+            let val: Decimal = s.convert(&mut ctx).unwrap();
+            assert_eq!(val, Decimal::zero());
+            assert_eq!(ctx.warnings.warning_cnt, 1);
+            assert_eq!(ctx.warnings.warnings[0].get_code(), WARN_DATA_TRUNCATED);
+        }
 
         // Truncate cases
         let truncate_cases: Vec<(&[u8], Decimal)> = vec![
