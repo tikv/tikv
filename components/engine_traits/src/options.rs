@@ -82,6 +82,7 @@ pub struct IterOptions {
     lower_bound: Option<KeyBuilder>,
     upper_bound: Option<KeyBuilder>,
     prefix_same_as_start: bool,
+    adaptive_readahead: bool,
     fill_cache: bool,
     // hint for we will only scan data with commit ts >= hint_min_ts
     hint_min_ts: Option<u64>,
@@ -107,6 +108,7 @@ impl IterOptions {
             lower_bound,
             upper_bound,
             prefix_same_as_start: false,
+            adaptive_readahead: false,
             fill_cache,
             hint_min_ts: None,
             hint_max_ts: None,
@@ -139,6 +141,18 @@ impl IterOptions {
     #[inline]
     pub fn set_fill_cache(&mut self, v: bool) {
         self.fill_cache = v;
+    }
+
+    #[inline]
+    pub fn adaptive_readahead(&self) -> bool {
+        self.adaptive_readahead
+    }
+
+    /// Let sequential scans carry readahead state across SST files.
+    /// Disabled by default and independent of block cache admission.
+    #[inline]
+    pub fn set_adaptive_readahead(&mut self, enabled: bool) {
+        self.adaptive_readahead = enabled;
     }
 
     #[inline]
@@ -251,17 +265,7 @@ impl IterOptions {
 
 impl Default for IterOptions {
     fn default() -> IterOptions {
-        IterOptions {
-            lower_bound: None,
-            upper_bound: None,
-            prefix_same_as_start: false,
-            fill_cache: true,
-            hint_min_ts: None,
-            hint_max_ts: None,
-            key_only: false,
-            seek_mode: SeekMode::TotalOrder,
-            max_skippable_internal_keys: 0,
-        }
+        Self::new(None, None, true)
     }
 }
 
@@ -270,6 +274,22 @@ mod tests {
     use std::ops::Bound;
 
     use super::*;
+
+    #[test]
+    fn test_adaptive_readahead() {
+        let default = IterOptions::default();
+        assert!(!default.adaptive_readahead());
+        assert!(default.fill_cache());
+
+        let mut scan = IterOptions::new(None, None, false);
+        assert!(!scan.adaptive_readahead());
+        scan.set_adaptive_readahead(true);
+        let copy = scan.clone();
+        scan.set_adaptive_readahead(false);
+        assert!(copy.adaptive_readahead());
+        assert!(!copy.fill_cache());
+        assert!(!scan.adaptive_readahead());
+    }
 
     #[test]
     fn test_hint_ts() {
