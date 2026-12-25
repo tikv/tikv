@@ -853,6 +853,8 @@ where
     pub wait_data_peers: Vec<u64>,
     /// This peer is created by a raft message from `create_by_peer`.
     create_by_peer: Option<metapb::Peer>,
+    /// The region epoch of the raft message that created this peer.
+    create_by_peer_epoch: Option<metapb::RegionEpoch>,
 
     proposals: ProposalQueue<Callback<EK::Snapshot>>,
     leader_missing_time: Option<Instant>,
@@ -1084,6 +1086,7 @@ where
         peer: metapb::Peer,
         wait_data: bool,
         create_by_peer: Option<metapb::Peer>,
+        create_by_peer_epoch: Option<metapb::RegionEpoch>,
         raft_metrics: &RaftMetrics,
     ) -> Result<Peer<EK, ER>> {
         let peer_id = peer.get_id();
@@ -1144,6 +1147,7 @@ where
             peer_heartbeats: HashMap::default(),
             wait_data_peers: Vec::default(),
             create_by_peer,
+            create_by_peer_epoch,
             peers_start_pending_time: vec![],
             down_peer_ids: vec![],
             split_check_trigger: SplitCheckTrigger::default(),
@@ -1659,6 +1663,11 @@ where
     #[inline]
     pub fn region(&self) -> &metapb::Region {
         self.get_store().region()
+    }
+
+    #[inline]
+    pub fn create_by_peer_epoch(&self) -> Option<&metapb::RegionEpoch> {
+        self.create_by_peer_epoch.as_ref()
     }
 
     #[inline]
