@@ -40,7 +40,9 @@ pub use cpu_budget::{CPU_BURST_WINDOW, DEFAULT_CPU_REFILL_INTERVAL};
 pub(super) use execution::DispatchGuard;
 use scheduler::{FairTaskCell, Scheduler, Selection};
 pub use task::{FairCancellation, FairTaskFuture, FairTaskPermit};
-pub use task_queues::{DEFAULT_MLFQ_ADVANCE_LEVEL0_PERCENT, DEFAULT_MLFQ_LEVEL0_PERCENT};
+pub use task_queues::{
+    DEFAULT_MLFQ_ADVANCE_LEVEL0_PERCENT, DEFAULT_MLFQ_LEVEL0_PERCENT, MlfqPolicy,
+};
 use yatp::{
     queue::{PopResult, TaskCell as _, TaskQueue},
     task::future::TaskCell,
@@ -139,13 +141,15 @@ pub struct FairQueueConfig {
     /// seconds. Zero disables decay and leaves the weighted lag limit in
     /// effect.
     pub idle_service_lag_half_life: Duration,
-    /// Initial probability (1..=99 percent) of selecting MLFQ level 0
-    /// within the chosen group and business priority.
+    /// Level selection within each group and business priority.
+    pub mlfq_policy: MlfqPolicy,
+    /// Initial level-0 probability (1..=99 percent) for ordinary random draws.
     pub mlfq_level0_percent: u32,
     /// How far a group with level-0 work may advance at the same priority,
     /// measured in service at the larger weight. Zero disables advancement.
     pub mlfq_advance_window: Duration,
-    /// Initial level-0 probability (1..=99 percent) on advance dispatch.
+    /// Initial level-0 probability (1..=99 percent) for random draws on
+    /// advance.
     pub mlfq_advance_level0_percent: u32,
     /// Positive limit shared by workers at each business priority. An
     /// ordinary dispatch at that priority resets the count.

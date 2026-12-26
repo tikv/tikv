@@ -274,12 +274,14 @@ Group-fair read admission and accounting:
   Lower-priority work remains visible to eviction when its group also has
   queued higher-priority work.
 - `readpool.unified.mlfq-advance-window` defaults to zero. A positive window
-  partitions the ready index by whether the group has published level-0 work
-  at that priority. Each key belongs to exactly one partition. A change to
-  level-0 availability can move a key even if its rank stays the same.
+  partitions the ready index by level-0 eligibility at that priority.
+  `random` requires published level-0 work. Both round-robin policies require
+  the next claim to serve level 0 after skipping empty levels. Each key
+  belongs to exactly one partition. A cursor change or publication/removal
+  at any level can move a key even if its rank stays the same.
   Eviction still considers both partitions in descending key order.
-- If the ordinary winner lacks level-0 work, compare it with the first
-  level-0 group at the same business priority. Refresh both heads before
+- If the ordinary winner is outside the level-0 partition, compare it with
+  the first level-0 group at the same business priority. Refresh both before
   advancing. The rank gap must be strictly below the window divided by the
   larger weight. Skip the advance if the candidate needs a lag clamp or
   one more cooperative slice would exceed the skipped group's lag allowance.
@@ -361,14 +363,26 @@ Group-fair read admission and accounting:
 - The internal scheduler task ID identifies one live task for lookup and
   cancellation. The reusable MLFQ history task ID tracks accumulated task time
   across priorities of the same group.
-- After selecting a group and business priority, group-fair draws the first
-  MLFQ level using `readpool.unified.mlfq-level0-percent` (1–99, default 80)
-  for ordinary claims and `readpool.unified.mlfq-advance-level0-percent`
-  (1–99, default 90) for advances. An advance can still pick level 1 or 2.
-  Levels 1 and 2 split the rest 4:1. Empty levels are skipped cyclically.
-  Raising either percentage favors new and short tasks when levels compete.
-  Group rank and the 5 ms and 100 ms demotion thresholds stay the same.
-  Inline repolls do not draw a new level.
+- `readpool.unified.mlfq-policy` selects the initial level within each
+  (group, business priority). All policies skip empty levels cyclically
+  and keep the 5 ms and 100 ms demotion thresholds.
+  - `random` (default) draws after group selection. Set `mlfq-level0-percent`
+    for ordinary claims (default 80) and `mlfq-advance-level0-percent` for
+    advances (default 90). Both accept 1–99. Levels 1 and 2 split the rest
+    4:1, so even an advance can serve a lower level.
+  - Both round-robin policies use four repeats of `0 0 0 0 1` followed by
+    `0 0 0 0 2`. This gives 20/4/1 claims when all levels stay nonempty
+    and 20/0/5 when only levels 0 and 2 stay nonempty. These counts describe
+    dispatch opportunities. Actual service time depends on poll durations.
+    Leave both percentage settings at their defaults.
+  - All workers share one cursor per (group, business priority). Check the
+    published counts **before** a successful claim. If several levels
+    compete, advance one slot. With one level, `round-robin` freezes the
+    cursor and `round-robin-reset` returns it to the first slot, favoring
+    newly arriving short work after a run of scans. Update the cursor and
+    ready index under the same lock as the reservation for both ordinary
+    and advance claims. Retries, cancellation, migration and inline repolls
+    do not consume a slot.
 - CPU ratio, per-RG base capacity, precharge, lag, half-life and MLFQ selection
   are startup settings. Global capacity follows configured workers times tasks
   per worker, and online changes update the queue shared by existing handles.

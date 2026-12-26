@@ -6,6 +6,7 @@ use std::{
 };
 
 use rand::Rng;
+use serde::{Deserialize, Serialize};
 use yatp::queue::multilevel::LEVEL_NUM;
 
 use super::{MAX_PRIORITY, scheduler::FairTaskCell, task::TaskRecord};
@@ -21,6 +22,47 @@ pub(super) const LEVEL_TIME_THRESHOLDS: [Duration; LEVEL_NUM - 1] =
 
 pub const DEFAULT_MLFQ_LEVEL0_PERCENT: u32 = 80;
 pub const DEFAULT_MLFQ_ADVANCE_LEVEL0_PERCENT: u32 = 90;
+
+/// Level selection within one resource group and business priority.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MlfqPolicy {
+    /// Draw the initial level independently on each claim.
+    #[default]
+    Random,
+    /// Rotate while levels compete. A sole level leaves the cursor in place.
+    RoundRobin,
+    /// Restart at the first level-0 slot after serving a sole level.
+    RoundRobinReset,
+}
+
+// Spread the five lower-level slots evenly across 25 competing claims.
+const ROTATION: [u8; 25] = [
+    0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 2,
+];
+
+#[derive(Default)]
+pub(super) struct LevelCursor(u8);
+
+impl LevelCursor {
+    /// Peek at a nonempty queue without consuming a turn.
+    pub(super) fn next_level(&self, queued: &[usize; LEVEL_NUM]) -> usize {
+        TaskQueues::choose_from(ROTATION[self.0 as usize] as usize, queued).unwrap()
+    }
+
+    // Count competing levels before decrementing the winning level. A
+    // one-task level still competed even if this claim empties it.
+    pub(super) fn advance(&mut self, policy: MlfqPolicy, queued: &[usize; LEVEL_NUM]) {
+        if policy == MlfqPolicy::Random {
+            return;
+        }
+        if queued.iter().filter(|&&n| n != 0).count() > 1 {
+            self.0 = (self.0 + 1) % ROTATION.len() as u8;
+        } else if policy == MlfqPolicy::RoundRobinReset {
+            self.0 = 0;
+        }
+    }
+}
 
 // Five tickets per percent keep the 4:1 split between levels 1 and 2 exact,
 // even when only one percent remains.
@@ -281,6 +323,26 @@ mod tests {
         assert_eq!(queue.eviction_candidate(|_| true), Some(1));
         queue.remove(0, 30);
         assert_eq!(queue.eviction_candidate(|_| true), None);
+    }
+
+    #[test]
+    fn rotation_skips_empty_levels_cyclically() {
+        for (queued, expected) in [
+            ([1, 1, 1], [20, 4, 1]),
+            ([1, 0, 1], [20, 0, 5]),
+            ([1, 1, 0], [21, 4, 0]),
+            ([0, 1, 1], [0, 24, 1]),
+        ] {
+            let mut cursor = LevelCursor::default();
+            for _ in 0..2 {
+                let mut counts = [0; LEVEL_NUM];
+                for _ in 0..25 {
+                    counts[cursor.next_level(&queued)] += 1;
+                    cursor.advance(MlfqPolicy::RoundRobin, &queued);
+                }
+                assert_eq!(counts, expected);
+            }
+        }
     }
 
     #[test]

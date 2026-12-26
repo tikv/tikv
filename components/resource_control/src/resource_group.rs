@@ -2526,6 +2526,7 @@ pub(crate) mod tests {
                     slice_precharge: Duration::from_micros(50),
                     max_idle_service_lag: Duration::from_secs(1),
                     idle_service_lag_half_life: Duration::from_secs(2),
+                    mlfq_policy: Default::default(),
                     mlfq_level0_percent: DEFAULT_MLFQ_LEVEL0_PERCENT,
                     mlfq_advance_window: Duration::ZERO,
                     mlfq_advance_level0_percent: DEFAULT_MLFQ_ADVANCE_LEVEL0_PERCENT,

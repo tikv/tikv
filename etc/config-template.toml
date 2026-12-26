@@ -167,22 +167,32 @@
 ## decay while keeping max-idle-service-lag. Requires a restart.
 # idle-service-lag-half-life = "2s"
 
-## Initial chance (integer percent, 1 to 99) of picking level 0 on ordinary
-## dispatch. Levels 1 and 2 split the remaining probability 4:1.
-## The default gives 80% / 16% / 4%. Empty levels are skipped cyclically.
+## Choose a level within each resource group and business priority.
+## "random" draws a level using the percentages below.
+## "round-robin" cycles through 20 level-0, 4 level-1 and 1 level-2 slots
+## per 25 dispatches with competing levels. A single nonempty level runs
+## without moving the cursor. "round-robin-reset" instead resets the cursor
+## to the first level-0 slot after serving a single nonempty level.
+## All policies skip empty levels cyclically. Leave both percentage settings
+## at their defaults for either round-robin policy.
+# mlfq-policy = "random"
+
+## In random mode, initial chance (integer percent, 1 to 99) of picking level 0
+## on ordinary dispatch. Levels 1 and 2 split the remaining probability 4:1.
+## The default gives 80% / 16% / 4%.
 ## Raising this favors new and short tasks when multiple levels have work.
 # mlfq-level0-percent = 80
 
-## If the leading group has no level-0 work, a group with level-0 work at
-## the same priority may go first. Its rank gap must be smaller than this
+## At the same priority, a group eligible for level 0 may pass one that is
+## ineligible. Random mode checks for queued level-0 work. Round-robin modes
+## check which level would run next. The rank gap must be smaller than this
 ## service window converted to virtual time using the larger group weight.
 ## "0ms" disables advance dispatch. Try "4ms" to enable it. The window does
 ## not limit how long a task can run.
 # mlfq-advance-window = "0ms"
 
-## Initial chance (integer percent, 1 to 99) of picking level 0 when a group
-## advances. Levels 1 and 2 split the rest 4:1, giving 90% / 8% / 2% by default.
-## Empty levels are skipped cyclically.
+## In random mode, initial chance (integer percent, 1 to 99) of picking level 0
+## on advance. Levels 1 and 2 split the rest 4:1, giving 90% / 8% / 2% by default.
 # mlfq-advance-level0-percent = 90
 
 ## Maximum consecutive advances (1 to 255) before the next dispatch at the

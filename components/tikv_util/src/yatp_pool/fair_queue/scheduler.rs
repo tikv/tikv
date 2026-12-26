@@ -24,9 +24,9 @@ use yatp::{
 };
 
 use super::{
-    FairQueueConfig, FairQueueStats, GroupPolicy, Shared, effective_priority,
+    FairQueueConfig, FairQueueStats, GroupPolicy, MlfqPolicy, Shared, effective_priority,
     task::{FairTaskPermit, TaskRecord},
-    task_queues::{GroupTasks, LEVEL_TIME_THRESHOLDS, LevelSelector, PRIORITY_SLOTS},
+    task_queues::{GroupTasks, LEVEL_TIME_THRESHOLDS, LevelCursor, LevelSelector, PRIORITY_SLOTS},
 };
 use crate::task_reschedule::MAX_TIME_SLICE;
 
@@ -55,11 +55,19 @@ struct ReadyQueues {
     ordinary: BTreeSet<ReadyKey>,
     level0: BTreeSet<ReadyKey>,
     advance_enabled: bool,
+    policy: MlfqPolicy,
 }
 
 impl ReadyQueues {
     fn in_level0(&self, group: &GroupState, p: u32) -> bool {
-        self.advance_enabled && group.queue(p).queued[0] > 0
+        if !self.advance_enabled {
+            return false;
+        }
+        let q = group.queue(p);
+        // Random draws happen after election. A rotating queue can advance
+        // only on a turn that actually serves level 0, including fallback.
+        q.queued[0] > 0
+            && (self.policy == MlfqPolicy::Random || q.cursor.next_level(&q.queued) == 0)
     }
 
     fn index(&mut self, level0: bool) -> &mut BTreeSet<ReadyKey> {
@@ -249,6 +257,18 @@ impl VtWindow {
 struct GroupQueue {
     queued: [usize; LEVEL_NUM],
     published: [u64; LEVEL_NUM],
+    cursor: LevelCursor,
+}
+
+impl GroupQueue {
+    fn choose_level(&self, policy: MlfqPolicy, random: &LevelSelector) -> usize {
+        match policy {
+            MlfqPolicy::Random => random.choose(&self.queued),
+            MlfqPolicy::RoundRobin | MlfqPolicy::RoundRobinReset => {
+                self.cursor.next_level(&self.queued)
+            }
+        }
+    }
 }
 
 struct GroupState {
@@ -444,7 +464,7 @@ struct State {
 
 impl State {
     // The first key is the ordinary VT winner. Consider only the best
-    // level-0 candidate, and only if the winner itself has no level-0 work.
+    // level-0 candidate, and only if the winner is outside that partition.
     // None means that refreshing a stale head requires a new comparison.
     #[inline]
     fn select_group(
@@ -641,6 +661,7 @@ impl Scheduler {
             groups: HashMap::default(),
             ready: ReadyQueues {
                 advance_enabled: !config.mlfq_advance_window.is_zero(),
+                policy: config.mlfq_policy,
                 ..Default::default()
             },
             max_consecutive_advances: config.mlfq_max_consecutive_advances,
@@ -1013,6 +1034,7 @@ impl Scheduler {
             return Selection::Retry;
         };
         let advanced = id != head;
+        let policy = s.ready.policy;
         let selector = if advanced {
             &self.advance_selector
         } else {
@@ -1033,7 +1055,10 @@ impl Scheduler {
                 return None;
             }
             let q = g.queue_mut(priority);
-            let level = selector.choose(&q.queued);
+            let level = q.choose_level(policy, selector);
+            // Ordinary and advance claims consume the same turn. The next
+            // worker sees the updated partition and reservation together.
+            q.cursor.advance(policy, &q.queued);
             q.queued[level] -= 1;
             Some((level, g.reserve(window)))
         }) else {
@@ -1076,7 +1101,9 @@ impl Scheduler {
         if g.ready_priorities & (1 << p) == 0 {
             return;
         }
-        let level = self.level_selector.choose(&g.queue(p).queued);
+        let level = g
+            .queue(p)
+            .choose_level(s.ready.policy, &self.level_selector);
         let entry = r
             .groups
             .get_mut(&id)
@@ -1252,6 +1279,7 @@ mod tests {
             slice_precharge: Duration::from_micros(500),
             max_idle_service_lag: DEFAULT_MAX_IDLE_SERVICE_LAG,
             idle_service_lag_half_life: DEFAULT_IDLE_SERVICE_LAG_HALF_LIFE,
+            mlfq_policy: MlfqPolicy::default(),
             mlfq_level0_percent: DEFAULT_MLFQ_LEVEL0_PERCENT,
             mlfq_advance_window: Duration::ZERO,
             mlfq_advance_level0_percent: DEFAULT_MLFQ_ADVANCE_LEVEL0_PERCENT,
@@ -1321,6 +1349,107 @@ mod tests {
             mlfq_advance_window: Duration::from_millis(4),
             ..queue_config()
         }
+    }
+
+    #[test]
+    fn rotation_uses_the_levels_present_before_the_claim() {
+        for (mlfq_policy, after_solo) in [
+            (MlfqPolicy::RoundRobin, 2),
+            (MlfqPolicy::RoundRobinReset, 0),
+        ] {
+            let q = queue_with_config(
+                &[1],
+                FairQueueConfig {
+                    mlfq_policy,
+                    ..queue_config()
+                },
+            );
+            q.push(task(&q, 0, 8, Some(2)).0);
+            // Each claim empties L0. The next L2 slot must still arrive.
+            for _ in 0..4 {
+                q.push(task(&q, 0, 8, Some(0)).0);
+                assert_eq!(dispatch(&q, Duration::ZERO, false), (0, 0));
+            }
+            // A separate business priority starts its own rotation.
+            for level in [0, 2] {
+                q.push(task(&q, 0, 16, Some(level)).0);
+            }
+            assert_eq!(dispatch(&q, Duration::ZERO, false), (0, 0));
+            assert_eq!(dispatch(&q, Duration::ZERO, false), (0, 2));
+            q.push(task(&q, 0, 8, Some(0)).0);
+            assert_eq!(dispatch(&q, Duration::ZERO, true), (0, 2));
+
+            // Reach the next L2 slot, then actually serve L2 alone.
+            for requeue in [true, true, true, false] {
+                assert_eq!(dispatch(&q, Duration::ZERO, requeue), (0, 0));
+            }
+            assert_eq!(dispatch(&q, Duration::ZERO, true), (0, 2));
+            q.push(task(&q, 0, 8, Some(0)).0);
+            assert_eq!(dispatch(&q, Duration::ZERO, false), (0, after_solo));
+            q.drain();
+        }
+    }
+
+    #[test]
+    fn rotation_advance_follows_the_next_level() {
+        let q = queue_with_config(
+            &[1, 1, 1],
+            FairQueueConfig {
+                mlfq_policy: MlfqPolicy::RoundRobinReset,
+                mlfq_max_consecutive_advances: 8,
+                slice_precharge: Duration::ZERO,
+                ..advance_config()
+            },
+        );
+        q.push(task(&q, 0, 8, Some(2)).0);
+        q.push(task(&q, 1, 8, Some(0)).0);
+        let (scan, cancel) = task(&q, 1, 8, Some(2));
+        q.push(scan);
+        // Hold all ranks constant. After four advances g1 still has L0
+        // work, but its next slot falls through the empty L1 to L2.
+        for _ in 0..4 {
+            assert_eq!(dispatch(&q, Duration::ZERO, true), (1, 0));
+        }
+        assert_eq!(dispatch(&q, Duration::ZERO, false), (0, 2));
+        // Now g1 leads by VT order but g2 can pass it on that same slot.
+        q.push(task(&q, 2, 8, Some(0)).0);
+        assert_eq!(dispatch(&q, Duration::ZERO, true), (2, 0));
+        // Cancelling just the L2 changes the fallback to L0, blocking g2.
+        cancel.cancel();
+        assert_eq!(dispatch(&q, Duration::ZERO, true), (1, 0));
+        q.drain();
+    }
+
+    #[test]
+    fn workers_share_one_rotation_per_queue() {
+        let q = queue_with_config(
+            &[10_000],
+            FairQueueConfig {
+                mlfq_policy: MlfqPolicy::RoundRobin,
+                ..advance_config()
+            },
+        );
+        for level in 0..3 {
+            for _ in 0..25 {
+                q.push(task(&q, 0, 8, Some(level)).0);
+            }
+        }
+        let start = Barrier::new(5);
+        let counts = [const { AtomicUsize::new(0) }; 3];
+        thread::scope(|scope| {
+            for _ in 0..5 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..5 {
+                        let (_, level) = dispatch(&q, Duration::ZERO, false);
+                        counts[level as usize].fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(counts.map(AtomicUsize::into_inner), [20, 4, 1]);
+        assert_eq!(q.snapshot().reserved_vt, 0);
+        q.drain();
     }
 
     #[test]
@@ -2792,7 +2921,16 @@ mod tests {
 
     #[test]
     fn concurrent_advance_dispatch_cancel_and_drain() {
-        exercise_concurrent_queue(advance_config());
+        for mlfq_policy in [
+            MlfqPolicy::Random,
+            MlfqPolicy::RoundRobin,
+            MlfqPolicy::RoundRobinReset,
+        ] {
+            exercise_concurrent_queue(FairQueueConfig {
+                mlfq_policy,
+                ..advance_config()
+            });
+        }
     }
 
     fn exercise_concurrent_queue(config: FairQueueConfig) {

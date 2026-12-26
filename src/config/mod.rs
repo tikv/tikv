@@ -85,7 +85,7 @@ use tikv_util::{
         fair_queue::{
             CPU_BURST_WINDOW, DEFAULT_CPU_REFILL_INTERVAL, DEFAULT_IDLE_SERVICE_LAG_HALF_LIFE,
             DEFAULT_MAX_IDLE_SERVICE_LAG, DEFAULT_MLFQ_ADVANCE_LEVEL0_PERCENT,
-            DEFAULT_MLFQ_LEVEL0_PERCENT, DEFAULT_MLFQ_MAX_CONSECUTIVE_ADVANCES,
+            DEFAULT_MLFQ_LEVEL0_PERCENT, DEFAULT_MLFQ_MAX_CONSECUTIVE_ADVANCES, MlfqPolicy,
         },
     },
 };
@@ -2550,15 +2550,18 @@ pub struct UnifiedReadPoolConfig {
     /// Zero disables decay without changing the service lag limit.
     #[online_config(skip)]
     pub idle_service_lag_half_life: ReadableDuration,
-    /// Initial level-0 selection probability for ordinary group-fair dispatch.
+    /// Level selection within each group and business priority.
+    #[online_config(skip)]
+    pub mlfq_policy: MlfqPolicy,
+    /// Initial level-0 probability for ordinary dispatch in random mode.
     /// Levels 1 and 2 split the remaining probability in a 4:1 ratio.
     #[online_config(skip)]
     pub mlfq_level0_percent: u32,
-    /// Service window for a group with level-0 work to pass a group without
-    /// it at the same priority. Zero disables advance dispatch.
+    /// Service window for level-0 advances at the same business priority.
+    /// Zero disables advance dispatch.
     #[online_config(skip)]
     pub mlfq_advance_window: ReadableDuration,
-    /// Initial level-0 selection probability for advance dispatch only.
+    /// Initial level-0 probability for advance dispatch in random mode.
     #[online_config(skip)]
     pub mlfq_advance_level0_percent: u32,
     /// Maximum consecutive advances before the next dispatch follows VT
@@ -2644,6 +2647,16 @@ impl UnifiedReadPoolConfig {
                 "readpool.unified.mlfq-advance-level0-percent must be between 1 and 99".into(),
             );
         }
+        if self.mlfq_policy != MlfqPolicy::Random
+            && (self.mlfq_level0_percent != DEFAULT_MLFQ_LEVEL0_PERCENT
+                || self.mlfq_advance_level0_percent != DEFAULT_MLFQ_ADVANCE_LEVEL0_PERCENT)
+        {
+            return Err(
+                "readpool.unified.mlfq-level0-percent and mlfq-advance-level0-percent can only \
+                 be customized with mlfq-policy = 'random'"
+                    .into(),
+            );
+        }
         if self.mlfq_max_consecutive_advances == 0 {
             return Err("readpool.unified.mlfq-max-consecutive-advances must be positive".into());
         }
@@ -2674,6 +2687,7 @@ impl Default for UnifiedReadPoolConfig {
             slice_precharge: ReadableDuration::micros(500),
             max_idle_service_lag: ReadableDuration(DEFAULT_MAX_IDLE_SERVICE_LAG),
             idle_service_lag_half_life: ReadableDuration(DEFAULT_IDLE_SERVICE_LAG_HALF_LIFE),
+            mlfq_policy: MlfqPolicy::default(),
             mlfq_level0_percent: DEFAULT_MLFQ_LEVEL0_PERCENT,
             mlfq_advance_window: ReadableDuration::ZERO,
             mlfq_advance_level0_percent: DEFAULT_MLFQ_ADVANCE_LEVEL0_PERCENT,
@@ -2718,6 +2732,28 @@ mod unified_read_pool_tests {
             assert_eq!(cfg.max_idle_service_lag, ReadableDuration::millis(ms));
             cfg.validate().unwrap();
         }
+    }
+
+    #[test]
+    fn test_mlfq_policy() {
+        let omitted: UnifiedReadPoolConfig = toml::from_str("").unwrap();
+        assert_eq!(omitted.mlfq_policy, MlfqPolicy::Random);
+        for (name, policy) in [
+            ("random", MlfqPolicy::Random),
+            ("round-robin", MlfqPolicy::RoundRobin),
+            ("round-robin-reset", MlfqPolicy::RoundRobinReset),
+        ] {
+            let settings = format!("mlfq-policy = '{name}'\nmlfq-advance-window = '4ms'");
+            let cfg: UnifiedReadPoolConfig = toml::from_str(&settings).unwrap();
+            assert_eq!(cfg.mlfq_policy, policy);
+            cfg.validate().unwrap();
+            for key in ["mlfq-level0-percent", "mlfq-advance-level0-percent"] {
+                let custom: UnifiedReadPoolConfig =
+                    toml::from_str(&format!("{settings}\n{key} = 95")).unwrap();
+                assert_eq!(custom.validate().is_ok(), policy == MlfqPolicy::Random);
+            }
+        }
+        assert!(toml::from_str::<UnifiedReadPoolConfig>("mlfq-policy = 'unknown'").is_err());
     }
 
     #[test]
@@ -6325,6 +6361,10 @@ mod tests {
             (
                 "readpool.unified.idle-service-lag-half-life".to_owned(),
                 "5s".to_owned(),
+            ),
+            (
+                "readpool.unified.mlfq-policy".to_owned(),
+                "round-robin".to_owned(),
             ),
             (
                 "readpool.unified.mlfq-level0-percent".to_owned(),
