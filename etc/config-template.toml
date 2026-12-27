@@ -116,7 +116,7 @@
 ## and priorities, including queued, running, and async-waiting admitted tasks.
 # max-tasks-per-worker = 2000
 
-## Adjust worker count based on load and CPU pressure. Ignored in group-fair
+## Adjust worker count based on load and CPU usage. Ignored in group-fair
 ## cpu-budget mode. Turning this off restores the configured worker count.
 # auto-adjust-pool-size = false
 
@@ -132,7 +132,8 @@
 # max-tasks-per-resource-group = 65536
 
 ## "dynamic-threads" bypasses the budget. Set auto-adjust-pool-size = true
-## to scale workers using the same load and pressure signals as the legacy pool.
+## to scale workers. For node CPU pressure feedback, see
+## resource-control.enable-read-pool-pressure-feedback.
 ## With automatic adjustment off, the worker count stays at max-thread-count.
 ## "cpu-budget" keeps max-thread-count workers and charges a shared CPU budget.
 ## Both modes keep group-fair ordering and foreground queue admission.
@@ -261,6 +262,12 @@
 # enable-fair-scheduling = false
 ## In legacy mode, apply historical CPU admission control to foreground reads.
 # enable-read-admission-control = false
+
+## Allow node CPU pressure to lower the read pool's CPU target and delay
+## worker scale-out. Requires readpool.unified.auto-adjust-pool-size = true.
+## Legacy enable-fair-scheduling always enables this feedback for Phase 1.
+## Group-fair uses this setting only in dynamic-threads mode.
+# enable-read-pool-pressure-feedback = false
 
 ## Both unified read schedulers charge the full cost of client-reported CPU
 ## time and write bytes on other TiKV stores to the group's virtual time.

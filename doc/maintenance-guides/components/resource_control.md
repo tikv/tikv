@@ -110,7 +110,8 @@ Hot contracts to review carefully:
   adjustment, and passes `cpu_score` to
   `ResourceGroupManager::online_adjust_resource_quota` so the same signal
   drives historical foreground throttling in `resource_group.rs` and the
-  read-pool autoscaler. A fixed CPU budget bypasses the autoscaler.
+  read-pool autoscaler when feedback is enabled. A fixed CPU budget bypasses
+  the autoscaler.
 - `score.rs` is the shared pressure-scoring module. `compute_resource_scores`
   turns raw CPU/IO/compaction measurements into three independent 0-100
   scores; `pressure_fraction` maps a score onto a `[0, 1]` pressure fraction
@@ -140,6 +141,14 @@ Without resource control, the existing unified multilevel pool remains in use.
 With `resource-control.enable-read-pool-remote-penalty` (default `true`),
 both RC modes charge the full reported remote cost to group VT.
 Background limiters and write admission keep their own policy in either mode.
+
+With `readpool.unified.auto-adjust-pool-size = true`, both schedulers can
+adjust workers based on utilization, queue depth and the configured CPU
+threshold. The online setting `resource-control.enable-read-pool-pressure-feedback`
+(default `false`) also lets node CPU pressure lower the CPU target and hold
+back scale-out. Legacy `enable-fair-scheduling` always enables feedback because
+pressure-driven scale-in triggers Phase 1. Group-fair ignores that legacy
+switch. Feedback alone never enables Phase 1 or foreground read admission.
 
 ### Group-fair implementation
 
@@ -243,12 +252,10 @@ Group-fair read admission and accounting:
   foreground base costs and admission limits are independent.
 - `readpool.unified.cpu-control` selects the group-fair control mechanism at
   startup. Neither legacy nor the default group-fair mode, `dynamic-threads`,
-  creates a shared read-pool CPU bucket. Set `auto-adjust-pool-size = true`
-  to reuse the legacy utilization ladder, CPU threshold, pressure target,
-  quiet CPU floor and recovery checks. This works independently of
-  `enable-fair-scheduling`. Only the legacy priority pool changes phases or
-  releases scheduler backpressure. Automatic adjustment is off by default.
-  Disabling it restores the configured worker count and leaves the budget disabled.
+  creates a shared read-pool CPU bucket. Only the legacy priority pool changes
+  phases or releases scheduler backpressure. Automatic adjustment is off by
+  default. Disabling it restores the configured worker count and leaves the
+  budget disabled.
 - Explicit `cpu-control = "cpu-budget"` fixes parallelism at `max-thread-count`,
   ignoring automatic scaling and `cpu-threshold`. Even `read-cpu-ratio = 1.0`
   enforces the process quota. The minimum refill interval defaults to 10 ms.

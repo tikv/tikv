@@ -2146,6 +2146,23 @@ mod tests {
     }
 
     #[test]
+    fn test_legacy_pool_pressure_without_two_phase_scheduling() {
+        let manager = Arc::new(ResourceGroupManager::new(ResourceControlConfig {
+            enable_read_pool_pressure_feedback: true,
+            ..Default::default()
+        }));
+        let (mut runner, _pool) = test_runner(true, Some(manager.clone()), Default::default());
+        manager.set_bg_cpu_at_floor(true);
+        manager.online_adjust_resource_quota(90.0);
+        runner.cpu_time_tracker.set_test_cpu_utilization(4.0);
+        runner.adjust_pool_size();
+        assert!(!manager.protects_reads());
+        assert!(!manager.read_pool_scale_up_allowed());
+        // The ordinary idle-thread adjustment can only remove one worker.
+        assert!(runner.cur_thread_count < runner.core_thread_count - 1);
+    }
+
+    #[test]
     fn test_fair_pool_keeps_configured_workers() {
         let manager = fair_group_manager();
         let (mut runner, _pool) = test_runner(true, Some(manager), ReadPoolCpuControl::CpuBudget);
@@ -2162,7 +2179,11 @@ mod tests {
 
     #[test]
     fn test_fair_dynamic_threads_follow_pressure_without_legacy_protections() {
-        let manager = fair_group_manager();
+        let manager = Arc::new(ResourceGroupManager::new(ResourceControlConfig {
+            read_scheduler: ReadScheduler::GroupFair,
+            enable_read_pool_pressure_feedback: true,
+            ..Default::default()
+        }));
         let (mut runner, _pool) = test_runner(true, Some(manager.clone()), Default::default());
         let queue = runner.handle.group_fair_queue().unwrap().clone();
         assert_eq!(queue.cpu_budget_cores(), None);

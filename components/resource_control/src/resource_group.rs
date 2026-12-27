@@ -1465,7 +1465,7 @@ impl ResourceGroupManager {
 
     /// Deprioritizes the named groups. Only sets; see `reset_group_priorities`.
     pub fn deprioritize_over_quota_groups(&self) {
-        if !self.config.value().enable_fair_scheduling {
+        if !self.config.value().uses_two_phase_scheduling() {
             return;
         }
         // The quota-worker tick decided this; recomputing adds a second clock.
@@ -1499,13 +1499,6 @@ impl ResourceGroupManager {
         }
     }
 
-    // Group-fair opts into pressure feedback by selecting dynamic threads.
-    // The legacy switch only couples that feedback to two-phase scheduling
-    // for priority pools.
-    fn uses_read_pool_pressure(&self) -> bool {
-        self.uses_group_fair_scheduler() || self.config.value().enable_fair_scheduling
-    }
-
     /// The read pool's target CPU in cores, or INFINITY once pressure clears.
     pub fn compute_read_pool_target_cpu(&self, read_pool_cpu: f64, interval_secs: f64) -> f64 {
         self.compute_read_pool_target_cpu_at(read_pool_cpu, interval_secs, RuTracker::now_secs())
@@ -1532,10 +1525,8 @@ impl ResourceGroupManager {
             .with_label_values(&["current"])
             .set(read_pool_cpu * 100.0);
 
-        // The floor and metrics above are kept current either way, so
-        // re-enabling fair scheduling doesn't start from a stale floor; only
-        // the ceiling itself is gated.
-        if self.uses_read_pool_pressure() && self.read_pool_cpu_pressure() > 0.0 {
+        // Keep the floor and metrics current even while feedback is off.
+        if self.config.value().uses_read_pool_pressure() && self.read_pool_cpu_pressure() > 0.0 {
             (read_pool_cpu * THROTTLE_DECREASE_FACTOR).max(floor_cpu)
         } else {
             f64::INFINITY
@@ -1546,7 +1537,8 @@ impl ResourceGroupManager {
     /// leeway threshold) on the last `adjust_group_scheduling` tick, i.e. the
     /// unified read pool may scale its thread count up toward its max.
     pub fn read_pool_scale_up_allowed(&self) -> bool {
-        !self.uses_read_pool_pressure() || self.read_pool_scale_up_allowed.load(Ordering::Relaxed)
+        !self.config.value().uses_read_pool_pressure()
+            || self.read_pool_scale_up_allowed.load(Ordering::Relaxed)
     }
 
     /// The token-bucket debt delay for `group`, or `None` if not throttled.
@@ -3857,7 +3849,6 @@ pub(crate) mod tests {
         // A group over its own quota stays deprioritized until the caller
         // explicitly calls reset_group_priorities — e.g. once the unified
         // read pool has scaled back up to core_thread_count.
-        // deprioritize/target-cpu are gated on fair scheduling.
         let mut cfg = Config::default();
         cfg.enable_fair_scheduling = true;
         let mgr = ResourceGroupManager::new(cfg);
@@ -3928,7 +3919,6 @@ pub(crate) mod tests {
         // `cached_historical_rate` has drifted up to absorb its elevated
         // usage (current no longer exceeds hist * burst_factor) — only
         // reset_group_priorities is allowed to release it.
-        // deprioritize/target-cpu are gated on fair scheduling.
         let mut cfg = Config::default();
         cfg.enable_fair_scheduling = true;
         let mgr = ResourceGroupManager::new(cfg);
@@ -4027,7 +4017,6 @@ pub(crate) mod tests {
 
     #[test]
     fn test_compute_read_pool_target_cpu_holds_in_leeway_zone() {
-        // deprioritize/target-cpu are gated on fair scheduling.
         let mut cfg = Config::default();
         cfg.enable_fair_scheduling = true;
         let mgr = ResourceGroupManager::new(cfg);
@@ -4046,10 +4035,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_read_pool_entry_points_are_inert_without_fair_scheduling() {
-        // The read pool consults the manager unconditionally and relies on it
-        // to be a no-op while fair scheduling is off, so that gate lives here
-        // rather than at the call site.
+    fn test_legacy_read_pool_ignores_pressure_by_default() {
         let mgr = ResourceGroupManager::default();
         assert!(!mgr.get_config().value().enable_fair_scheduling);
 
@@ -4062,11 +4048,11 @@ pub(crate) mod tests {
         assert_eq!(
             mgr.compute_read_pool_target_cpu(4.0, 10.0),
             f64::INFINITY,
-            "no ceiling should be imposed while fair scheduling is off"
+            "no ceiling should be imposed by default"
         );
         assert!(
             mgr.read_pool_scale_up_allowed(),
-            "scale-out must not be blocked while fair scheduling is off"
+            "scale-out must not be blocked by default"
         );
 
         // And a group that genuinely is over quota — so that dropping the gate
@@ -4112,7 +4098,6 @@ pub(crate) mod tests {
 
     #[test]
     fn test_compute_read_pool_target_cpu_scales_down_with_pressure() {
-        // deprioritize/target-cpu are gated on fair scheduling.
         let mut cfg = Config::default();
         cfg.enable_fair_scheduling = true;
         let mgr = ResourceGroupManager::new(cfg);

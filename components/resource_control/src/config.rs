@@ -82,6 +82,9 @@ pub struct Config {
     /// In legacy mode, deprioritize over-baseline groups when the unified read
     /// pool scales in. Requires readpool.unified.auto-adjust-pool-size.
     pub enable_fair_scheduling: bool,
+    /// Let node CPU pressure lower the autoscaler's read-pool target and
+    /// hold back expansion. Legacy two-phase scheduling implies this setting.
+    pub enable_read_pool_pressure_feedback: bool,
     /// Charge the full client-reported cost on other stores to the group's
     /// read scheduling VT. Disabling this stops future charges and preserves
     /// accumulated VT.
@@ -152,6 +155,7 @@ impl Default for Config {
             bg_write_io_floor: ReadableSize::mb(10),
             bg_egress_limit: ReadableSize(0),
             enable_fair_scheduling: false,
+            enable_read_pool_pressure_feedback: false,
             enable_read_pool_remote_penalty: true,
             enable_read_admission_control: false,
             enable_write_admission_control: false,
@@ -200,6 +204,15 @@ fn validate_cpu_pct(name: &str, value: f64) -> Result<(), Box<dyn Error>> {
 }
 
 impl Config {
+    pub(crate) fn uses_two_phase_scheduling(&self) -> bool {
+        self.read_scheduler == ReadScheduler::Legacy && self.enable_fair_scheduling
+    }
+
+    // Legacy Phase 1 is triggered by pressure-driven scale-in.
+    pub(crate) fn uses_read_pool_pressure(&self) -> bool {
+        self.enable_read_pool_pressure_feedback || self.uses_two_phase_scheduling()
+    }
+
     /// Report historical attribution when a selected policy uses it.
     pub fn reports_noisy_groups(&self) -> bool {
         self.protects_reads() || self.enable_write_admission_control
@@ -443,6 +456,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(legacy.read_scheduler, ReadScheduler::Legacy);
+        assert!(legacy.uses_read_pool_pressure());
         assert!(legacy.protects_reads());
         assert!(legacy.reports_noisy_groups());
         let mut fair: Config = serde_json::from_str(
@@ -454,6 +468,7 @@ mod tests {
             "scheduler changes require a restart"
         );
         assert!(!fair.protects_reads());
+        assert!(!fair.uses_read_pool_pressure());
         assert!(!fair.reports_noisy_groups());
         fair.enable_write_admission_control = true;
         assert!(fair.reports_noisy_groups());
@@ -624,6 +639,46 @@ mod tests {
             mgr.dispatch(change).unwrap();
             resource_ctl.refresh_cached_config();
             assert_eq!(resource_ctl.reports_noisy_groups(), on, "{name}={on}");
+        }
+    }
+
+    #[test]
+    fn test_online_read_pool_pressure_feedback() {
+        for read_scheduler in [ReadScheduler::Legacy, ReadScheduler::GroupFair] {
+            let manager = crate::ResourceGroupManager::new(Config {
+                read_scheduler,
+                ..Default::default()
+            });
+            let mut cfg = ResourceContrlCfgMgr::new(manager.get_config().clone());
+            manager.set_bg_cpu_at_floor(true);
+            manager.online_adjust_resource_quota(crate::score::PEAK_CPU_PCT);
+            assert!(manager.read_pool_cpu_pressure() > 0.0);
+            assert_eq!(
+                manager.compute_read_pool_target_cpu(4.0, 10.0),
+                f64::INFINITY
+            );
+            assert!(manager.read_pool_scale_up_allowed());
+
+            // Keep the pressure signal high across both online changes.
+            for enabled in [true, false] {
+                let mut change = ConfigChange::new();
+                change.insert(
+                    "enable_read_pool_pressure_feedback".to_owned(),
+                    ConfigValue::Bool(enabled),
+                );
+                cfg.dispatch(change).unwrap();
+                let target = manager.compute_read_pool_target_cpu(4.0, 10.0);
+                if enabled {
+                    assert!(target < 4.0);
+                } else {
+                    assert_eq!(target, f64::INFINITY);
+                }
+                assert_eq!(manager.read_pool_scale_up_allowed(), !enabled);
+                let config = manager.get_config().value();
+                assert!(!config.uses_two_phase_scheduling());
+                assert!(!config.protects_reads());
+                assert!(!config.reports_noisy_groups());
+            }
         }
     }
 
