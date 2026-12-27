@@ -7,12 +7,13 @@ use std::{
     path::{Path, PathBuf},
     result,
     sync::{
-        Arc, RwLock as SyncRwLock,
-        atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+        Arc, RwLock as SyncRwLock, Weak,
+        atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
+use crossbeam_utils::atomic::AtomicCell;
 use dashmap::DashMap;
 use encryption::{BackupEncryptionManager, EncrypterReader, Iv, MultiMasterKeyBackend};
 use encryption_export::create_async_backend;
@@ -44,10 +45,7 @@ use tikv_util::{
     warn,
     worker::Scheduler,
 };
-use tokio::{
-    io::AsyncWriteExt,
-    sync::{Mutex, RwLock},
-};
+use tokio::{io::AsyncWriteExt, sync::Mutex};
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use tracing::instrument;
 use tracing_active_tree::frame;
@@ -56,6 +54,7 @@ use txn_types::{Key, TimeStamp, WriteRef};
 use super::errors::Result;
 use crate::{
     annotate,
+    checkpoint_manager::{CheckpointManager, RegionCheckpoints},
     endpoint::Task,
     errors::{ContextualResultExt, Error},
     metadata::StreamTask,
@@ -153,13 +152,39 @@ pub struct ApplyEvents {
     region_resolved_ts: u64,
 }
 
-#[derive(Clone, Copy)]
-pub struct FlushContext<'a> {
-    pub task_name: &'a str,
+pub(crate) struct FlushContext {
     pub store_id: u64,
-    pub resolved_regions: &'a ResolvedRegions,
+    pub resolved_regions: ResolvedRegions,
     pub resolved_ts: TimeStamp,
     pub flush_ts: TimeStamp,
+    pub checkpoints: RegionCheckpoints,
+}
+
+type SealedFile = (TempFileKey, DataFile, DataFileInfo);
+
+/// The files and the progress they cover travel together across upload
+/// attempts.
+pub(crate) struct FlushBatch {
+    cx: FlushContext,
+    files: Vec<SealedFile>,
+    meta_files: Vec<SealedFile>,
+    // A metadata PUT can time out after succeeding. Retry the same bytes at
+    // the same path, including the original randomly generated log paths.
+    metadata: Option<(String, Arc<[u8]>)>,
+    pool: Arc<TempFilePool>,
+}
+
+impl Drop for FlushBatch {
+    fn drop(&mut self) {
+        for (_, file, _) in self.files.iter().chain(&self.meta_files) {
+            self.pool.remove(file.inner.path());
+        }
+    }
+}
+
+pub(crate) enum FlushRequest {
+    New(FlushContext),
+    Retry(FlushBatch),
 }
 
 impl ApplyEvents {
@@ -645,6 +670,26 @@ impl RouterInner {
         r.get_value_by_point(key).cloned()
     }
 
+    pub fn select_task_handler(
+        &self,
+        selector: TaskSelectorRef<'_>,
+    ) -> impl Iterator<Item = Arc<StreamTaskHandler>> {
+        self.tasks
+            .iter()
+            .filter(|entry| {
+                let (name, info) = entry.pair();
+                selector.matches(
+                    name.as_str(),
+                    info.ranges
+                        .iter()
+                        .map(|(s, e)| (s.as_slice(), e.as_slice())),
+                )
+            })
+            .map(|entry| entry.value().clone())
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
     pub fn select_task(&self, selector: TaskSelectorRef<'_>) -> Vec<String> {
         self.tasks
             .iter()
@@ -687,9 +732,26 @@ impl RouterInner {
     }
 
     #[instrument(skip_all, fields(task))]
-    async fn on_events_by_task(&self, task: String, events: ApplyEvents) -> Result<()> {
-        let task_handler = self.get_task_handler(&task)?;
-        task_handler.on_events(events).await?;
+    async fn on_events_by_task(&self, task: String, events: ApplyEvents) {
+        // The task can be unloaded after the events were partitioned.
+        let Ok(task_handler) = self.get_task_handler(&task) else {
+            return;
+        };
+        // A failed pause report keeps this handler registered, but it can
+        // never flush again. Resume will rescan from the last checkpoint.
+        if task_handler.flush_state.load() == FlushState::PendingPause {
+            return;
+        }
+        if let Err(err) = task_handler.on_events(events).await {
+            try_send!(
+                self.scheduler,
+                Task::FatalError(
+                    task_handler.instance_id(),
+                    Box::new(err.context("failed to record event to local temporary files"))
+                )
+            );
+            return;
+        }
         let file_size_limit = self.temp_file_size_limit.load(Ordering::SeqCst);
 
         // When this event make the size of temporary files exceeds the size limit, make
@@ -702,56 +764,36 @@ impl RouterInner {
             "size_limit" => file_size_limit,
         );
         let cur_size = task_handler.total_size();
-        if cur_size > file_size_limit && !task_handler.is_flushing() {
+        if cur_size > file_size_limit && task_handler.try_start_flush().is_ok() {
             info!("try flushing task"; "task" => %task, "size" => %cur_size);
-            if task_handler.set_flushing_status_cas(false, true).is_ok() {
-                if let Err(e) = self.scheduler.schedule(Task::Flush(task)) {
-                    error!("backup stream schedule task failed"; "error" => ?e);
-                    task_handler.set_flushing_status(false);
-                }
+            if let Err(e) = self
+                .scheduler
+                .schedule(Task::Flush(task_handler.instance_id()))
+            {
+                error!("backup stream schedule task failed"; "error" => ?e);
+                task_handler.finish_flush();
             }
         }
-        Ok(())
     }
 
-    pub async fn on_events(&self, kv: ApplyEvents) -> Vec<(String, Result<()>)> {
-        use futures::FutureExt;
+    pub async fn on_events(&self, kv: ApplyEvents) {
         HANDLE_KV_HISTOGRAM.observe(kv.len() as _);
         let partitioned_events = kv.partition_by_range(&self.ranges.rl());
-        let tasks = partitioned_events.into_iter().map(|(task, events)| {
-            self.on_events_by_task(task.clone(), events)
-                .map(move |r| (task, r))
-        });
-        futures::future::join_all(tasks).await
+        let tasks = partitioned_events
+            .into_iter()
+            .map(|(task, events)| self.on_events_by_task(task, events));
+        futures::future::join_all(tasks).await;
     }
 
-    /// flush the specified task, once success, return the min resolved ts
-    /// of this flush. returns `None` if failed.
-    #[instrument(skip(self, cx))]
-    pub async fn do_flush(&self, cx: FlushContext<'_>) -> Option<u64> {
-        let task_handler = match self.get_task_handler(cx.task_name) {
-            Ok(h) => h,
-            Err(_) => return None,
-        };
-        let result = task_handler.do_flush(cx).await;
-        // set false to flushing whether success or fail
-        task_handler.set_flushing_status(false);
-
-        if let Err(e) = result {
-            e.report("failed to flush task.");
-            warn!("backup steam do flush fail"; "err" => ?e);
-            if task_handler.flush_failure_count() > FLUSH_FAILURE_BECOME_FATAL_THRESHOLD {
-                // NOTE: Maybe we'd better record all errors and send them to the client?
-                try_send!(
-                    self.scheduler,
-                    Task::FatalError(TaskSelector::ByName(cx.task_name.to_owned()), Box::new(e))
-                );
-            }
-            return None;
-        }
-        // if succeed in flushing, update flush_time. Or retry do_flush immediately.
-        task_handler.update_flush_time();
-        result.ok().flatten()
+    // A task can be removed and registered again under the same name while
+    // a resolve, upload or completion is in flight.
+    pub(crate) fn handler_if_registered(
+        &self,
+        instance_id: &TaskInstanceId,
+    ) -> Option<Arc<StreamTaskHandler>> {
+        let handler = instance_id.0.upgrade()?;
+        let current = self.tasks.get(&handler.task.info.name)?;
+        Arc::ptr_eq(&handler, current.value()).then_some(handler)
     }
 
     #[instrument(skip(self))]
@@ -783,17 +825,18 @@ impl RouterInner {
 
             // if stream task need flush this time, schedule Task::Flush, or update time
             // justly.
-            if task_info.should_flush(&max_flush_interval)
-                && task_info.set_flushing_status_cas(false, true).is_ok()
-            {
+            if task_info.should_flush(&max_flush_interval) && task_info.try_start_flush().is_ok() {
                 info!(
                     "backup stream trigger flush task by tick";
                     "task" => ?task_info,
                 );
 
-                if let Err(e) = self.scheduler.schedule(Task::Flush(name.clone())) {
+                if let Err(e) = self
+                    .scheduler
+                    .schedule(Task::Flush(task_info.instance_id()))
+                {
                     error!("backup stream schedule task failed"; "error" => ?e);
-                    task_info.set_flushing_status(false);
+                    task_info.finish_flush();
                 }
             }
         }
@@ -933,6 +976,28 @@ impl TempFileKey {
     }
 }
 
+/// Identifies one registration of a stream task. Queued flush messages can
+/// outlive registration, so they must distinguish same-name tasks without
+/// keeping the old handler alive.
+#[derive(Debug)]
+pub struct TaskInstanceId(Weak<StreamTaskHandler>);
+
+impl PartialEq for TaskInstanceId {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+impl Eq for TaskInstanceId {}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FlushState {
+    Idle,
+    Flushing,
+    /// The flush failed fatally. Only the pause report can be retried.
+    PendingPause,
+}
+
 /// StreamTaskHandler acts on the events for the backup stream task.
 /// It writes the key value pair changes from raft store to local temp files and
 /// flushes it to the external storage.
@@ -942,29 +1007,17 @@ pub struct StreamTaskHandler {
     pub(crate) storage: Arc<dyn ExternalStorage>,
     /// The listening range of the task.
     ranges: Vec<(Vec<u8>, Vec<u8>)>,
-    // Note: acquiring locks on files, flushing_files, flushing_meta_files at the same time might
-    // introduce deadlocks if ordering is not carefully maintained. Better think of another way
-    // to make it risk-free.
-    /// The temporary file index. Both meta (m prefixed keys) and data (t
-    /// prefixed keys).
+    /// Files still receiving events while the previous batch uploads.
     files: SlotMap<TempFileKey, DataFile>,
-    /// flushing_files contains files pending flush.
-    flushing_files: RwLock<Vec<(TempFileKey, DataFile, DataFileInfo)>>,
-    /// flushing_meta_files contains meta files pending flush.
-    flushing_meta_files: RwLock<Vec<(TempFileKey, DataFile, DataFileInfo)>>,
+    /// Held only between attempts. Never hold this lock across I/O.
+    pending_retry: std::sync::Mutex<Option<FlushBatch>>,
     /// last_flush_ts represents last time this task flushed to storage.
     last_flush_time: AtomicPtr<Instant>,
     /// The min resolved TS of all regions involved.
     min_resolved_ts: TimeStamp,
     /// Total size of all temporary files in byte.
     total_size: AtomicUsize,
-    /// This should only be set to `true` by `compare_and_set(current=false,
-    /// value=true)`. The thread who setting it to `true` takes the
-    /// responsibility of sending the request to the scheduler for flushing
-    /// the files then.
-    ///
-    /// If the request failed, that thread can set it to `false` back then.
-    flushing: AtomicBool,
+    flush_state: AtomicCell<FlushState>,
     /// This counts how many times this task has failed to flush.
     flush_fail_count: AtomicUsize,
     /// global checkpoint ts for this task.
@@ -981,22 +1034,13 @@ pub struct StreamTaskHandler {
 impl Drop for StreamTaskHandler {
     fn drop(&mut self) {
         let (success, failed): (Vec<_>, Vec<_>) = self
-            .flushing_files
-            .get_mut()
-            .drain(..)
-            .chain(self.flushing_meta_files.get_mut().drain(..))
-            .map(|(_, f, _)| f.inner.path().to_owned())
-            .map(|p| self.temp_file_pool.remove(&p))
-            .partition(|r| *r);
-        info!("stream task handler dropped[1/2], removing flushing_temp files"; "success" => %success.len(), "failure" => %failed.len());
-        let (success, failed): (Vec<_>, Vec<_>) = self
             .files
             .get_mut()
             .drain()
             .map(|(_, f)| f.into_inner().inner.path().to_owned())
             .map(|p| self.temp_file_pool.remove(&p))
             .partition(|r| *r);
-        info!("stream task handler dropped[2/2], removing temp files"; "success" => %success.len(), "failure" => %failed.len());
+        info!("stream task handler dropped, removing temp files"; "success" => %success.len(), "failure" => %failed.len());
     }
 }
 
@@ -1006,12 +1050,16 @@ impl std::fmt::Debug for StreamTaskHandler {
             .field("task", &self.task.info.name)
             .field("min_resolved_ts", &self.min_resolved_ts)
             .field("total_size", &self.total_size)
-            .field("flushing", &self.flushing)
+            .field("flush_state", &self.flush_state.load())
             .finish()
     }
 }
 
 impl StreamTaskHandler {
+    pub fn instance_id(self: &Arc<Self>) -> TaskInstanceId {
+        TaskInstanceId(Arc::downgrade(self))
+    }
+
     /// Create a new temporary file set at the `temp_dir`.
     pub async fn new(
         task: StreamTask,
@@ -1031,11 +1079,10 @@ impl StreamTaskHandler {
             ranges,
             min_resolved_ts: TimeStamp::max(),
             files: SlotMap::default(),
-            flushing_files: RwLock::default(),
-            flushing_meta_files: RwLock::default(),
+            pending_retry: Default::default(),
             last_flush_time: AtomicPtr::new(Box::into_raw(Box::new(Instant::now()))),
             total_size: AtomicUsize::new(0),
-            flushing: AtomicBool::new(false),
+            flush_state: AtomicCell::new(FlushState::Idle),
             flush_fail_count: AtomicUsize::new(0),
             global_checkpoint_ts: AtomicU64::new(start_ts),
             merged_file_size_limit,
@@ -1063,11 +1110,10 @@ impl StreamTaskHandler {
             ranges,
             min_resolved_ts: TimeStamp::max(),
             files: SlotMap::default(),
-            flushing_files: RwLock::default(),
-            flushing_meta_files: RwLock::default(),
+            pending_retry: Default::default(),
             last_flush_time: AtomicPtr::new(Box::into_raw(Box::new(Instant::now()))),
             total_size: AtomicUsize::new(0),
-            flushing: AtomicBool::new(false),
+            flush_state: AtomicCell::new(FlushState::Idle),
             flush_fail_count: AtomicUsize::new(0),
             global_checkpoint_ts: AtomicU64::new(start_ts),
             merged_file_size_limit,
@@ -1136,29 +1182,7 @@ impl StreamTaskHandler {
         self.total_size.load(Ordering::SeqCst) as _
     }
 
-    /// Flush all template files and generate corresponding metadata.
-    #[instrument(skip_all)]
-    pub async fn generate_backup_metadata(&self, store_id: u64) -> Result<MetadataInfo> {
-        let mut w = self.flushing_files.write().await;
-        let mut wm = self.flushing_meta_files.write().await;
-        // Let's flush all files first...
-        futures::future::join_all(
-            w.iter_mut()
-                .chain(wm.iter_mut())
-                .map(|(_, f, _)| f.inner.done()),
-        )
-        .await
-        .into_iter()
-        .map(|r| r.map_err(Error::from))
-        .fold(Ok(()), Result::and)?;
-
-        let mut metadata = MetadataInfo::with_capacity(w.len() + wm.len());
-        metadata.set_store_id(store_id);
-        // delay push files until log files are flushed
-        Ok(metadata)
-    }
-
-    fn fill_region_info(&self, cx: FlushContext<'_>, metas: &mut MetadataInfo) {
+    fn fill_region_info(&self, cx: &FlushContext, metas: &mut MetadataInfo) {
         let mut rmap = HashMap::<u64, (Vec<&RegionEpoch>, &[u8], &[u8])>::new();
         for res in cx.resolved_regions.resolve_results() {
             rmap.entry(res.region.id)
@@ -1188,13 +1212,20 @@ impl StreamTaskHandler {
         }
     }
 
-    pub fn set_flushing_status_cas(&self, expect: bool, new: bool) -> result::Result<bool, bool> {
-        self.flushing
-            .compare_exchange(expect, new, Ordering::SeqCst, Ordering::SeqCst)
+    /// The caller that claims the flush must schedule it or release it on
+    /// failure.
+    pub fn try_start_flush(&self) -> result::Result<(), FlushState> {
+        self.flush_state
+            .compare_exchange(FlushState::Idle, FlushState::Flushing)
+            .map(|_| ())
     }
 
-    pub fn set_flushing_status(&self, set_flushing: bool) {
-        self.flushing.store(set_flushing, Ordering::SeqCst);
+    pub(crate) fn finish_flush(&self) {
+        self.flush_state.store(FlushState::Idle);
+    }
+
+    pub(crate) fn mark_pending_pause(&self) {
+        self.flush_state.store(FlushState::PendingPause);
     }
 
     pub fn update_flush_time(&self) {
@@ -1215,57 +1246,48 @@ impl StreamTaskHandler {
     }
 
     pub fn is_flushing(&self) -> bool {
-        self.flushing.load(Ordering::SeqCst)
+        self.flush_state.load() == FlushState::Flushing
     }
 
-    /// move need-flushing files to flushing_files.
-    #[instrument(skip_all)]
-    pub async fn move_to_flushing_files(&self) -> Result<&Self> {
-        // if flushing_files is not empty, which represents this flush is a retry
-        // operation.
-        if !self.flushing_files.read().await.is_empty()
-            || !self.flushing_meta_files.read().await.is_empty()
-        {
-            return Ok(self);
-        }
-
-        let mut w = frame!(self.files.write()).await;
-        let mut fw = frame!(self.flushing_files.write()).await;
-        let mut fw_meta = frame!(self.flushing_meta_files.write()).await;
-        for (k, v) in w.drain() {
-            // we should generate file metadata(calculate sha256) when moving file.
-            // because sha256 calculation is a unsafe move operation.
-            // we cannot re-calculate it in retry.
-            // TODO refactor move_to_flushing_files and generate_metadata
-            let mut v = v.into_inner();
-            let file_meta = v.generate_metadata(&k)?;
-            if file_meta.is_meta {
-                fw_meta.push((k, v, file_meta));
-            } else {
-                fw.push((k, v, file_meta));
-            }
-        }
-        Ok(self)
+    pub(crate) fn take_retry(&self) -> Option<FlushBatch> {
+        self.pending_retry.lock().unwrap().take()
     }
 
-    #[instrument(skip_all)]
-    pub async fn clear_flushing_files(&self) {
-        for (_, data_file, _) in self.flushing_files.write().await.drain(..) {
-            debug!("removing data file"; "size" => %data_file.file_size, "name" => %data_file.inner.path().display());
-            self.total_size
-                .fetch_sub(data_file.file_size, Ordering::SeqCst);
-            if !self.temp_file_pool.remove(data_file.inner.path()) {
-                warn!("Trying to remove file not exists."; "file" => %data_file.inner.path().display());
-            }
+    fn has_retry(&self) -> bool {
+        self.pending_retry.lock().unwrap().is_some()
+    }
+
+    /// The endpoint has already frozen progress. Files can include additional
+    /// events received since that point, but must cover all the frozen
+    /// progress.
+    async fn seal(&self, cx: FlushContext) -> Result<FlushBatch> {
+        let files = std::mem::take(&mut *self.files.write().await);
+        let (files, meta_files) = files
+            .into_iter()
+            .map(|(key, file)| (key, file.into_inner(), DataFileInfo::default()))
+            .partition(|(key, ..)| !key.is_meta);
+        let mut batch = FlushBatch {
+            cx,
+            files,
+            meta_files,
+            metadata: None,
+            pool: self.temp_file_pool.clone(),
+        };
+        // Both operations consume writer state. Run them exactly once.
+        for (key, file, info) in batch.files.iter_mut().chain(&mut batch.meta_files) {
+            *info = file.generate_metadata(key)?;
         }
-        for (_, data_file, _) in self.flushing_meta_files.write().await.drain(..) {
-            debug!("removing meta data file"; "size" => %data_file.file_size, "name" => %data_file.inner.path().display());
-            self.total_size
-                .fetch_sub(data_file.file_size, Ordering::SeqCst);
-            if !self.temp_file_pool.remove(data_file.inner.path()) {
-                warn!("Trying to remove file not exists."; "file" => %data_file.inner.path().display());
-            }
-        }
+        futures::future::join_all(
+            batch
+                .files
+                .iter_mut()
+                .chain(&mut batch.meta_files)
+                .map(|(_, file, _)| file.inner.done()),
+        )
+        .await
+        .into_iter()
+        .fold(Ok(()), Result::and)?;
+        Ok(batch)
     }
 
     #[instrument(skip_all)]
@@ -1364,23 +1386,23 @@ impl StreamTaskHandler {
         Ok(())
     }
 
-    #[instrument(skip_all)]
-    pub async fn flush_log(&self, backup_metadata: &mut MetadataInfo) -> Result<()> {
-        self.merge_and_flush_log(backup_metadata, &self.flushing_files, false)
+    async fn flush_log(&self, batch: &mut FlushBatch) -> Result<MetadataInfo> {
+        let mut metadata = MetadataInfo::with_capacity(batch.files.len() + batch.meta_files.len());
+        metadata.set_store_id(batch.cx.store_id);
+        self.merge_and_flush_log(&mut metadata, &mut batch.files, false)
             .await?;
-        self.merge_and_flush_log(backup_metadata, &self.flushing_meta_files, true)
+        self.merge_and_flush_log(&mut metadata, &mut batch.meta_files, true)
             .await?;
-        Ok(())
+        Ok(metadata)
     }
 
     #[instrument(skip_all)]
     async fn merge_and_flush_log(
         &self,
         metadata: &mut MetadataInfo,
-        files: &RwLock<Vec<(TempFileKey, DataFile, DataFileInfo)>>,
+        files_guard: &mut [SealedFile],
         is_tikv_meta_file: bool,
     ) -> Result<()> {
-        let mut files_guard = files.write().await;
         let mut batch_size = 0;
         // file[batch_begin_index, i) is a batch
         let mut batch_begin_index = 0;
@@ -1413,40 +1435,39 @@ impl StreamTaskHandler {
         Ok(())
     }
 
-    #[instrument(skip_all)]
-    pub async fn flush_backup_metadata(
-        &self,
+    fn encode_metadata(
         metadata_info: MetadataInfo,
         flush_ts: TimeStamp,
-    ) -> Result<Vec<String>> {
-        let mut meta_files = vec![];
-        if !metadata_info.file_groups.is_empty() {
-            let mut min_begin_ts = u64::MAX;
-            for file_group in metadata_info.file_groups.as_slice() {
-                assert!(!file_group.data_files_info.is_empty());
-                for d in file_group.data_files_info.as_slice() {
-                    assert_ne!(d.min_begin_ts_in_default_cf, 0);
-                    min_begin_ts = min_begin_ts.min(d.min_begin_ts_in_default_cf)
-                }
+    ) -> Result<(String, Arc<[u8]>)> {
+        let mut min_begin_ts = u64::MAX;
+        for file_group in metadata_info.file_groups.as_slice() {
+            assert!(!file_group.data_files_info.is_empty());
+            for d in file_group.data_files_info.as_slice() {
+                assert_ne!(d.min_begin_ts_in_default_cf, 0);
+                min_begin_ts = min_begin_ts.min(d.min_begin_ts_in_default_cf);
             }
-            let meta_path = metadata_info.path_to_meta(min_begin_ts, flush_ts.into_inner());
-            let meta_buff = metadata_info.marshal_to()?;
-            let buflen = meta_buff.len();
-
-            self.storage
-                .write(
-                    &meta_path,
-                    UnpinReader(Box::new(Cursor::new(meta_buff))),
-                    buflen as _,
-                )
-                .await
-                .context(format_args!("flush meta {:?}", meta_path))?;
-            crate::metrics::UPLOAD_FILE_SIZE
-                .with_label_values(&["metadata"])
-                .inc_by(buflen as _);
-            meta_files.push(meta_path);
         }
-        Ok(meta_files)
+        let meta_path = metadata_info.path_to_meta(min_begin_ts, flush_ts.into_inner());
+        Ok((meta_path, metadata_info.marshal_to()?.into()))
+    }
+
+    async fn flush_backup_metadata(&self, meta_path: &str, meta_buff: Arc<[u8]>) -> Result<()> {
+        let buflen = meta_buff.len();
+        self.storage
+            .write(
+                meta_path,
+                UnpinReader(Box::new(Cursor::new(meta_buff))),
+                buflen as _,
+            )
+            .await
+            .context(format_args!("flush meta {:?}", meta_path))?;
+        fail::fail_point!("log_backup_lost_metadata_ack", |_| Err(Error::Io(
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "metadata response lost")
+        )));
+        crate::metrics::UPLOAD_FILE_SIZE
+            .with_label_values(&["metadata"])
+            .inc_by(buflen as _);
+        Ok(())
     }
 
     /// get the total count of adjacent error.
@@ -1454,91 +1475,88 @@ impl StreamTaskHandler {
         self.flush_fail_count.load(Ordering::SeqCst)
     }
 
-    /// execute the flush: copy local files to external storage.
-    /// if success, return the last resolved ts of this flush.
-    /// The caller can try to advance the resolved ts and provide it to the
-    /// function, and we would use `max(resolved_ts_provided,
-    /// resolved_ts_from_file)`.
-    #[instrument(skip_all)]
-    pub async fn do_flush(&self, cx: FlushContext<'_>) -> Result<Option<u64>> {
-        // do nothing if not flushing status.
-        let result: Result<Option<u64>> = async move {
-            if !self.is_flushing() {
-                return Ok(None);
-            }
-            let begin = Instant::now_coarse();
-            let mut sw = StopWatch::by_now();
+    pub(crate) fn should_pause_after_failure(&self) -> bool {
+        // A failed local seal can consume the checksum or close a writer.
+        // Only a complete retained batch can safely be retried.
+        !self.has_retry() || self.flush_failure_count() > FLUSH_FAILURE_BECOME_FATAL_THRESHOLD
+    }
 
-            // generate backup meta data and prepare to flush to storage
-            let mut backup_metadata = self
-                .move_to_flushing_files()
-                .await?
-                .generate_backup_metadata(cx.store_id)
-                .await?;
+    pub(crate) async fn do_flush(&self, request: FlushRequest) -> Result<(u64, RegionCheckpoints)> {
+        let begin = Instant::now_coarse();
+        let mut sw = StopWatch::by_now();
+        let mut batch = match request {
+            FlushRequest::New(cx) => self.seal(cx).await?,
+            FlushRequest::Retry(batch) => batch,
+        };
+        fail::fail_point!("after_moving_to_flushing_files");
+        let generate_meta_dur = sw.lap();
+        crate::metrics::FLUSH_DURATION
+            .with_label_values(&["generate_metadata"])
+            .observe(generate_meta_dur.as_secs_f64());
 
-            fail::fail_point!("after_moving_to_flushing_files");
-            let generate_meta_dur = sw.lap();
-            crate::metrics::FLUSH_DURATION
-                .with_label_values(&["generate_metadata"])
-                .observe(generate_meta_dur.as_secs_f64());
-
-            // flush log file to storage.
-            self.flush_log(&mut backup_metadata).await?;
-            // the field `min_resolved_ts` of metadata will be updated
-            // only after flush is done.
-            backup_metadata.min_resolved_ts = backup_metadata
-                .min_resolved_ts
-                .max(Some(cx.resolved_ts.into_inner()));
-            let rts = backup_metadata.min_resolved_ts;
-
-            // compress length
-            let file_size_vec = backup_metadata
-                .file_groups
-                .iter()
-                .map(|d| (d.length, d.data_files_info.len()))
-                .collect::<Vec<_>>();
-
-            // flush meta file to storage.
-            self.fill_region_info(cx, &mut backup_metadata);
-            // flush backup metadata to external storage.
-            let meta_files = self
-                .flush_backup_metadata(backup_metadata, cx.flush_ts)
-                .await?;
-            let save_files_dur = sw.lap();
-            crate::metrics::FLUSH_DURATION
-                .with_label_values(&["save_files"])
-                .observe(save_files_dur.as_secs_f64());
-
-            // clear flushing files
-            self.clear_flushing_files().await;
-            let remove_tmp_dur = sw.lap();
-            crate::metrics::FLUSH_DURATION
-                .with_label_values(&["clear_temp_files"])
-                .observe(remove_tmp_dur.as_secs_f64());
-            file_size_vec
-                .iter()
-                .for_each(|(size, _)| crate::metrics::FLUSH_FILE_SIZE.observe(*size as _));
-            info!("log backup flush done";
-                "meta_files" => ?meta_files,
-                "merged_files" => %file_size_vec.len(),    // the number of the merged files
-                "files" => %file_size_vec.iter().map(|(_, v)| v).sum::<usize>(),
-                "total_size" => %file_size_vec.iter().map(|(v, _)| v).sum::<u64>(), // the size of the merged files after compressed
-                "take" => ?begin.saturating_elapsed(),
-                "generate_meta_takes" => ?generate_meta_dur,
-                "save_files_takes" => ?save_files_dur,
-                "remove_tmp_takes" => ?remove_tmp_dur,
-            );
-            Ok(rts)
-        }
-        .await;
-
-        if result.is_err() {
+        if let Err(err) = self.upload(&mut batch).await {
             self.flush_fail_count.fetch_add(1, Ordering::SeqCst);
-        } else {
-            self.flush_fail_count.store(0, Ordering::SeqCst);
+            *self.pending_retry.lock().unwrap() = Some(batch);
+            return Err(err);
         }
+        let save_files_dur = sw.lap();
+        crate::metrics::FLUSH_DURATION
+            .with_label_values(&["save_files"])
+            .observe(save_files_dur.as_secs_f64());
+        self.flush_fail_count.store(0, Ordering::SeqCst);
+        self.update_flush_time();
+        let size: usize = batch
+            .files
+            .iter()
+            .chain(&batch.meta_files)
+            .map(|(_, file, _)| file.file_size)
+            .sum();
+        self.total_size.fetch_sub(size, Ordering::SeqCst);
+        let meta_file = batch.metadata.take().map(|(path, _)| path);
+        let files = batch.files.len() + batch.meta_files.len();
+        // Metadata generation needs the final resolve on every log upload
+        // attempt. Only consume it once the batch is durable.
+        let resolved_ts = batch.cx.resolved_ts.into_inner();
+        let mut checkpoints = std::mem::take(&mut batch.cx.checkpoints);
+        let resolved = batch.cx.resolved_regions.take_resolve_result();
+        drop(batch);
+        let remove_tmp_dur = sw.lap();
+        crate::metrics::FLUSH_DURATION
+            .with_label_values(&["clear_temp_files"])
+            .observe(remove_tmp_dur.as_secs_f64());
+        info!("log backup flush done";
+            "meta_file" => ?meta_file,
+            "files" => files,
+            "total_size" => size,
+            "take" => ?begin.saturating_elapsed(),
+            "generate_meta_takes" => ?generate_meta_dur,
+            "save_files_takes" => ?save_files_dur,
+            "remove_tmp_takes" => ?remove_tmp_dur,
+        );
+        CheckpointManager::merge_resolved(&mut checkpoints, resolved);
+        Ok((resolved_ts, checkpoints))
+    }
 
-        result
+    async fn upload(&self, batch: &mut FlushBatch) -> Result<()> {
+        // On release-8.5 an empty flush advances checkpoints without writing a
+        // manifest.
+        if batch.files.is_empty() && batch.meta_files.is_empty() {
+            return Ok(());
+        }
+        if batch.metadata.is_none() {
+            let mut metadata = self.flush_log(batch).await?;
+            if let Some(ts) = metadata.min_resolved_ts {
+                batch.cx.resolved_ts = batch.cx.resolved_ts.max(TimeStamp::new(ts));
+            }
+            metadata.min_resolved_ts = Some(batch.cx.resolved_ts.into_inner());
+            self.fill_region_info(&batch.cx, &mut metadata);
+            for group in &metadata.file_groups {
+                crate::metrics::FLUSH_FILE_SIZE.observe(group.length as _);
+            }
+            batch.metadata = Some(Self::encode_metadata(metadata, batch.cx.flush_ts)?);
+        }
+        let (path, contents) = batch.metadata.as_ref().unwrap();
+        self.flush_backup_metadata(path, contents.clone()).await
     }
 
     pub async fn flush_global_checkpoint(&self, store_id: u64) -> Result<()> {
@@ -2007,8 +2025,9 @@ mod tests {
     use external_storage::{BlobObject, ExternalData, NoopStorage};
     use futures::{AsyncReadExt, future::LocalBoxFuture, stream::LocalBoxStream};
     use kvproto::{
-        brpb::{CipherInfo, Noop, StorageBackend, StreamBackupTaskInfo},
+        brpb::{CipherInfo, StreamBackupTaskInfo},
         encryptionpb::EncryptionMethod,
+        metapb::Region,
     };
     use online_config::{ConfigManager, OnlineConfig};
     use rand::Rng;
@@ -2025,9 +2044,21 @@ mod tests {
     use txn_types::{Write, WriteType};
 
     use super::*;
-    use crate::{config::BackupStreamConfigManager, utils};
+    use crate::{
+        config::BackupStreamConfigManager,
+        subscription_track::{CheckpointType, ResolveResult},
+        utils,
+    };
 
-    static EMPTY_RESOLVE: ResolvedRegions = ResolvedRegions::new(TimeStamp::zero(), vec![]);
+    fn flush_context(resolved_ts: TimeStamp, flush_ts: u64) -> FlushContext {
+        FlushContext {
+            store_id: 1,
+            resolved_regions: ResolvedRegions::new(resolved_ts, vec![]),
+            resolved_ts,
+            flush_ts: TimeStamp::new(flush_ts),
+            checkpoints: RegionCheckpoints::new(),
+        }
+    }
 
     #[derive(Debug)]
     struct KvEventsBuilder {
@@ -2166,13 +2197,6 @@ mod tests {
         result
     }
 
-    fn create_noop_storage_backend() -> StorageBackend {
-        let nop = Noop::new();
-        let mut backend = StorageBackend::default();
-        backend.set_noop(nop);
-        backend
-    }
-
     async fn task_handler(name: String) -> Result<(StreamBackupTaskInfo, PathBuf)> {
         let mut stream_task = StreamBackupTaskInfo::default();
         stream_task.set_name(name);
@@ -2203,14 +2227,6 @@ mod tests {
             .expect("failed to register task")
     }
 
-    fn check_on_events_result(item: &Vec<(String, Result<()>)>) {
-        for (task, r) in item {
-            if let Err(err) = r {
-                warn!("task {} failed: {}", task, err);
-            }
-        }
-    }
-
     async fn write_simple_data(router: &RouterInner) -> u64 {
         let now = TimeStamp::physical_now();
         let mut region1 = KvEventsBuilder::new(1, now);
@@ -2223,7 +2239,7 @@ mod tests {
         region1.put_table(CF_WRITE, 1, b"hello", b"still isn't a write record :3");
         region1.delete_table(CF_DEFAULT, 1, b"hello");
         let events = region1.finish();
-        check_on_events_result(&router.on_events(events).await);
+        router.on_events(events).await;
         start_ts
     }
 
@@ -2252,13 +2268,10 @@ mod tests {
 
         let end_ts = TimeStamp::physical_now();
         let task_handler = router.tasks.get("dummy").unwrap().clone();
-        let mut meta = task_handler
-            .move_to_flushing_files()
-            .await
-            .unwrap()
-            .generate_backup_metadata(1)
-            .await
-            .unwrap();
+        let mut batch = task_handler
+            .seal(flush_context(TimeStamp::zero(), 1))
+            .await?;
+        let meta = task_handler.flush_log(&mut batch).await?;
 
         assert!(
             meta.file_groups
@@ -2274,49 +2287,22 @@ mod tests {
             end_ts
         );
 
-        // in some case when flush failed to write files to storage.
-        // we may run `generate_metadata` again with same files.
-        let mut another_meta = task_handler
-            .move_to_flushing_files()
-            .await
-            .unwrap()
-            .generate_backup_metadata(1)
-            .await
-            .unwrap();
-
-        task_handler.flush_log(&mut meta).await.unwrap();
-        task_handler.flush_log(&mut another_meta).await.unwrap();
-        // meta updated
         let files_num = meta
             .file_groups
             .iter()
             .map(|v| v.data_files_info.len())
             .sum::<usize>();
         assert_eq!(files_num, 3, "test file len = {}", files_num);
-        for i in 0..meta.file_groups.len() {
-            let file_groups1 = meta.file_groups.get(i).unwrap();
-            let file_groups2 = another_meta.file_groups.get(i).unwrap();
-            // we have to make sure two times sha256 of file must be the same.
-            for j in 0..file_groups1.data_files_info.len() {
-                let file1 = file_groups1.data_files_info.get(j).unwrap();
-                let file2 = file_groups2.data_files_info.get(j).unwrap();
-                assert_eq!(file1.sha256, file2.sha256);
-                assert_eq!(file1.start_key, file2.start_key);
-                assert_eq!(file1.end_key, file2.end_key);
-            }
-        }
 
-        task_handler
-            .flush_backup_metadata(meta, TimeStamp::new(1))
-            .await
-            .unwrap();
-        task_handler.clear_flushing_files().await;
+        let (path, encoded) = StreamTaskHandler::encode_metadata(meta, TimeStamp::new(1))?;
+        task_handler.flush_backup_metadata(&path, encoded).await?;
+        drop(batch);
 
         drop(router);
         let cmds = collect_recv(rx);
         assert_eq!(cmds.len(), 1, "test cmds len = {}", cmds.len());
         match &cmds[0] {
-            Task::Flush(task) => assert_eq!(task, "dummy", "task = {}", task),
+            Task::Flush(instance_id) => assert_eq!(instance_id, &task_handler.instance_id()),
             _ => warn!("the cmd isn't flush!"),
         }
 
@@ -2354,7 +2340,7 @@ mod tests {
         }
 
         assert_eq!(meta_count, 1);
-        assert_eq!(log_count, 2); // flush twice
+        assert_eq!(log_count, 1);
         Ok(())
     }
 
@@ -2398,18 +2384,10 @@ mod tests {
             task_handler.on_events(kv_events).await.unwrap();
         }
         // do_flush
-        task_handler.set_flushing_status(true);
-        let cx = FlushContext {
-            task_name: &task_handler.task.info.name,
-            store_id: 1,
-            resolved_regions: &EMPTY_RESOLVE,
-            resolved_ts: TimeStamp::new(1),
-            flush_ts: TimeStamp::new(1),
-        };
-        task_handler.do_flush(cx).await.unwrap();
-        assert_eq!(task_handler.flush_failure_count(), 0);
-        assert_eq!(task_handler.files.read().await.is_empty(), true);
-        assert_eq!(task_handler.flushing_files.read().await.is_empty(), true);
+        task_handler.try_start_flush().unwrap();
+        let cx = flush_context(TimeStamp::new(1), 1);
+        task_handler.do_flush(FlushRequest::New(cx)).await.unwrap();
+        assert!(task_handler.files.read().await.is_empty());
 
         // assert backup log files
         verify_on_disk_file(tmp_dir.path(), 2, 1);
@@ -2521,28 +2499,62 @@ mod tests {
             },
             BackupEncryptionManager::default(),
         ));
-        let cx = FlushContext {
-            task_name: "error_prone",
-            store_id: 42,
-            resolved_regions: &EMPTY_RESOLVE,
-            resolved_ts: TimeStamp::max(),
-            flush_ts: TimeStamp::max(),
-        };
-        let (task, _path) = task_handler("error_prone".to_owned()).await?;
+        let (mut task, path) = task_handler("error_prone".to_owned()).await?;
+        task.set_compression_type(CompressionType::Zstd);
         must_register_table(router.as_ref(), task, 1).await;
         router.must_mut_task_info("error_prone", |i| {
             i.storage = Arc::new(ErrorStorage::with_first_time_error(i.storage.clone()))
         });
-        check_on_events_result(&router.on_events(build_kv_event(0, 10)).await);
-        assert!(router.do_flush(cx).await.is_none());
-        check_on_events_result(&router.on_events(build_kv_event(10, 10)).await);
-        let t = router.get_task_handler("error_prone").unwrap();
-        let _ = router.do_flush(cx).await;
-        assert_eq!(t.total_size() > 0, true);
+        let handler = router.get_task_handler("error_prone")?;
+        let first = build_kv_event(0, 10);
+        router.on_events(first.clone()).await;
+        let mut cx = flush_context(TimeStamp::new(100), 121);
+        // The final resolve supplies both the region bounds for the manifest
+        // and the per-region progress published after the retry.
+        let mut region = Region::default();
+        region.set_id(42);
+        region.set_end_key(b"z".to_vec());
+        cx.resolved_regions = ResolvedRegions::new(
+            TimeStamp::new(120),
+            vec![ResolveResult {
+                region,
+                checkpoint: TimeStamp::new(120),
+                checkpoint_type: CheckpointType::MinTs,
+            }],
+        );
+        handler.do_flush(FlushRequest::New(cx)).await.unwrap_err();
+        router.on_events(build_kv_event(10, 10)).await;
+        let batch = handler.take_retry().unwrap();
+        let (_, checkpoints) = handler.do_flush(FlushRequest::Retry(batch)).await?;
+        assert_eq!(checkpoints[&42].checkpoint, TimeStamp::new(120));
+        assert!(handler.total_size() > 0);
+        let paths = meta_file_names(&path);
+        assert_eq!(paths.len(), 1);
+        let name = paths[0].file_stem().unwrap().to_str().unwrap();
+        assert_eq!(
+            utils::parse_backupmeta_filename(name).unwrap().flush_ts,
+            121
+        );
+        let metas = read_and_parse_meta_files(paths);
+        assert_eq!(metas[0].resolved_ts, 100);
+        assert_eq!(
+            metas[0].file_groups[0].data_files_info[0].get_region_end_key(),
+            b"z"
+        );
+        let mut actual = read_and_parse_log_file(
+            &log_file_names(&path)[0],
+            &metas[0].file_groups[0],
+            BackupEncryptionManager::default(),
+        )
+        .await;
+        let mut expected = events_to_kv_pair(&first);
+        actual.sort();
+        expected.sort();
+        assert_eq!(actual, expected);
 
-        t.set_flushing_status(true);
-        let _ = router.do_flush(cx).await;
-        assert_eq!(t.total_size(), 0);
+        let next = flush_context(TimeStamp::new(200), 201);
+        handler.do_flush(FlushRequest::New(next)).await?;
+        assert_eq!(handler.total_size(), 0);
         Ok(())
     }
 
@@ -2564,7 +2576,8 @@ mod tests {
         );
         let mut stream_task = StreamBackupTaskInfo::default();
         stream_task.set_name("nothing".to_string());
-        stream_task.set_storage(create_noop_storage_backend());
+        let storage_dir = tempfile::tempdir().unwrap();
+        stream_task.set_storage(external_storage::make_local_backend(storage_dir.path()));
 
         router
             .register_task(
@@ -2578,17 +2591,12 @@ mod tests {
             .await
             .unwrap();
         let task = router.get_task_handler("nothing").unwrap();
-        task.set_flushing_status_cas(false, true).unwrap();
+        task.try_start_flush().unwrap();
         let ts = TimeStamp::compose(TimeStamp::physical_now(), 42);
-        let cx = FlushContext {
-            task_name: "nothing",
-            store_id: 1,
-            resolved_regions: &EMPTY_RESOLVE,
-            resolved_ts: ts,
-            flush_ts: ts,
-        };
-        let rts = router.do_flush(cx).await.unwrap();
+        let cx = flush_context(ts, ts.into_inner());
+        let (rts, _) = task.do_flush(FlushRequest::New(cx)).await.unwrap();
         assert_eq!(ts.into_inner(), rts);
+        assert!(meta_file_names(storage_dir.path()).is_empty());
     }
 
     #[tokio::test]
@@ -2615,10 +2623,10 @@ mod tests {
             .unwrap()
             .temp_file_pool
             .clone();
-        router
-            .get_task_handler("cleanup_test")?
-            .move_to_flushing_files()
-            .await?;
+        let handler = router.get_task_handler("cleanup_test")?;
+        let batch = handler.seal(flush_context(TimeStamp::zero(), 1)).await?;
+        *handler.pending_retry.lock().unwrap() = Some(batch);
+        drop(handler);
         write_simple_data(&router).await;
         let mut w = walkdir::WalkDir::new(&tmp).into_iter();
         assert!(w.next().is_some(), "the temp files doesn't created");
@@ -2650,7 +2658,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_flush_with_pausing_self() -> Result<()> {
-        let (tx, rx) = dummy_scheduler();
+        let (tx, _rx) = dummy_scheduler();
         let tmp = std::env::temp_dir().join(format!("{}", uuid::Uuid::new_v4()));
         let router = Arc::new(RouterInner::new(
             tx,
@@ -2669,28 +2677,17 @@ mod tests {
         router.must_mut_task_info("flush_failure", |i| {
             i.storage = Arc::new(ErrorStorage::with_always_error(i.storage.clone()))
         });
-        let cx = FlushContext {
-            task_name: "flush_failure",
-            store_id: 42,
-            resolved_regions: &EMPTY_RESOLVE,
-            resolved_ts: TimeStamp::zero(),
-            flush_ts: TimeStamp::new(1),
-        };
+        let handler = router.get_task_handler("flush_failure")?;
+        let mut request = FlushRequest::New(flush_context(TimeStamp::zero(), 1));
         for i in 0..=FLUSH_FAILURE_BECOME_FATAL_THRESHOLD {
-            check_on_events_result(&router.on_events(build_kv_event((i * 10) as _, 10)).await);
-            assert_eq!(router.do_flush(cx).await, None,);
+            router.on_events(build_kv_event((i * 10) as _, 10)).await;
+            handler.do_flush(request).await.unwrap_err();
+            assert_eq!(
+                handler.should_pause_after_failure(),
+                i == FLUSH_FAILURE_BECOME_FATAL_THRESHOLD
+            );
+            request = FlushRequest::Retry(handler.take_retry().unwrap());
         }
-        let messages = collect_recv(rx);
-        assert!(
-            messages.iter().any(|task| {
-                if let Task::FatalError(name, _err) = task {
-                    return matches!(name.reference(), TaskSelectorRef::ByName("flush_failure"));
-                }
-                false
-            }),
-            "messages = {:?}",
-            messages
-        );
         Ok(())
     }
 
@@ -3043,14 +3040,10 @@ mod tests {
         let fp_rx = std::sync::Mutex::new(fp_rx);
 
         let t = router.get_task_handler("race").unwrap();
-        let _ = router.on_events(events_before_flush).await;
+        router.on_events(events_before_flush).await;
 
-        // make generate temp files ***happen after*** moving files to flushing_files
-        // and read flush file ***happen between*** genenrate file name and
-        // write kv to file. T1 is write thread. T2 is flush thread
-        // The order likes
-        // [T1] generate file name -> [T2] moving files to flushing_files -> [T1] write
-        // kv to file -> [T2] read flush file.
+        // Write to the same file key after the first batch is sealed but
+        // before the uploader opens its files for reading.
         fail::cfg_callback("after_write_to_file", move || {
             fp_tx.send(()).unwrap();
         })
@@ -3067,33 +3060,22 @@ mod tests {
         })
         .unwrap();
 
-        let cx = FlushContext {
-            task_name: "race",
-            store_id: 42,
-            resolved_regions: &EMPTY_RESOLVE,
-            resolved_ts: TimeStamp::max(),
-            flush_ts: TimeStamp::new(1),
-        };
-        // set flush status to true, because we disabled the auto flush.
-        t.set_flushing_status(true);
-        let router_clone = router.clone();
-        let _ = tokio::join!(
-            // do flush in another thread
-            tokio::spawn(async move {
-                router_clone.do_flush(cx).await;
-            }),
-            router.on_events(events_after_flush)
-        );
+        let cx = flush_context(TimeStamp::max(), 1);
+        let handler = t.clone();
+        // Keep automatic flushes out of both manual attempts.
+        t.try_start_flush().unwrap();
+        let first_flush =
+            tokio::spawn(async move { handler.do_flush(FlushRequest::New(cx)).await });
+        router.on_events(events_after_flush).await;
+        let result = first_flush.await;
         fail::remove("after_write_to_file");
         fail::remove("before_generate_temp_file");
         fail::remove("after_moving_to_flushing_files");
         fail::remove("temp_file_name_timestamp");
+        result.expect("first flush task panicked")?;
 
-        // set flush status to true, because we disabled the auto flush.
-        t.set_flushing_status(true);
-        let res = router.do_flush(cx).await;
-        // this time flush should success.
-        assert!(res.is_some());
+        let cx = flush_context(TimeStamp::max(), 2);
+        t.do_flush(FlushRequest::New(cx)).await?;
         assert_eq!(t.files.read().await.len(), 0,);
         Ok(())
     }
@@ -3178,16 +3160,10 @@ mod tests {
         //
         let kv_events = build_kv_event(0, 1000000);
         task_handler.on_events(kv_events.clone()).await?;
-        task_handler.set_flushing_status(true);
+        task_handler.try_start_flush().unwrap();
         let start = Instant::now();
-        let cx = FlushContext {
-            task_name: &task_handler.task.info.name,
-            store_id: 1,
-            resolved_regions: &EMPTY_RESOLVE,
-            resolved_ts: TimeStamp::new(1),
-            flush_ts: TimeStamp::new(1),
-        };
-        task_handler.do_flush(cx).await?;
+        let cx = flush_context(TimeStamp::new(1), 1);
+        task_handler.do_flush(FlushRequest::New(cx)).await?;
         let duration = start.saturating_elapsed();
         println!("Time taken for do_flush: {:?}", duration);
 
