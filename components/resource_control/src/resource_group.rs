@@ -2394,15 +2394,11 @@ pub(crate) mod tests {
         drop(group3);
 
         // test resource group resource limiter.
-        let group1 = resource_manager.get_resource_group("test").unwrap();
-        assert!(group1.limiter.is_none());
-        assert!(
-            resource_manager
-                .get_resource_group("default")
-                .unwrap()
-                .limiter
-                .is_none()
-        );
+        // Release each shard read guard before updating the default group.
+        for name in ["test", "default"] {
+            let group = resource_manager.get_resource_group(name).unwrap();
+            assert!(group.limiter.is_none());
+        }
         let new_default = new_background_resource_group_ru(
             "default".into(),
             10000,
@@ -2416,7 +2412,6 @@ pub(crate) mod tests {
         assert!(limiter.get_limiter(Io).get_rate_limit().is_infinite());
         limiter.get_limiter(Cpu).set_rate_limit(100.0);
         limiter.get_limiter(Io).set_rate_limit(200.0);
-        drop(group1);
         drop(default_group);
 
         let new_default = new_background_resource_group_ru(
