@@ -119,8 +119,7 @@ impl PartialOrd for JsonRef<'_> {
                     JsonType::I64 => Some(compare(self.get_i64(), right.get_i64())),
                     JsonType::U64 => Some(compare_i64_u64(self.get_i64(), right.get_u64())),
                     JsonType::Double => {
-                        compare_f64_i64(right.get_double(), self.get_i64())
-                            .map(Ordering::reverse)
+                        compare_f64_i64(right.get_double(), self.get_i64()).map(Ordering::reverse)
                     }
                     _ => unreachable!(),
                 },
@@ -130,8 +129,7 @@ impl PartialOrd for JsonRef<'_> {
                     }
                     JsonType::U64 => Some(compare(self.get_u64(), right.get_u64())),
                     JsonType::Double => {
-                        compare_f64_u64(right.get_double(), self.get_u64())
-                            .map(Ordering::reverse)
+                        compare_f64_u64(right.get_double(), self.get_u64()).map(Ordering::reverse)
                     }
                     _ => unreachable!(),
                 },
@@ -350,7 +348,10 @@ mod tests {
             vec![f64_json(i64::MIN as f64)],
             vec![i64_json(i64::MIN)],
             vec![i64_json(-1000000000000000128)],
-            vec![i64_json(-1000000000000000100), f64_json(-1.0000000000000001e18)],
+            vec![
+                i64_json(-1000000000000000100),
+                f64_json(-1.0000000000000001e18),
+            ],
             vec![i64_json(-(1 << 53) - 1)],
             vec![i64_json(-(1 << 53)), f64_json(-(1i64 << 53) as f64)],
             vec![i64_json(-1), f64_json(-1.0)],
@@ -362,7 +363,11 @@ mod tests {
             vec![i64_json(1), u64_json(1), f64_json(1.0)],
             vec![f64_json(1.0f64.next_up())],
             vec![f64_json(1.000000001)],
-            vec![i64_json(1 << 53), u64_json(1 << 53), f64_json((1u64 << 53) as f64)],
+            vec![
+                i64_json(1 << 53),
+                u64_json(1 << 53),
+                f64_json((1u64 << 53) as f64),
+            ],
             vec![i64_json((1 << 53) + 1), u64_json((1 << 53) + 1)],
             vec![
                 i64_json(1000000000000000100),
@@ -372,7 +377,10 @@ mod tests {
             vec![i64_json(1000000000000000128), u64_json(1000000000000000128)],
             vec![i64_json(i64::MAX), u64_json(i64::MAX as u64)],
             vec![u64_json(1 << 63)],
-            vec![u64_json(9223372036854776000), f64_json(9223372036854775808.0)],
+            vec![
+                u64_json(9223372036854776000),
+                f64_json(9223372036854775808.0),
+            ],
             vec![u64_json(u64::MAX)],
             vec![f64_json(18446744073709551616.0)],
             vec![f64_json(f64::MAX)],
@@ -389,13 +397,7 @@ mod tests {
                             left,
                             right
                         );
-                        assert_eq!(
-                            left == right,
-                            rank == other_rank,
-                            "{} vs {}",
-                            left,
-                            right
-                        );
+                        assert_eq!(left == right, rank == other_rank, "{} vs {}", left, right);
                     }
                 }
             }
@@ -419,7 +421,11 @@ mod tests {
             (r#"{"a": 2}"#, r#"{"a": 1, "b": 2}"#, Ordering::Less),
             (r#"{"a": 1}"#, r#"{"b": 1}"#, Ordering::Less),
             // Keys are stored sorted, so these two have the same bytes.
-            (r#"{"a": "b", "b": 1}"#, r#"{"b": 1, "a": "b"}"#, Ordering::Equal),
+            (
+                r#"{"a": "b", "b": 1}"#,
+                r#"{"b": 1, "a": "b"}"#,
+                Ordering::Equal,
+            ),
         ];
         for (left_str, right_str, expected) in cases {
             let left: Json = left_str.parse().unwrap();

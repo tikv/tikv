@@ -989,7 +989,10 @@ mod tests {
             (vec![Some(b"2".to_vec()).into()], Some(1)),
             (vec![Some(b"2.5".to_vec()).into()], Some(1)),
             // The DOUBLE range is checked with correctly rounded parsing.
-            (vec![Some(b"1.7976931348623158e308".to_vec()).into()], Some(1)),
+            (
+                vec![Some(b"1.7976931348623158e308".to_vec()).into()],
+                Some(1),
+            ),
             (
                 vec![Some(b"1.79769313486231581e308".to_vec()).into()],
                 Some(0),
