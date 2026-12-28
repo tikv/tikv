@@ -1,11 +1,13 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    cell::Cell,
     fmt,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    thread,
     time::Duration,
 };
 
@@ -41,7 +43,10 @@ use super::{
     RegionStat, Result, UnixSecs,
     meta_storage::{Delete, Get, MetaStorageClient, Put, Watch},
     metrics::*,
-    util::{Client, PdConnector, call_option_inner, check_resp_header, sync_request},
+    util::{
+        Client, PdConnector, REQUEST_RECONNECT_INTERVAL, call_option_inner, check_resp_header,
+        sync_request,
+    },
 };
 
 pub const CQ_COUNT: usize = 1;
@@ -458,12 +463,36 @@ impl PdClient for RpcClient {
         req.set_header(self.header());
         req.set_store(store);
 
-        let mut resp = sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, option| {
-            client.put_store_opt(&req, option)
-        })?;
-        check_resp_header(resp.get_header())?;
-
-        Ok(resp.replication_status.take())
+        // Transport errors and header errors share one retry budget.
+        let sent = Cell::new(0);
+        loop {
+            let retry = LEADER_CHANGE_RETRY.saturating_sub(sent.get());
+            let mut resp = sync_request(&self.pd_client, retry, |client, option| {
+                sent.set(sent.get() + 1);
+                client.put_store_opt(&req, option)
+            })?;
+            let header = resp.get_header();
+            match check_resp_header(header) {
+                Ok(()) => return Ok(resp.replication_status.take()),
+                Err(e) => {
+                    // PD reports failed etcd writes as UNKNOWN, and returns
+                    // NOT_BOOTSTRAPPED while its raft cluster isn't running,
+                    // e.g. right after a leader change.
+                    let may_be_transient = matches!(
+                        header.get_error().get_type(),
+                        pdpb::ErrorType::Unknown | pdpb::ErrorType::NotBootstrapped
+                    );
+                    if !may_be_transient || sent.get() > LEADER_CHANGE_RETRY {
+                        return Err(e);
+                    }
+                    warn!("put store failed, retry"; "err" => ?e);
+                }
+            }
+            thread::sleep(REQUEST_RECONNECT_INTERVAL);
+            if let Err(e) = self.reconnect() {
+                warn!("reconnect failed"; "err" => ?e);
+            }
+        }
     }
 
     fn get_store(&self, store_id: u64) -> Result<metapb::Store> {

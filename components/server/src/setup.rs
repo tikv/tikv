@@ -44,8 +44,8 @@ macro_rules! fatal {
         } else {
             eprintln!($lvl $(, $arg)*);
         }
-        slog_global::clear_global();
-        ::std::process::exit(1)
+        // Flushes the async logger, otherwise the line above can be lost.
+        ::tikv_util::logger::exit_process_gracefully(1)
     })
 }
 
