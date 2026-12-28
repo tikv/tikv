@@ -14,7 +14,7 @@ use tidb_query_datatype::{
     },
     expr::EvalContext,
 };
-use txn_types::{Key, Write, WriteType};
+use txn_types::Write;
 
 use super::*;
 
@@ -140,10 +140,35 @@ fn exports_full_snapshot_with_inline_and_indexed_metadata() -> Result<()> {
             assert_eq!(table.shards.len(), 1);
             let shard = &table.shards[0];
             assert_eq!(shard.expected_rows, 2);
-            let mut corrupt = shard.clone();
-            corrupt.write.set_sha256(vec![0; 32]);
-            assert!(corrupt.download(&storage).await.is_err());
-            shard.download(&storage).await?;
+            let range = &shard.range;
+            let downloaded = shard.download(&storage).await?;
+            // The raw interface sees the same short and long values without
+            // constructing a coprocessor executor. Split at the second key.
+            let raw = downloaded.scan_range(range.get_start(), range.get_end())?
+                .collect::<Result<Vec<_>>>()?;
+            assert_eq!(raw.len(), 2);
+            assert_eq!((&raw[0].key, &raw[0].value, raw[0].commit_ts), (&short_key, &short_value, Some(21)));
+            assert_eq!((&raw[1].key, &raw[1].value, raw[1].commit_ts), (&long_key, &long_value, Some(22)));
+            let left = downloaded.scan_range(range.get_start(), &long_key)?.collect::<Result<Vec<_>>>()?;
+            assert_eq!(left.len(), 1);
+            assert_eq!(left[0].key, short_key);
+            assert!(downloaded.scan_range(&long_key, &long_key)?.next().is_none());
+            assert!(downloaded.scan_range(&[], range.get_end()).is_err());
+            let right = downloaded
+                .scan_range(&long_key, range.get_end())?
+                .collect::<Result<Vec<_>>>()?;
+            assert_eq!(right.len(), 1);
+            assert_eq!(right[0].value, long_value);
+            // The write contains a start TS, so a missing default CF must fail.
+            let mut incomplete = shard.clone();
+            incomplete.default = None;
+            let incomplete = incomplete.download(&storage).await?;
+            let mut missing = incomplete.scan_range(&long_key, range.get_end())?;
+            let err = missing.next().unwrap().err().unwrap();
+            assert!(err.to_string().contains("missing default SST"));
+            let mut bad_digest = shard.clone();
+            bad_digest.write.set_sha256(vec![0; 32]);
+            assert!(bad_digest.download(&storage).await.is_err());
         }
         Ok(())
     })
@@ -185,7 +210,7 @@ fn snapshot_with_rows(dir: &Path, rows: &[(i64, u64)]) -> Result<BackupMeta> {
 }
 
 #[test]
-fn rejects_missing_files_unknown_metadata() -> Result<()> {
+fn rejects_missing_files_unknown_metadata_and_duplicate_versions() -> Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -198,6 +223,22 @@ fn rejects_missing_files_unknown_metadata() -> Result<()> {
                 fs::write(dir.join("backupmeta"), meta.write_to_bytes().unwrap())
             };
             save(&meta)?;
+            let snapshot = Snapshot::load(&storage).await?;
+            let shard = &snapshot.tables[0].shards[0];
+            let downloaded = shard.download(&storage).await?;
+            let bounds = shard.range();
+            assert!(
+                downloaded
+                    .scan_range(bounds.get_start(), bounds.get_end())?
+                    .collect::<Result<Vec<_>>>()
+                    .is_err()
+            );
+
+            let mut undersized = shard.write.clone();
+            undersized.set_size(1);
+            let error = download_sst(&storage, &undersized).await.err().unwrap();
+            assert!(format!("{error:#}").contains("downloaded size 2, expected 1"));
+
             meta.mut_schemas()[0].set_crc64xor(42);
             save(&meta)?;
             let err = Snapshot::load(&storage).await.err().unwrap();

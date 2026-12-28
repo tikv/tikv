@@ -11,9 +11,11 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail, ensure};
-use engine_rocks::{RocksInMemoryFile, RocksSstReader};
-use engine_traits::{CF_DEFAULT, CF_WRITE, SstReader};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use engine_rocks::{RocksInMemoryFile, RocksSstIterator, RocksSstReader};
+use engine_traits::{
+    CF_DEFAULT, CF_WRITE, IterOptions, Iterator as EngineIterator, RefIterable, SstReader,
+};
 use external_storage::{ExternalStorage, read_external_storage_into_file};
 use futures::{io::AsyncReadExt, try_join};
 use kvproto::{
@@ -23,11 +25,14 @@ use kvproto::{
 use openssl::sha::sha256;
 use protobuf::Message;
 use serde_json::Value;
+/// Raw TiDB record key, encoded row value and commit timestamp.
+pub use tidb_query_common::storage::OwnedKvPairEntry as RawKv;
 use tidb_query_common::util::convert_to_prefix_next;
 use tidb_query_datatype::codec::table::{
     PREFIX_LEN, TABLE_PREFIX, decode_table_id, encode_row_key,
 };
-use tikv_util::time::Limiter;
+use tikv_util::{codec::number::NumberEncoder, time::Limiter};
+use txn_types::{Key, TimeStamp, WriteRef, WriteType};
 
 // kvproto/pkg/brpb/backup_schema_version.go at the pinned kvproto revision.
 const MAX_BACKUP_SCHEMA_VERSION: u32 = 2;
@@ -62,8 +67,8 @@ pub struct Table {
 #[derive(Clone, Debug)]
 pub struct Shard {
     range: KeyRange,
-    pub keyspace_prefix: Vec<u8>,
-    pub end_version: u64,
+    keyspace_prefix: Vec<u8>,
+    end_version: u64,
     /// Number of rows in the complete range according to BR.
     pub expected_rows: u64,
     write: File,
@@ -528,14 +533,14 @@ async fn download_sst(storage: &dyn ExternalStorage, file: &File) -> Result<Veri
     }
 }
 
-pub struct VerifiedSst {
-    pub reader: RocksSstReader,
+struct VerifiedSst {
+    reader: RocksSstReader,
 }
 
 /// Verified in-memory SSTs. Multiple subranges can use the same download.
 pub struct DownloadedShard<'a> {
-    pub write: VerifiedSst,
-    pub default: Option<VerifiedSst>,
+    write: VerifiedSst,
+    default: Option<VerifiedSst>,
     shard: Cow<'a, Shard>,
 }
 
@@ -544,6 +549,176 @@ impl DownloadedShard<'_> {
     pub fn shard(&self) -> &Shard {
         &self.shard
     }
+
+    /// Stream visible records in [start, end) in key order, including commit
+    /// TS. Bounds must be within this shard. Consume through EOF to verify
+    /// the full-shard count. Discard partial results on any error.
+    pub fn scan_range(
+        &self,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<impl Iterator<Item = Result<RawKv>> + '_> {
+        let range = self.shard.range();
+        ensure!(
+            range.get_start() <= start && start <= end && end <= range.get_end(),
+            "raw scan outside BR shard or inverted bounds"
+        );
+        let full = start == range.get_start() && end == range.get_end();
+        let mut cursor = self.storage()?;
+        cursor.seek(start, end, false, true)?;
+        let mut count = 0;
+        let mut done = false;
+        Ok(std::iter::from_fn(move || {
+            if done {
+                return None;
+            }
+            let next = cursor.next_record();
+            done = !matches!(next, Ok(Some(_)));
+            match next {
+                Ok(Some(entry)) => {
+                    count += 1;
+                    Some(Ok(entry))
+                }
+                Err(err) => Some(Err(err)),
+                Ok(None) if full && count != self.shard.expected_rows => Some(Err(anyhow!(
+                    "BR has {} rows, scanned {count}",
+                    self.shard.expected_rows
+                ))),
+                Ok(None) => None,
+            }
+        }))
+    }
+
+    pub(crate) fn storage(&self) -> Result<RawCursor<'_>> {
+        Ok(RawCursor {
+            write: self.write.reader.iter(IterOptions::default())?,
+            default: self
+                .default
+                .as_ref()
+                .map(|sst| sst.reader.iter(IterOptions::default()))
+                .transpose()?,
+            keyspace_prefix: &self.shard.keyspace_prefix,
+            end_version: self.shard.end_version.into(),
+            write_ready: false,
+            default_ready: false,
+            is_key_only: false,
+            load_commit_ts: false,
+            upper_bound: Vec::new(),
+            default_key: Vec::new(),
+            previous_key: Vec::new(),
+        })
+    }
 }
+
+/// Forward-only cursor shared by raw scans and the SQL storage adapter.
+pub(crate) struct RawCursor<'a> {
+    write: RocksSstIterator<'a>,
+    default: Option<RocksSstIterator<'a>>,
+    keyspace_prefix: &'a [u8],
+    end_version: TimeStamp,
+    write_ready: bool,
+    default_ready: bool,
+    is_key_only: bool,
+    load_commit_ts: bool,
+    upper_bound: Vec<u8>,
+    default_key: Vec<u8>,
+    previous_key: Vec<u8>,
+}
+
+impl RawCursor<'_> {
+    fn encode_bound(&self, key: &[u8]) -> Vec<u8> {
+        let user_key = [self.keyspace_prefix, key].concat();
+        keys::data_key(Key::from_raw(&user_key).as_encoded())
+    }
+
+    pub(crate) fn seek(
+        &mut self,
+        lower_inclusive: &[u8],
+        upper_exclusive: &[u8],
+        is_key_only: bool,
+        load_commit_ts: bool,
+    ) -> Result<()> {
+        self.previous_key.clear();
+        let lower = self.encode_bound(lower_inclusive);
+        self.upper_bound = self.encode_bound(upper_exclusive);
+        self.is_key_only = is_key_only;
+        self.load_commit_ts = load_commit_ts;
+        self.write_ready = self.write.seek(&lower)?;
+        self.default_ready = match &mut self.default {
+            Some(default) if !is_key_only => default.seek(&lower)?,
+            _ => false,
+        };
+        Ok(())
+    }
+
+    pub(crate) fn has_next(&self) -> bool {
+        self.write_ready && self.write.key() < self.upper_bound.as_slice()
+    }
+
+    pub(crate) fn next_record(&mut self) -> Result<Option<RawKv>> {
+        if !self.has_next() {
+            return Ok(None);
+        }
+
+        let sst_key = self.write.key();
+        let mvcc_key = sst_key
+            .strip_prefix(keys::DATA_PREFIX_KEY)
+            .context("BR SST key lacks the TiKV data prefix")?;
+        let (encoded, commit_ts) = Key::split_on_ts_for(mvcc_key)?;
+        ensure!(
+            encoded != self.previous_key,
+            "multiple MVCC versions in a full snapshot"
+        );
+        self.previous_key.clear();
+        self.previous_key.extend_from_slice(encoded);
+        let write = WriteRef::parse(self.write.value())?;
+        // Full scan backups write exactly the latest visible Put per user key.
+        ensure!(
+            write.write_type == WriteType::Put && commit_ts <= self.end_version,
+            "BR full snapshot SST contains an unexpected MVCC write"
+        );
+
+        let mut key = Key::from_encoded_slice(encoded).into_raw()?;
+        ensure!(
+            key.starts_with(self.keyspace_prefix),
+            "BR SST key belongs to a different keyspace"
+        );
+        key.drain(..self.keyspace_prefix.len());
+
+        let value = if self.is_key_only {
+            Vec::new()
+        } else if let Some(value) = write.short_value {
+            value.to_vec()
+        } else {
+            let default = self
+                .default
+                .as_mut()
+                .context("BR SST write requires a missing default SST")?;
+            self.default_key.clear();
+            self.default_key.extend_from_slice(keys::DATA_PREFIX_KEY);
+            self.default_key.extend_from_slice(encoded);
+            self.default_key
+                .encode_u64_desc(write.start_ts.into_inner())?;
+            if !self.default_ready || default.key() != self.default_key.as_slice() {
+                self.default_ready = default.seek(&self.default_key)?;
+            }
+            ensure!(
+                self.default_ready && default.key() == self.default_key.as_slice(),
+                "BR SST write has no matching default value at start TS {}",
+                write.start_ts
+            );
+            let value = default.value().to_vec();
+            self.default_ready = default.next()?;
+            value
+        };
+        self.write_ready = self.write.next()?;
+        Ok(Some(RawKv {
+            key,
+            value,
+            commit_ts: self.load_commit_ts.then(|| commit_ts.into_inner()),
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests;
