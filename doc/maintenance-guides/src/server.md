@@ -124,6 +124,10 @@ High-risk service contracts:
 
 ### Status and diagnostics
 
+- `debug.rs` marks bounded Titan default CF compactions for manual raw-size
+  backfill. Only the bottommost rewrite can issue extra reads within the
+  original bounds. GC worker compactions must not carry the marker.
+
 - `status_server/mod.rs` exposes HTTP endpoints for config, metrics, profiles,
   resource-manager state, pause/resume, and debugging.
 - CPU profiles keep pprof's sampling and protobuf output, while SVG flamegraphs

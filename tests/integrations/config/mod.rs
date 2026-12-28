@@ -451,6 +451,7 @@ fn test_serde_custom_tikv_config() {
                 hard_pending_compaction_bytes_limit: Some(ReadableSize::gb(12)),
                 force_consistency_checks: true,
                 titan: TitanCfConfig {
+                    enable_blob_raw_size: false,
                     min_blob_size: None, // default value
                     blob_file_compression: CompressionType::Zstd,
                     zstd_dict_size: ReadableSize::kb(0),
@@ -526,6 +527,7 @@ fn test_serde_custom_tikv_config() {
                 hard_pending_compaction_bytes_limit: Some(ReadableSize::gb(12)),
                 force_consistency_checks: true,
                 titan: TitanCfConfig {
+                    enable_blob_raw_size: false,
                     min_blob_size: None, // default value
                     blob_file_compression: CompressionType::Zstd,
                     zstd_dict_size: ReadableSize::kb(0),
@@ -601,6 +603,7 @@ fn test_serde_custom_tikv_config() {
                 hard_pending_compaction_bytes_limit: Some(ReadableSize::gb(12)),
                 force_consistency_checks: true,
                 titan: TitanCfConfig {
+                    enable_blob_raw_size: false,
                     min_blob_size: None, // default value
                     blob_file_compression: CompressionType::Zstd,
                     zstd_dict_size: ReadableSize::kb(0),
