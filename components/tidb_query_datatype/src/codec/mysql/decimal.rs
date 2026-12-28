@@ -761,7 +761,9 @@ fn do_div_mod_impl(
         }
         let mut l_stop;
         if int_word_to <= 0 {
-            if (-int_word_to) as u8 >= WORD_BUF_LEN {
+            // If it equals `WORD_BUF_LEN`, no words are left and the remainder is exactly
+            // zero, which isn't a truncation.
+            if (-int_word_to) as u8 > WORD_BUF_LEN {
                 return Some(Res::Truncated(Decimal::zero()));
             }
             l_stop = (l_idx as i8 + int_word_to + frac_word_to as i8) as u8;
@@ -3663,6 +3665,22 @@ mod tests {
                 "99999999999999999999999999999999999999999999999999999999999999999",
                 "0.000000000000000000000000000001",
                 Res::Ok("0.000000000000000000000000000000"),
+            ),
+            // The division uses up all the words, so the remainder is exactly zero. It
+            // must not be reported as truncated.
+            (
+                "100000000000000000",
+                ".0000000000000000000000000000000000000000000000000000000000000000000000001",
+                Res::Ok(
+                    "0.0000000000000000000000000000000000000000000000000000000000000000000000000",
+                ),
+            ),
+            (
+                "-980393857701538292519930791.974",
+                ".000000000000000000000000000000000000000000000000000000000000000000000000000090000",
+                Res::Ok(
+                    "0.000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+                ),
             ),
         ];
         for (lhs_str, rhs_str, rem_exp) in rem_cases {
