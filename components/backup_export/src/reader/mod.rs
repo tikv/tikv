@@ -4,11 +4,18 @@
 //! Load the snapshot once, schedule its shards independently, and consume
 //! each downloaded shard with backpressure from the caller.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap, HashSet},
+    io::ErrorKind,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail, ensure};
-use engine_traits::{CF_DEFAULT, CF_WRITE};
-use external_storage::ExternalStorage;
+use engine_rocks::{RocksInMemoryFile, RocksSstReader};
+use engine_traits::{CF_DEFAULT, CF_WRITE, SstReader};
+use external_storage::{ExternalStorage, read_external_storage_into_file};
+use futures::{io::AsyncReadExt, try_join};
 use kvproto::{
     brpb::{BackupMeta, BackupMode, File, MetaFile, Schema},
     coprocessor::KeyRange,
@@ -20,6 +27,7 @@ use tidb_query_common::util::convert_to_prefix_next;
 use tidb_query_datatype::codec::table::{
     PREFIX_LEN, TABLE_PREFIX, decode_table_id, encode_row_key,
 };
+use tikv_util::time::Limiter;
 
 // kvproto/pkg/brpb/backup_schema_version.go at the pinned kvproto revision.
 const MAX_BACKUP_SCHEMA_VERSION: u32 = 2;
@@ -424,6 +432,117 @@ impl Shard {
             .get_size()
             .checked_add(self.default.as_ref().map_or(0, File::get_size))
             .context("SST range byte count overflow")
+    }
+
+    /// Download and verify the SST pair. Drop the handle to release its memory.
+    pub async fn download(&self, storage: &dyn ExternalStorage) -> Result<DownloadedShard<'_>> {
+        let (write, default) = try_join!(download_sst(storage, &self.write), async {
+            match &self.default {
+                Some(file) => download_sst(storage, file).await.map(Some),
+                None => Ok(None),
+            }
+        },)?;
+        // Full scan SSTs have one write per row, including long values
+        // that BR accounts for in the default CF. Check the actual footers
+        // independently of the metadata bounds used by the scanner.
+        let (writes, _) = write.reader.kv_count_and_size();
+        ensure!(
+            writes == self.expected_rows,
+            "{} has {writes} physical writes, expected {}",
+            self.write.get_name(),
+            self.expected_rows
+        );
+        if let (Some(sst), Some(file)) = (&default, &self.default) {
+            let (values, _) = sst.reader.kv_count_and_size();
+            ensure!(
+                values == file.get_total_kvs(),
+                "{} has {values} physical values, expected {}",
+                file.get_name(),
+                file.get_total_kvs()
+            );
+        }
+        Ok(DownloadedShard {
+            write,
+            default,
+            shard: Cow::Borrowed(self),
+        })
+    }
+}
+
+async fn download_sst(storage: &dyn ExternalStorage, file: &File) -> Result<VerifiedSst> {
+    let name = file.get_name();
+    // Bound how long a stalled object holds one of the range slots. The shared
+    // reader uses a 2 MiB buffer and turns this floor into a per-read timeout.
+    const MIN_SST_READ_SPEED: usize = 64 * 1024;
+    const MAX_RETRIES: usize = 2;
+    let sha = file.get_sha256();
+    let limiter = Limiter::new(f64::INFINITY);
+    let mut retries = 0;
+    loop {
+        // Each attempt owns its own memory environment so dropping a partial
+        // download releases it before a new stream is opened.
+        let mut output = RocksInMemoryFile::new("backup.sst")?;
+        let result = read_external_storage_into_file(
+            // The shared reader validates length at EOF. Stop a larger
+            // replacement object from consuming memory beyond its reservation,
+            // while retaining one extra byte to trigger the length mismatch.
+            storage.read(name).take(file.get_size().saturating_add(1)),
+            &mut output,
+            &limiter,
+            file.get_size(),
+            (!sha.is_empty()).then(|| sha.to_vec()),
+            MIN_SST_READ_SPEED,
+            None,
+            None,
+        )
+        .await;
+        if let Err(err) = result {
+            if retries == MAX_RETRIES
+                || !matches!(
+                    err.kind(),
+                    ErrorKind::TimedOut
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::BrokenPipe
+                        | ErrorKind::UnexpectedEof
+                )
+            {
+                return Err(err).with_context(|| format!("download BR SST {name} into memory"));
+            }
+            drop(output);
+            retries += 1;
+            log::warn!("Retry BR SST {name} ({retries}/{MAX_RETRIES}): {err}");
+            tokio::time::sleep(Duration::from_millis(250 * retries as u64)).await;
+            continue;
+        }
+        let file = output.finish()?;
+        let reader = file
+            .open_reader()
+            .with_context(|| format!("open BR SST {name} (an unencrypted backup is required)"))?;
+        if sha.is_empty() {
+            reader
+                .verify_checksum()
+                .with_context(|| format!("verify SST blocks in {name}"))?;
+        }
+        return Ok(VerifiedSst { reader });
+    }
+}
+
+pub struct VerifiedSst {
+    pub reader: RocksSstReader,
+}
+
+/// Verified in-memory SSTs. Multiple subranges can use the same download.
+pub struct DownloadedShard<'a> {
+    pub write: VerifiedSst,
+    pub default: Option<VerifiedSst>,
+    shard: Cow<'a, Shard>,
+}
+
+impl DownloadedShard<'_> {
+    /// Source range and metadata for these SSTs.
+    pub fn shard(&self) -> &Shard {
+        &self.shard
     }
 }
 #[cfg(test)]

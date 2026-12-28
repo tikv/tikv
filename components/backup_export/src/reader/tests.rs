@@ -140,6 +140,10 @@ fn exports_full_snapshot_with_inline_and_indexed_metadata() -> Result<()> {
             assert_eq!(table.shards.len(), 1);
             let shard = &table.shards[0];
             assert_eq!(shard.expected_rows, 2);
+            let mut corrupt = shard.clone();
+            corrupt.write.set_sha256(vec![0; 32]);
+            assert!(corrupt.download(&storage).await.is_err());
+            shard.download(&storage).await?;
         }
         Ok(())
     })
