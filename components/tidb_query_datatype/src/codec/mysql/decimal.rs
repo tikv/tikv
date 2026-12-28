@@ -624,7 +624,11 @@ fn do_div_mod_impl(
         int_cnt_to /= i32::from(DIGITS_PER_WORD);
         0
     } else {
-        word_cnt!(int_cnt_to)
+        // Use the real word count instead of `word_cnt!`, which returns an overflow
+        // marker for more than `WORD_BUF_LEN` words. The quotient is not stored when
+        // calculating the remainder, so it can be longer than that, and the main loop
+        // must go through all of its words.
+        (int_cnt_to as u32).div_ceil(u32::from(DIGITS_PER_WORD)) as u8
     };
 
     let mut frac_word_to;
@@ -3577,7 +3581,7 @@ mod tests {
                 Some(
                     "312723662343590746587750435944686855597018456899102054479447138416084646758822",
                 ),
-                Some("0.000000000000000000000000000000000003564345362392880000000000"),
+                Some("0.000000000000000000000000000000000000000000010939552551501580"),
             ),
             (
                 0,
@@ -3631,7 +3635,36 @@ mod tests {
             assert_eq!(res, div_exp.map(|s| s.to_owned()))
         }
 
-        let rem_cases = vec![("0", "0.5", Res::Ok("0.0"))];
+        let rem_cases = vec![
+            ("0", "0.5", Res::Ok("0.0")),
+            // The integer part of the quotient has more than 90 digits, so it
+            // takes more words than a decimal can hold.
+            (
+                "10000000000000000000000000000000000000000000000000000000000000000",
+                "0.000000000000000000000000000123",
+                Res::Ok("0.000000000000000000000000000037"),
+            ),
+            (
+                "-10000000000000000000000000000000000000000000000000000000000000000",
+                "0.000000000000000000000000000123",
+                Res::Ok("-0.000000000000000000000000000037"),
+            ),
+            (
+                "10000000000000000000000000000000000000000000000000000000000000000",
+                "-0.000000000000000000000000000123",
+                Res::Ok("0.000000000000000000000000000037"),
+            ),
+            (
+                "99999999999999999999999999999999999999999999999999999999999999999",
+                "0.000000000000000000000000000007",
+                Res::Ok("0.000000000000000000000000000004"),
+            ),
+            (
+                "99999999999999999999999999999999999999999999999999999999999999999",
+                "0.000000000000000000000000000001",
+                Res::Ok("0.000000000000000000000000000000"),
+            ),
+        ];
         for (lhs_str, rhs_str, rem_exp) in rem_cases {
             let lhs: Decimal = lhs_str.parse().unwrap();
             let rhs: Decimal = rhs_str.parse().unwrap();
