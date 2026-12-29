@@ -24,6 +24,7 @@ pub const ERR_DATA_TOO_LONG: i32 = 1406;
 pub const ERR_DATETIME_FUNCTION_OVERFLOW: i32 = 1441;
 pub const ERR_INCORRECT_PARAMETERS: i32 = 1583;
 pub const ERR_DATA_OUT_OF_RANGE: i32 = 1690;
+pub const ERR_INVALID_JSON_PATH: i32 = 3143;
 pub const ERR_CANNOT_CONVERT_STRING: i32 = 3854;
 
 #[derive(Debug, Error)]

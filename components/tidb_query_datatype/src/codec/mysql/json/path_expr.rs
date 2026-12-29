@@ -33,13 +33,13 @@ use nom::{
         complete,
         complete::{char, none_of, satisfy, space0, space1},
     },
-    combinator::{map, map_opt},
+    combinator::{map, map_opt, not},
     multi::{many0, many1},
-    sequence::{delimited, pair, tuple},
+    sequence::{delimited, tuple},
 };
 
 use super::json_unquote::unquote_string;
-use crate::codec::Result;
+use crate::codec::{Error, Result, error::ERR_INVALID_JSON_PATH};
 
 fn lift_error_to_failure<E>(err: nom::Err<E>) -> nom::Err<E> {
     if let nom::Err::Error(err) = err {
@@ -193,7 +193,10 @@ fn path_leg_key(input: &str) -> IResult<&str, PathLeg> {
 }
 
 fn path_leg_double_asterisk(input: &str) -> IResult<&str, PathLeg> {
-    map(pair(char('*'), char('*')), |_| PathLeg::DoubleAsterisk)(input)
+    let (input, _) = tag("**")(input)?;
+    // A third consecutive '*' cannot start another recursive wildcard.
+    not(char('*'))(input).map_err(lift_error_to_failure)?;
+    Ok((input, PathLeg::DoubleAsterisk))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -263,15 +266,17 @@ impl PathExpression {
     }
 }
 
+fn json_path_error_message(position: usize) -> String {
+    format!(
+        "Invalid JSON path expression. The error is around character position {}.",
+        position
+    )
+}
+
 /// `box_json_path_err` creates an error from the slice position
 /// The position is added with 1, to count from 1 as start
 macro_rules! box_json_path_err {
-    ($e:expr) => {{
-        box_err!(
-            "Invalid JSON path expression. The error is around character position {}.",
-            ($e) + 1
-        )
-    }};
+    ($e:expr) => {{ box_err!(json_path_error_message(($e) + 1)) }};
 }
 
 /// Parses a JSON path expression. Returns a `PathExpression`
@@ -281,6 +286,16 @@ macro_rules! box_json_path_err {
 pub fn parse_json_path_expr(path_expr_input: &str) -> Result<PathExpression> {
     let (left_input, path_expr) = match path_expression(path_expr_input) {
         Ok(ret) => ret,
+        Err(nom::Err::Failure(err))
+            if err.code == nom::error::ErrorKind::Not && err.input.starts_with('*') =>
+        {
+            // TiDB reports the position of the second '*' in the matched '**'.
+            let position = path_expr_input.len() - err.input.len();
+            return Err(Error::Eval(
+                json_path_error_message(position),
+                ERR_INVALID_JSON_PATH,
+            ));
+        }
         Err(err) => {
             let input = match err {
                 nom::Err::Error(err) => err.input,
@@ -587,12 +602,37 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_json_path_expr_consecutive_asterisks() {
+        for (path, position) in [("$***.a", 3), ("$****.a", 3), ("$.a******.a", 5)] {
+            let err = parse_json_path_expr(path).unwrap_err();
+            assert_eq!(err.code(), ERR_INVALID_JSON_PATH, "path: {}", path);
+            assert!(
+                err.to_string()
+                    .ends_with(&format!("position {}.", position)),
+                "path: {}, error: {}",
+                path,
+                err
+            );
+        }
+
+        // Asterisks inside an array selection still produce the original syntax error.
+        assert!(matches!(
+            parse_json_path_expr("$[***]"),
+            Err(Error::Other(_))
+        ));
+    }
+
+    #[test]
     fn test_parse_json_path_expr_contains_any_asterisk() {
         let mut test_cases = vec![
             ("$.a[0]", false),
             ("$.a[*]", true),
             ("$.*[0]", true),
             ("$**.a[0]", true),
+            ("$** **.a", true),
+            // The member wildcard '.*' is followed by a separate '**' leg.
+            ("$.***.a", true),
+            ("$.\"***\"", false),
         ];
         for (i, (path_expr, expected)) in test_cases.drain(..).enumerate() {
             let r = parse_json_path_expr(path_expr);
