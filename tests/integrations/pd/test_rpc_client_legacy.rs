@@ -382,6 +382,77 @@ fn test_not_retry_sync() {
     test_not_retry(sync);
 }
 
+// Fails the first `failures` PutStore requests with `err_type` in the response
+// header, then falls through to the default handler.
+#[derive(Debug)]
+struct FailPutStore {
+    err_type: pdpb::ErrorType,
+    failures: usize,
+    count: AtomicUsize,
+}
+
+impl PdMocker for FailPutStore {
+    fn put_store(&self, _: &pdpb::PutStoreRequest) -> Option<Result<pdpb::PutStoreResponse>> {
+        if self.count.fetch_add(1, Ordering::SeqCst) >= self.failures {
+            return None;
+        }
+        let mut err = pdpb::Error::default();
+        err.set_type(self.err_type);
+        err.set_message("mock put store error".to_owned());
+        let mut resp = pdpb::PutStoreResponse::default();
+        resp.mut_header().set_error(err);
+        Some(Ok(resp))
+    }
+}
+
+// Returns the result of `put_store` and the number of requests PD received.
+fn put_store_with_failures(
+    err_type: pdpb::ErrorType,
+    failures: usize,
+) -> (pd_client::Result<()>, usize) {
+    let mocker = Arc::new(FailPutStore {
+        err_type,
+        failures,
+        count: AtomicUsize::new(0),
+    });
+    let server = MockServer::with_case(1, mocker.clone());
+    let client = new_client(server.bind_addrs(), None);
+    let res = client.put_store(metapb::Store::default()).map(|_| ());
+    (res, mocker.count.load(Ordering::SeqCst))
+}
+
+#[test]
+fn test_put_store_retry_header_error() {
+    for err_type in [pdpb::ErrorType::Unknown, pdpb::ErrorType::NotBootstrapped] {
+        let (res, count) = put_store_with_failures(err_type, 1);
+        res.unwrap();
+        assert_eq!(count, 2, "{:?}", err_type);
+    }
+}
+
+#[test]
+fn test_put_store_not_retry_header_error() {
+    for err_type in [
+        pdpb::ErrorType::StoreTombstone,
+        pdpb::ErrorType::AlreadyBootstrapped,
+        pdpb::ErrorType::IncompatibleVersion,
+        pdpb::ErrorType::InvalidValue,
+    ] {
+        let (res, count) = put_store_with_failures(err_type, usize::MAX);
+        res.unwrap_err();
+        assert_eq!(count, 1, "{:?}", err_type);
+    }
+}
+
+#[test]
+fn test_put_store_retry_header_error_exhausted() {
+    let (res, count) = put_store_with_failures(pdpb::ErrorType::Unknown, usize::MAX);
+    let err = res.unwrap_err();
+    assert!(err.to_string().contains("mock put store error"), "{}", err);
+    // The first request and 10 retries.
+    assert_eq!(count, 11);
+}
+
 #[test]
 fn test_incompatible_version() {
     let incompatible = Arc::new(Incompatible);
