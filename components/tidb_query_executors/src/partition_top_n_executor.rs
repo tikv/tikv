@@ -50,6 +50,9 @@ pub struct BatchPartitionTopNExecutor<Src: BatchExecutor> {
 
     n: usize,
 
+    /// Rows returned so far, compared against `paging_size`.
+    emitted_rows: usize,
+
     context: EvalContext,
     src: Src,
 }
@@ -86,6 +89,7 @@ impl<Src: BatchExecutor> BatchPartitionTopNExecutor<Src> {
             order_exprs_field_type: order_exprs_field_type.into_boxed_slice(),
             order_is_desc: order_is_desc.into_boxed_slice(),
             n,
+            emitted_rows: 0,
 
             context: EvalContext::default(),
             src,
@@ -124,6 +128,7 @@ impl<Src: BatchExecutor> BatchPartitionTopNExecutor<Src> {
             order_exprs_field_type: order_exprs_field_type.into_boxed_slice(),
             order_is_desc: order_is_desc.into_boxed_slice(),
             n,
+            emitted_rows: 0,
 
             context: EvalContext::new(config),
             src,
@@ -179,6 +184,7 @@ impl<Src: BatchExecutor> BatchPartitionTopNExecutor<Src> {
             order_exprs_field_type: order_exprs_field_type.into_boxed_slice(),
             order_is_desc: order_is_desc.into_boxed_slice(),
             n,
+            emitted_rows: 0,
             context: EvalContext::new(config),
             src,
             last_partition_key: None,
@@ -203,7 +209,7 @@ impl<Src: BatchExecutor> BatchPartitionTopNExecutor<Src> {
         let mut result = LazyBatchColumnVec::empty();
         let src_result = self.src.next_batch(BATCH_MAX_SIZE).await;
         self.context.warnings = src_result.warnings;
-        let src_is_drained = src_result.is_drained?;
+        let mut src_is_drained = src_result.is_drained?;
 
         let (mut physical_columns, logical_rows) =
             (src_result.physical_columns, src_result.logical_rows);
@@ -282,9 +288,20 @@ impl<Src: BatchExecutor> BatchPartitionTopNExecutor<Src> {
                 self.heap.add_row(row)?;
             }
         }
+        // The runner ends a page once it has `paging_size` rows, and the next
+        // page resumes after the rows already scanned. Return the rows still in
+        // the heap with this page, or they would be lost.
+        if let Some(paging_size) = self.context.cfg.paging_size {
+            if src_is_drained.is_remain()
+                && self.emitted_rows + result.rows_len() >= paging_size as usize
+            {
+                src_is_drained = BatchExecIsDrain::PagingDrain;
+            }
+        }
         if src_is_drained.stop() {
             self.heap.take_all_append_to(&mut result);
         }
+        self.emitted_rows += result.rows_len();
 
         Ok((result, src_is_drained))
     }
@@ -1127,6 +1144,98 @@ mod tests {
         assert_eq!(r.physical_columns.rows_len(), 1);
         assert!(r.is_drained.unwrap().stop());
         assert_eq!(r.physical_columns[0].decoded().to_int_vec(), &[Some(3)]);
+    }
+
+    // A batch of (partition key, order key) rows.
+    fn make_int_batch(rows: &[(i64, i64)], is_drained: BatchExecIsDrain) -> BatchExecuteResult {
+        BatchExecuteResult {
+            physical_columns: LazyBatchColumnVec::from(vec![
+                VectorValue::Int(rows.iter().map(|r| Some(r.0)).collect::<Vec<_>>().into()),
+                VectorValue::Int(rows.iter().map(|r| Some(r.1)).collect::<Vec<_>>().into()),
+            ]),
+            logical_rows: (0..rows.len()).collect(),
+            warnings: EvalWarnings::default(),
+            is_drained: Ok(is_drained),
+        }
+    }
+
+    // Top 2 per partition with a paging size of 4.
+    fn make_paging_exec(
+        batches: Vec<BatchExecuteResult>,
+    ) -> BatchPartitionTopNExecutor<MockExecutor> {
+        let mut config = EvalConfig::default();
+        config.paging_size = Some(4);
+        let src_exec = MockExecutor::new(
+            vec![FieldTypeTp::LongLong.into(), FieldTypeTp::LongLong.into()],
+            batches,
+        );
+        BatchPartitionTopNExecutor::new_for_test_with_config(
+            Arc::new(config),
+            src_exec,
+            vec![
+                RpnExpressionBuilder::new_for_test()
+                    .push_column_ref_for_test(1)
+                    .build_for_test(),
+            ],
+            vec![false],
+            vec![
+                RpnExpressionBuilder::new_for_test()
+                    .push_column_ref_for_test(0)
+                    .build_for_test(),
+            ],
+            2,
+        )
+    }
+
+    fn output_rows(r: &BatchExecuteResult) -> Vec<(i64, i64)> {
+        if r.logical_rows.is_empty() {
+            return vec![];
+        }
+        let keys = r.physical_columns[0].decoded().to_int_vec();
+        let values = r.physical_columns[1].decoded().to_int_vec();
+        r.logical_rows
+            .iter()
+            .map(|&i| (keys[i].unwrap(), values[i].unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn test_paging_flushes_heap_across_batches() {
+        use BatchExecIsDrain::{PagingDrain, Remain};
+
+        let mut exec = make_paging_exec(vec![
+            make_int_batch(&[(1, 3), (1, 1), (1, 2), (2, 1)], Remain),
+            make_int_batch(&[], Remain),
+            // Brings the total to exactly the paging size.
+            make_int_batch(&[(2, 2), (3, 1)], Remain),
+        ]);
+
+        let r = block_on(exec.next_batch(1));
+        assert_eq!(output_rows(&r), [(1, 1), (1, 2)]);
+        assert_eq!(r.is_drained.unwrap(), Remain);
+
+        let r = block_on(exec.next_batch(1));
+        assert!(output_rows(&r).is_empty());
+        assert_eq!(r.is_drained.unwrap(), Remain);
+
+        let r = block_on(exec.next_batch(1));
+        assert_eq!(output_rows(&r), [(2, 1), (2, 2), (3, 1)]);
+        assert_eq!(r.is_drained.unwrap(), PagingDrain);
+    }
+
+    #[test]
+    fn test_paging_flushes_heap_in_one_batch() {
+        let rows = [(1, 1), (1, 2), (2, 1), (2, 2), (3, 1), (3, 2)];
+        for (src_drained, expected) in [
+            (BatchExecIsDrain::Remain, BatchExecIsDrain::PagingDrain),
+            // A drained source stays drained, so no range is returned.
+            (BatchExecIsDrain::Drain, BatchExecIsDrain::Drain),
+        ] {
+            let mut exec = make_paging_exec(vec![make_int_batch(&rows, src_drained)]);
+            let r = block_on(exec.next_batch(1));
+            assert_eq!(output_rows(&r), rows);
+            assert_eq!(r.is_drained.unwrap(), expected);
+        }
     }
 
     #[test]
