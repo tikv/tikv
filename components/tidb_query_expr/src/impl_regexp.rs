@@ -400,13 +400,17 @@ pub fn regexp_replace<C: Collator>(
         for inst in replace_inst.as_ref() {
             match inst {
                 ReplaceInstruction::SubstitutionNum(num) => {
-                    let m = capture.get(*num).ok_or_else(|| {
-                        Error::regexp_error(format!(
+                    if let Some(m) = capture.get(*num) {
+                        res.extend_from_slice(m.as_str().as_bytes());
+                    } else if *num >= capture.len() {
+                        return Err(Error::regexp_error(format!(
                             "Substitution number is out of range: {}",
                             *num
                         ))
-                    })?;
-                    res.extend(m.as_str().as_bytes());
+                        .into());
+                    }
+                    // A valid group that did not participate in the match
+                    // contributes no bytes.
                 }
                 ReplaceInstruction::Literal(lit) => {
                     res.extend(lit);
@@ -1331,6 +1335,27 @@ mod tests {
                 false,
             ),
             // Test capture group
+            (
+                "b ab",
+                "(a)?(b)",
+                r"<\1:\2>",
+                None,
+                None,
+                None,
+                Some("<:b> <a:b>"),
+                false,
+            ),
+            (
+                "ab b",
+                "(a)?b",
+                r"[\1]",
+                Some(1),
+                Some(2),
+                None,
+                Some("ab []"),
+                false,
+            ),
+            ("b", "(a)?b", r"\2", None, None, None, None, true),
             (
                 r"seafood fool",
                 r"foo(.?)",
