@@ -141,7 +141,7 @@ struct Sampler {
     lease_cap_ns: u64,
     min_offsets: VecDeque<Offset>,
     last_sample: Option<Sample>,
-    // After the first comparison, an I/O error must preserve an active fence.
+    // Report an anomaly on the first comparison even if grants never opened.
     startup: bool,
 }
 
@@ -217,9 +217,9 @@ impl Sampler {
 
     fn on_read_error(&self) {
         PTP_READ_ERRORS.inc();
-        if self.startup {
-            self.clock.set_open(true);
-        }
+        // Keep an open window. After a fence, only a quorum round started
+        // after this error can grant a new lease while PTP is unavailable.
+        self.clock.set_open(true);
         fail::fail_point!("after_ptp_read_error");
     }
 
@@ -426,10 +426,12 @@ mod tests {
         assert_eq!(sampler.clock.grant_since(), Some(since));
         sampler.observe_ms(20_000, 20_025, 20_000);
         assert_eq!(sampler.clock.grant_since(), Some(since));
+        let old = monotonic_raw_now();
         sampler.observe_ms(20_001, 20_051, 20_001);
         assert!(sampler.clock.grant_since().is_none());
         sampler.on_read_error();
-        assert!(sampler.clock.grant_since().is_none());
+        assert!(sampler.clock.grant_since().unwrap() > since);
+        assert!(sampler.clock.check_proposal_time(old).is_none());
     }
 
     #[test]

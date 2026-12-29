@@ -343,9 +343,9 @@ pub struct Config {
     #[doc(hidden)]
     #[online_config(hidden)]
     pub ptp_lease_fence_threshold: ReadableDuration,
-    /// Delay between successful PTP samples.
-    #[doc(hidden)]
-    #[online_config(hidden)]
+
+    /// Time to wait after each successful PTP device read.
+    #[online_config(skip)]
     pub ptp_sample_interval: ReadableDuration,
 
     // The lease provided by a successfully proposed and applied entry.

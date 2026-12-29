@@ -46,8 +46,9 @@ second read joins the round before the sampler detects the freeze.
    returning the second result, the peer rechecks the round. It retries
    the second read if a fence invalidated the round or the round reached
    its lease deadline. The deadline matters because the sampler can drop
-   the round's baseline without changing `since`. While fenced, the peer
-   accepts foreground ReadIndex requests and skips rounds used only for renewal.
+   the round's baseline without changing `since`. While fenced, each leader
+   read that needs ReadIndex starts its own round. The peer skips rounds
+   used only for renewal.
 3. **Store recovery.** The sampler uses the sample that triggered the fence
    as its new baseline. At 150 ms, the next usable sample passes the clock
    checks and the sampler sets `since` to 150 ms. The 120 ms round remains
@@ -72,8 +73,11 @@ The sampler reads RAW before and after each PTP read. It discards a sample
 if `after - before` reaches `ptp-lease-fence-threshold` (default 50 ms).
 For each usable sample it records `offset = PTP - before`. A scheduling
 delay after the device captures the timestamp leaves this offset unchanged.
-After each successful read the sampler waits `ptp-sample-interval` (default
-1 ms) before reading again.
+
+The [Linux Hyper-V driver][hyperv] computes PTP time from the last host
+sample plus the elapsed time measured by the VM's reference counter. If
+the counter and RAW lose the same amount of time during a pause, the
+offset may stay unchanged until the driver receives a new host sample.
 
 The sampler subtracts the smallest retained offset from the current offset.
 A lease can start between samples, so the previous offset remains relevant
@@ -115,13 +119,14 @@ sampling and lease reads.
 
 ## Sampling Gaps
 
-- If opening or reading the device fails, the sampler retries the configured
-  path every 10 s until the first usable sample and every second thereafter.
-  An I/O error before the first comparison opens the window so a missing
-  device does not force all reads through ReadIndex. The sampler cannot
-  detect a pause before the first usable sample. A stable first comparison
-  leaves existing grants in place. Later I/O errors preserve the current
-  window, including an active fence.
+- An I/O error leaves an open window unchanged. If the window is closed at
+  startup or after a fence, the error opens a new one. Revoked leases stay
+  invalid. Each Region can resume lease reads once a write or ReadIndex
+  started in the new window gets quorum confirmation.
+- The sampler retries the configured path every 10 s until the first usable
+  sample and every second thereafter. A pause can go undetected while the
+  device is unavailable. When sampling resumes, the sampler compares the
+  next usable sample with the last one, if available.
 - The sampler logs one error per series of consecutive sampling intervals
   at or above the threshold. A long gap alone preserves the current window.
   If every read at startup is too slow, the window stays closed and leader
@@ -136,15 +141,12 @@ ReadIndex retries and snapshot refresh after a write replaces a fenced grant.
   including those that detect an anomaly. The first usable sample only
   establishes a baseline. If the counter stops increasing, check for
   device errors and slow reads even when lease admission is open.
-- `tikv_raftstore_ptp_read_errors_total` counts each failed attempt to open
-  or read the PTP device, including retries. A slow but successful read
-  does not increment it.
-- `tikv_raftstore_ptp_fence_total` counts each time a clock anomaly closes an
-  open window. The `reason` label matches the warning log. Repeated anomalies
-  while the window stays closed do not increment it.
+- `tikv_raftstore_ptp_read_errors_total` counts failed attempts to open
+  or read the PTP device, including retries.
+- `tikv_raftstore_ptp_fence_total` counts transitions from open to fenced.
+  The `reason` label matches the warning log.
 - `tikv_raftstore_ptp_lease_window_open` is 1 when Regions can acquire leases
-  and 0 when the window is closed. A startup I/O error can open the window
-  before the first successful comparison.
+  and 0 when the window is closed. It can be 1 during a device outage.
 - `tikv_raftstore_local_read_reject_total{reason="ptp_fence"}` counts reads
   that fail the LocalReader's PTP check before execution or before returning
   the result. A revoked grant takes precedence over `lease_expire` because
@@ -156,5 +158,6 @@ ReadIndex retries and snapshot refresh after a write replaces a fenced grant.
 [lease]: ../../../components/raftstore/src/store/util.rs
 [read]: ../../../components/raftstore/src/store/worker/read.rs
 [ptp]: ../../../components/raftstore/src/store/ptp.rs
+[hyperv]: https://github.com/torvalds/linux/blob/master/drivers/hv/hv_util.c#L288-L312
 [config]: ../../../components/raftstore/src/store/config.rs
 [test]: ../../../tests/failpoints/cases/test_local_read.rs

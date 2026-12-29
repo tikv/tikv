@@ -196,10 +196,19 @@ fn test_ptp_lease_quorum_fallback_and_recovery() {
         assert_eq!(check_read(&cluster, None, b"v"), fence);
     }
 
-    inject_read_error();
     cluster.must_put(b"k", b"new");
+    // The first read after the device error needs a fresh quorum. The next
+    // read can use the new lease even while the device is unavailable.
+    inject_read_error();
     assert!(check_read(&cluster, None, b"new"));
+    assert!(!check_read(&cluster, None, b"new"));
+
+    // The recovered clock jumps forward from the stalled value of zero.
+    let before = PTP_FENCE.offset_exceeded.get();
     fail::cfg(point, "return(0)").unwrap();
+    test_util::eventually(Duration::from_millis(10), timeout, || {
+        PTP_FENCE.offset_exceeded.get() == before + store_count as u64
+    });
     wait_for_local_read(&cluster, b"new");
 
     // A normal write must leave this batch's cached snapshot reusable.
