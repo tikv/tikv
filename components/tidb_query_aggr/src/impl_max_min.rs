@@ -101,7 +101,11 @@ impl<E: Extremum> super::AggrDefinitionParser for AggrFnDefinitionParserExtremum
                     false => Ok(Box::new(AggFnExtremumForInt::<E, false>::new())),
                     true => Ok(Box::new(AggFnExtremumForInt::<E, true>::new())),
                 },
-                EvalType::Enum => Ok(Box::new(AggFnExtremumForEnum::<E>::new())),
+                EvalType::Enum => match_template_collator! {
+                    C, match out_coll {
+                        Collation::C => Ok(Box::new(AggFnExtremumForEnum::<C, E>::new()))
+                    }
+                },
                 EvalType::Set => Ok(Box::new(AggFnExtremumForSet::<E>::new())),
                 EvalType::Bytes => match_template_collator! {
                     C, match out_coll {
@@ -204,17 +208,19 @@ where
 }
 
 #[derive(Debug, AggrFunction)]
-#[aggr_function(state = AggFnStateExtremumForEnum::<E>::new())]
-pub struct AggFnExtremumForEnum<E>
+#[aggr_function(state = AggFnStateExtremumForEnum::<C, E>::new())]
+pub struct AggFnExtremumForEnum<C, E>
 where
+    C: Collator,
     E: Extremum,
     VectorValue: VectorValueExt<Enum>,
 {
-    _phantom: std::marker::PhantomData<E>,
+    _phantom: std::marker::PhantomData<(C, E)>,
 }
 
-impl<E> AggFnExtremumForEnum<E>
+impl<C, E> AggFnExtremumForEnum<C, E>
 where
+    C: Collator,
     E: Extremum,
     VectorValue: VectorValueExt<Enum>,
 {
@@ -226,17 +232,19 @@ where
 }
 
 #[derive(Debug)]
-pub struct AggFnStateExtremumForEnum<E>
+pub struct AggFnStateExtremumForEnum<C, E>
 where
+    C: Collator,
     E: Extremum,
     VectorValue: VectorValueExt<Enum>,
 {
     extremum: Option<Enum>,
-    _phantom: std::marker::PhantomData<E>,
+    _phantom: std::marker::PhantomData<(C, E)>,
 }
 
-impl<E> AggFnStateExtremumForEnum<E>
+impl<C, E> AggFnStateExtremumForEnum<C, E>
 where
+    C: Collator,
     E: Extremum,
     VectorValue: VectorValueExt<Enum>,
 {
@@ -260,25 +268,23 @@ where
         _ctx: &mut EvalContext,
         value: Option<EnumRef<'_>>,
     ) -> Result<()> {
-        let extreme_ref = self.extremum.as_ref().map(|x| {
-            EnumRef::from_owned_value(unsafe {
-                #[allow(clippy::missing_transmute_annotations)]
-                std::mem::transmute(x)
-            })
-        });
-
-        if value.is_some()
-            && (self.extremum.is_none()
-                || extreme_ref.unwrap().as_str()?.cmp(value.unwrap().as_str()?) == E::ORD)
-        {
-            self.extremum = value.map(|x| x.into_owned_value());
+        let Some(value) = value else {
+            return Ok(());
+        };
+        let replace = match &self.extremum {
+            None => true,
+            Some(current) => C::sort_compare(current.name(), value.name(), false)? == E::ORD,
+        };
+        if replace {
+            self.extremum = Some(value.to_owned());
         }
         Ok(())
     }
 }
 
-impl<E> super::ConcreteAggrFunctionState for AggFnStateExtremumForEnum<E>
+impl<C, E> super::ConcreteAggrFunctionState for AggFnStateExtremumForEnum<C, E>
 where
+    C: Collator,
     E: Extremum,
     VectorValue: VectorValueExt<Enum>,
 {
@@ -561,7 +567,10 @@ mod tests {
 
     use tidb_query_datatype::{
         EvalType, FieldTypeAccessor, FieldTypeTp,
-        codec::batch::{LazyBatchColumn, LazyBatchColumnVec},
+        codec::{
+            batch::{LazyBatchColumn, LazyBatchColumnVec},
+            collation::collator::CollatorBinary,
+        },
     };
     use tikv_util::buffer_vec::BufferVec;
     use tipb_helper::ExprDefBuilder;
@@ -624,7 +633,7 @@ mod tests {
     #[test]
     fn test_max_enum() {
         let mut ctx = EvalContext::default();
-        let function = AggFnExtremumForEnum::<Max>::new();
+        let function = AggFnExtremumForEnum::<CollatorBinary, Max>::new();
         let mut state = function.create_state();
 
         let mut result = [VectorValue::with_capacity(0, EvalType::Enum)];
@@ -648,6 +657,32 @@ mod tests {
             result[0].to_enum_vec(),
             vec![Some(Enum::new("bbb".as_bytes().to_vec(), 1))]
         );
+    }
+
+    #[test]
+    fn test_enum_collation() {
+        fn check<E: Extremum>(collation: Collation, expected: Enum) {
+            let mut ctx = EvalContext::default();
+            let mut field: FieldType = FieldTypeTp::Enum.into();
+            field.as_mut_accessor().set_collation(collation);
+            let expr = ExprDefBuilder::aggr_func(E::TP, field.clone())
+                .push_child(ExprDefBuilder::column_ref(0, field.clone()))
+                .build();
+            let function = AggrFnDefinitionParserExtremum::<E>::new()
+                .parse(expr, &mut ctx, &[field], &mut vec![], &mut vec![])
+                .unwrap();
+            let mut state = function.create_state();
+            update!(state, &mut ctx, Some(EnumRef::new(b"B", &1))).unwrap();
+            update!(state, &mut ctx, Some(EnumRef::new(b"a", &2))).unwrap();
+            let mut result = [VectorValue::with_capacity(0, EvalType::Enum)];
+            state.push_result(&mut ctx, &mut result).unwrap();
+            assert_eq!(result[0].to_enum_vec(), &[Some(expected)]);
+        }
+
+        check::<Max>(Collation::Utf8Mb4GeneralCi, Enum::new(b"B".to_vec(), 1));
+        check::<Min>(Collation::Utf8Mb4GeneralCi, Enum::new(b"a".to_vec(), 2));
+        check::<Max>(Collation::Binary, Enum::new(b"a".to_vec(), 2));
+        check::<Min>(Collation::Binary, Enum::new(b"B".to_vec(), 1));
     }
 
     #[test]
