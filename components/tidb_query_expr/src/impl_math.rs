@@ -606,14 +606,16 @@ impl IntWithSign {
 
     fn format_to_base(self, to_base: IntWithSign) -> String {
         let IntWithSign(value, is_neg) = self;
-        let IntWithSign(to_base, should_ignore_sign) = to_base;
-        let mut real_val = value as i64;
-        // real_val > 0 is to avoid overflow issue when value is -int64_min.
-        if is_neg && !should_ignore_sign && real_val > 0 {
-            real_val = -real_val;
-        }
-        let mut ret = IntWithSign::format_radix(real_val as u64, to_base as u32);
-        if is_neg && should_ignore_sign {
+        let IntWithSign(to_base, signed_output) = to_base;
+        // Apply the input sign modulo 2^64 before interpreting the output sign.
+        let bits = if is_neg { value.wrapping_neg() } else { value };
+        let IntWithSign(magnitude, negative) = if signed_output {
+            Self::from_int(bits as Int)
+        } else {
+            Self(bits, false)
+        };
+        let mut ret = Self::format_radix(magnitude, to_base as u32);
+        if negative {
             ret.insert(0, '-');
         }
         ret
@@ -1618,6 +1620,13 @@ mod tests {
             ("+18aZ", 7, 36, "1"),
             ("  +18aZ", 7, 36, "1"),
             ("18446744073709551615", -10, 16, "7FFFFFFFFFFFFFFF"),
+            ("-9223372036854775808", 10, 16, "8000000000000000"),
+            ("-9223372036854775809", 10, 16, "7FFFFFFFFFFFFFFF"),
+            ("-FFFFFFFFFFFFFFFF", 16, 10, "1"),
+            ("-10000000000000000000", 10, -16, "7538DCFB76180000"),
+            ("10000000000000000000", 10, -16, "-7538DCFB76180000"),
+            ("-9223372036854775808", 10, -16, "-8000000000000000"),
+            ("-0", 10, -10, "0"),
             ("12F", -10, 16, "C"),
             ("  FF ", 16, 10, "255"),
             ("TIDB", 10, 8, "0"),
