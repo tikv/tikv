@@ -524,6 +524,7 @@ fn parse_json_path(path: Option<BytesRef>) -> Result<Option<PathExpression>> {
 mod tests {
     use std::str::FromStr;
 
+    use tidb_query_common::error::ErrorInner;
     use tipb::ScalarFuncSig;
 
     use super::*;
@@ -1004,6 +1005,24 @@ mod tests {
                 .unwrap();
             assert_eq!(output, expected, "{:?}", vargs);
         }
+    }
+
+    #[test]
+    fn test_json_contains_consecutive_asterisks() {
+        let err = RpnFnScalarEvaluator::new()
+            .push_param(Json::from_str(r#"{"a":1}"#).unwrap())
+            .push_param(Json::from_str("1").unwrap())
+            .push_param(b"$****.a".to_vec())
+            .evaluate::<i64>(ScalarFuncSig::JsonContainsSig)
+            .unwrap_err();
+        let ErrorInner::Evaluate(err) = *err.0 else {
+            panic!("expected an evaluation error");
+        };
+        assert_eq!(err.code(), 3143);
+        assert_eq!(
+            err.to_string(),
+            "Invalid JSON path expression. The error is around character position 3."
+        );
     }
 
     #[test]
