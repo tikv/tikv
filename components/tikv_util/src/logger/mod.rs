@@ -8,7 +8,7 @@ use std::{
     io::{self, BufWriter},
     path::{Path, PathBuf},
     sync::{
-        Mutex,
+        Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering},
         mpsc::channel,
     },
@@ -145,23 +145,44 @@ pub fn exit_process_gracefully(code: i32) -> ! {
     std::process::exit(code);
 }
 
+// Runs `flush` on its own thread and waits at most `timeout` for it.
+fn run_with_timeout(timeout: Duration, flush: impl FnOnce() + Send + 'static) {
+    let (done_tx, done_rx) = channel();
+    let _ = thread::Builder::new()
+        .name("async-log-flush".to_owned())
+        .spawn_wrapper(move || {
+            flush();
+            let _ = done_tx.send(());
+        });
+    let _ = done_rx.recv_timeout(timeout);
+}
+
+// Drops the async guard, waiting at most `timeout`. The mutex is locked on the
+// flush thread too, because `exit_process_gracefully` holds it while flushing.
+fn flush_async_logger_with_timeout(timeout: Duration) {
+    run_with_timeout(timeout, || {
+        let guard = ASYNC_LOGGER_GUARD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(guard);
+    });
+}
+
+/// Like `exit_process_gracefully`, but exits after `timeout` even if the logs
+/// haven't been flushed, e.g. because the log disk is stalled.
+pub fn exit_process_after_best_effort_flush(timeout: Duration, code: i32) -> ! {
+    flush_async_logger_with_timeout(timeout);
+    std::process::exit(code);
+}
+
 /// Best-effort flushes the async logger, but never waits forever.
 ///
 /// This is intended for crash paths such as fail-fast. It gives the async
 /// logger a brief window to drain outstanding messages, then panics so the
 /// normal panic hook can emit a fatal log before the process crashes.
 pub fn panic_after_best_effort_flush(timeout: Duration, message: &str) -> ! {
-    let guard = ASYNC_LOGGER_GUARD.lock().unwrap().take();
-    if let Some(guard) = guard {
-        let (done_tx, done_rx) = channel();
-        let _ = thread::Builder::new()
-            .name("async-log-flush".to_owned())
-            .spawn_wrapper(move || {
-                drop(guard);
-                let _ = done_tx.send(());
-            });
-        let _ = done_rx.recv_timeout(timeout);
-    }
+    flush_async_logger_with_timeout(timeout);
     panic!("{}", message);
 }
 
@@ -1140,5 +1161,35 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn test_run_with_timeout_blocked_drain() {
+        struct BlockedDrain(Mutex<std::sync::mpsc::Receiver<()>>);
+        impl Drain for BlockedDrain {
+            type Ok = ();
+            type Err = slog::Never;
+            fn log(&self, _: &Record<'_>, _: &OwnedKVList) -> Result<(), slog::Never> {
+                // Blocks until the sender is dropped.
+                let _ = self.0.lock().unwrap().recv();
+                Ok(())
+            }
+        }
+
+        let (release, blocked) = channel();
+        let (drain, guard) = Async::new(BlockedDrain(Mutex::new(blocked))).build_with_guard();
+        let logger = slog::Logger::root(drain.fuse(), slog_o!());
+        slog_info!(logger, "stuck");
+
+        let (flushed_tx, flushed_rx) = channel();
+        run_with_timeout(Duration::from_millis(100), move || {
+            drop(guard);
+            flushed_tx.send(()).unwrap();
+        });
+        // Returned while the flush is still blocked.
+        flushed_rx.try_recv().unwrap_err();
+
+        drop(release);
+        flushed_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     }
 }
