@@ -337,6 +337,46 @@ mod tests {
         }
     }
 
+    /// Parsing a DOUBLE must be correctly rounded, as it is in TiDB
+    /// (`strconv.ParseFloat`) and in MySQL since 9.5.0. The result is compared
+    /// by bits because `Json`'s own equality goes through the comparator.
+    #[test]
+    fn test_from_str_parses_double_exactly() {
+        let cases = [
+            ("0.9999999999999999", 0.9999999999999999_f64),
+            ("1.0000000000000001e18", 1.0000000000000001e18_f64),
+            ("83e60", 8.3e61_f64),
+            // DBL_MAX and its negative, the smallest and the largest
+            // subnormal number.
+            ("1.7976931348623158e308", f64::MAX),
+            ("2.4703282292062328e-324", f64::from_bits(1)),
+            (
+                "2.2250738585072011e-308",
+                f64::from_bits(f64::MIN_POSITIVE.to_bits() - 1),
+            ),
+            ("-1.7976931348623158e308", f64::MIN),
+        ];
+        for (json_str, expected) in cases {
+            let json: Json = json_str.parse().unwrap();
+            assert_eq!(json.get_type(), JsonType::Double, "{}", json_str);
+            assert_eq!(
+                json.as_ref().get_double().to_bits(),
+                expected.to_bits(),
+                "{}",
+                json_str
+            );
+        }
+
+        // Values beyond the DOUBLE range are still rejected.
+        for json_str in [
+            "1.79769313486231581e308",
+            "-1.79769313486231581e308",
+            "1e309",
+        ] {
+            assert!(Json::from_str(json_str).is_err(), "{}", json_str);
+        }
+    }
+
     #[test]
     fn test_to_str() {
         let legal_cases = vec![
