@@ -191,6 +191,13 @@ High-risk contracts:
   engine.
 - Snapshot lifecycle must not leak:
   generation, transport, application, and cleanup are all coupled.
+- A snapshot implicitly rolls back a pending merge, but `pending_merge_state` is
+  only cleared after the snapshot is persisted. Between the in-memory
+  `PeerStorage::apply_snapshot`, which already advanced `truncated_index` to the
+  snapshot index, and that persistence, `on_check_merge` must not run
+  `schedule_merge`: it would read merge entries from the compacted range and
+  panic. The merge check tick stays registered and resumes once the snapshot is
+  persisted and applied.
 - Local reads must only bypass raft when lease and read-progress guarantees are
   valid.
 - Resolved-ts `RegionReadProgress` has split ownership: region metadata paths
