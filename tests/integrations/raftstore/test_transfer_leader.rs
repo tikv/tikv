@@ -115,6 +115,56 @@ fn test_server_pd_transfer_leader() {
     }
 }
 
+// When the targets in `peers` are equally caught up, the leader goes to the
+// one PD named in `peer`.
+#[test_case(test_raftstore::new_server_cluster)]
+#[test_case(test_raftstore_v2::new_server_cluster)]
+fn test_server_pd_transfer_leader_multi_target_prefers_peer() {
+    let mut cluster = new_cluster(0, 3);
+    let pd_client = Arc::clone(&cluster.pd_client);
+    pd_client.disable_default_operator();
+
+    cluster.run();
+    cluster.must_transfer_leader(1, new_peer(1, 1));
+
+    // A random choice between two targets passes all of these rounds once in
+    // 256 runs.
+    let mut leader = 1;
+    for round in 0..8u64 {
+        // Make both followers catch up with the leader.
+        let key = format!("k{}", round).into_bytes();
+        cluster.must_put(&key, b"v");
+        for id in 1..=3 {
+            must_get_equal(&cluster.get_engine(id), &key, b"v");
+        }
+        // Let the leader see that both followers have the entry.
+        sleep_ms(100);
+
+        let targets: Vec<u64> = (1..=3).filter(|id| *id != leader).collect();
+        // Alternate between the first and the second target.
+        let preferred = targets[(round % 2) as usize];
+        pd_client.transfer_leader(
+            1,
+            new_peer(preferred, preferred),
+            targets.iter().map(|id| new_peer(*id, *id)).collect(),
+        );
+
+        let mut new_leader = leader;
+        for _ in 0..100 {
+            cluster.reset_leader_of_region(1);
+            sleep_ms(20);
+            if let Some(l) = cluster.leader_of_region(1) {
+                if l.get_id() != leader {
+                    new_leader = l.get_id();
+                    break;
+                }
+            }
+        }
+        assert_eq!(new_leader, preferred, "round {}", round);
+        leader = new_leader;
+    }
+}
+
 #[test_case(test_raftstore::new_server_cluster)]
 #[test_case(test_raftstore_v2::new_server_cluster)]
 fn test_server_pd_transfer_leader_multi_target() {
