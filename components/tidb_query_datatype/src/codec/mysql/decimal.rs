@@ -855,34 +855,24 @@ fn do_mul(lhs: &Decimal, rhs: &Decimal) -> Res<Decimal> {
     let mut l_idx = l_int_word_cnt + l_frac_word_cnt - 1;
 
     while l_idx >= 0 {
+        let l = u64::from(lhs.word_buf[l_idx as usize]);
         let (mut carry, mut idx_to) = (0, start_to);
         let mut r_idx = r_start;
         while r_idx >= r_stop {
-            let p =
-                u64::from(lhs.word_buf[l_idx as usize]) * u64::from(rhs.word_buf[r_idx as usize]);
-            let hi = p / u64::from(WORD_BASE);
-            let lo = p - hi * u64::from(WORD_BASE);
-            add(
-                dec.word_buf[idx_to as usize],
-                lo as u32,
-                &mut carry,
-                &mut dec.word_buf[idx_to as usize],
-            );
-            carry += hi as u32;
+            let word = &mut dec.word_buf[idx_to as usize];
+            // At most WORD_BASE^2 - 1, so the new carry fits in one word.
+            let p = l * u64::from(rhs.word_buf[r_idx as usize]) + u64::from(*word) + carry;
+            *word = (p % u64::from(WORD_BASE)) as u32;
+            carry = p / u64::from(WORD_BASE);
             r_idx -= 1;
             idx_to -= 1;
         }
-        while carry > 0 {
+        if carry > 0 {
             if idx_to < 0 {
                 return Res::Overflow(dec);
             }
-            add(
-                dec.word_buf[idx_to as usize],
-                0,
-                &mut carry,
-                &mut dec.word_buf[idx_to as usize],
-            );
-            idx_to -= 1;
+            // No earlier row reaches this word, so it is still zero.
+            dec.word_buf[idx_to as usize] = carry as u32;
         }
         l_idx -= 1;
         start_to -= 1;
@@ -3371,6 +3361,12 @@ mod tests {
             ("123456", "9876543210", Res::Ok("1219318518533760")),
             ("123", "0.01", Res::Ok("1.23")),
             ("123", "0", Res::Ok("0")),
+            // The partial sums reach twice the word base.
+            (
+                "924892309933625532666268040",
+                "730191379878243289083490180",
+                Res::Ok("675348392029209890491325891851401526580086158587847200"),
+            ),
             (&a, &b, Res::Overflow("0")),
             (
                 "0.00000000000000",
