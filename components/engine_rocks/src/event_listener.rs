@@ -260,6 +260,7 @@ mod tests {
 
     struct FlushTrack {
         sealed: Mutex<Sender<()>>,
+        started: Sender<()>,
         block_flush: Arc<Mutex<()>>,
     }
 
@@ -269,7 +270,8 @@ mod tests {
         }
 
         fn on_flush_begin(&self, _: &FlushJobInfo) {
-            drop(self.block_flush.lock().unwrap())
+            let _ = self.started.send(());
+            drop(self.block_flush.lock())
         }
     }
 
@@ -288,9 +290,11 @@ mod tests {
         let mut db_opt = RocksDbOptions::default();
         db_opt.add_event_listener(RocksPersistenceListener::new(listener));
         let (tx, rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
         let block_flush = Arc::new(Mutex::new(()));
         db_opt.add_event_listener(FlushTrack {
             sealed: Mutex::new(tx),
+            started: started_tx,
             block_flush: block_flush.clone(),
         });
 
@@ -348,6 +352,7 @@ mod tests {
 
         // Drain all the events.
         while rx.try_recv().is_ok() {}
+        while started_rx.try_recv().is_ok() {}
         state.set_applied_index(4);
         let block = block_flush.lock();
         // Seal twice to trigger flush. Seal third to make a seqno conflict, in
@@ -358,6 +363,13 @@ mod tests {
                 db.put(format!("k{key_count}").as_bytes(), &[0; 512])
                     .unwrap();
                 key_count += 1;
+            }
+            if i == 1 {
+                // OnFlushBegin runs after RocksDB picks its memtables. Wait for
+                // the first pair to be picked before sealing the third one.
+                started_rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("first flush did not start");
             }
             state.set_applied_index(5 + i);
         }
