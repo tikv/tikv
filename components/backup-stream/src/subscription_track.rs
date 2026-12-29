@@ -17,7 +17,7 @@ use tikv_util::{
 };
 use txn_types::TimeStamp;
 
-use crate::{debug, metrics::TRACK_REGION, utils};
+use crate::{debug, metrics::TRACK_REGION, router::Router, utils};
 
 /// A utility to tracing the regions being subscribed.
 #[derive(Clone)]
@@ -182,10 +182,7 @@ impl SubscriptionTracer {
         });
     }
 
-    /// Add a pending region into the tracker.
-    /// A `PENDING` region is a region we are going to start subscribe however
-    /// there are still tiny impure things need to do. (e.g. getting the
-    /// checkpoint of this region.)
+    /// Mark a region as pending while we look up its task's checkpoint.
     ///
     /// A typical state machine of a region:
     ///
@@ -197,66 +194,53 @@ impl SubscriptionTracer {
     ///    ^                                |                       |
     ///    +-------------[Stop]-------------+--------[Stop]---------+
     /// ```
-    ///
-    /// This state is a placeholder for those regions: once they failed in the
-    /// impure operations, this would be the evidence proofing they were here.
-    ///
-    /// So we can do better when we are doing refreshing, say:
-    /// ```no_run
-    /// match task {
-    ///     Task::RefreshObserve(r) if is_pending(r) => { /* Execute the refresh. */ }
-    ///     Task::RefreshObserve(r) if is_absent(r) => { /* Do nothing. Maybe stale. */ }
-    /// }
-    /// ```
-    ///
-    /// We should execute the refresh when it is pending, because the start may
-    /// fail and then a refresh fires.
-    /// We should skip when we are going to refresh absent regions because there
-    /// may be some stale commands.
-    pub fn add_pending_region(&self, region: &Region) {
-        match self.0.entry(region.get_id()) {
-            Entry::Occupied(ent) => warn!(
-                "excepted state transform(will ignore): running | pending -> pending";
-                "old" => ?ent.get(), utils::slog_region(region),
-            ),
-            Entry::Vacant(ent) => {
-                debug!("inserting pending region."; utils::slog_region(region));
-                ent.insert(SubscribeState::Pending(region.clone()));
-            }
-        }
+    pub fn begin_observe(&self, region: &Region, router: &Router) -> Option<String> {
+        // Hold the entry lock so unload_task cannot clear this region between
+        // matching a task and inserting Pending.
+        let Entry::Vacant(entry) = self.0.entry(region.id) else {
+            return None;
+        };
+        let task = router.find_task_by_range(&region.start_key, &region.end_key)?;
+        entry.insert(SubscribeState::Pending(region.clone()));
+        Some(task)
     }
 
-    // Register a region as tracing.
-    // The `start_ts` is used to tracking the progress of initial scanning.
-    // Note: the `None` case of `start_ts` is for testing / refresh region status
-    // when split / merge, maybe we'd better provide some special API for those
-    // cases and remove the `Option`?
+    /// The manager processes one operation at a time, but unload_task can
+    /// clear Pending during the checkpoint lookup. Only promote the entry
+    /// that survived the lookup, even if the task has already resumed.
+    pub fn activate_region(
+        &self,
+        region: &Region,
+        handle: ObserveHandle,
+        start_ts: Option<TimeStamp>,
+    ) -> bool {
+        let Some(mut state) = self.0.get_mut(&region.id) else {
+            return false;
+        };
+        if !state.is_pending() {
+            return false;
+        }
+        info!("start listen stream from store"; "observer" => ?handle, utils::slog_region(region));
+        *state = SubscribeState::Running(ActiveSubscription::new(
+            region.clone(),
+            handle,
+            start_ts,
+            self.1.clone(),
+        ));
+        TRACK_REGION.inc();
+        true
+    }
+
+    #[cfg(test)]
     pub fn register_region(
         &self,
         region: &Region,
         handle: ObserveHandle,
         start_ts: Option<TimeStamp>,
     ) {
-        info!("start listen stream from store"; "observer" => ?handle, utils::slog_region(region));
-        TRACK_REGION.inc();
-        let e = self.0.entry(region.id);
-        match e {
-            Entry::Occupied(o) => {
-                let sub = ActiveSubscription::new(region.clone(), handle, start_ts, self.1.clone());
-                let (_, s) = o.replace_entry(SubscribeState::Running(sub));
-                if !s.is_pending() {
-                    // If there is another subscription already (perhaps repeated Start),
-                    // don't add the counter.
-                    warn!("excepted state transform: running -> running"; "old" => ?s, utils::slog_region(region));
-                    TRACK_REGION.dec();
-                }
-            }
-            Entry::Vacant(e) => {
-                warn!("excepted state transform: absent -> running"; utils::slog_region(region));
-                let sub = ActiveSubscription::new(region.clone(), handle, start_ts, self.1.clone());
-                e.insert(SubscribeState::Running(sub));
-            }
-        }
+        self.0
+            .insert(region.id, SubscribeState::Pending(region.clone()));
+        assert!(self.activate_region(region, handle, start_ts));
     }
 
     pub fn current_regions(&self) -> Vec<u64> {
@@ -361,7 +345,7 @@ impl SubscriptionTracer {
         let mut sub = match self.get_subscription_of(new_region.get_id()) {
             Some(sub) => sub,
             None => {
-                warn!("backup stream observer refreshing pending / absent subscription."; utils::slog_region(new_region));
+                debug!("backup stream observer refreshing pending / absent subscription."; utils::slog_region(new_region));
                 return false;
             }
         };
