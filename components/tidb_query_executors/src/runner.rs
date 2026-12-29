@@ -323,6 +323,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     ranges: Vec<KeyRange>,
     config: Arc<EvalConfig>,
     is_scanned_range_aware: bool,
+    is_streaming: bool,
 ) -> Result<Box<dyn BatchExecutor<StorageStats = S::Statistics>>> {
     let executors_len = executor_descriptors.len();
     // A TopN with `limit <= paging_size` returns nothing until its input ends,
@@ -427,7 +428,10 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
         }
 
         let mut ed = item.1;
-        let stop_for_paging = last_buffering_top_n.is_none_or(|i| i < summary_slot_index);
+        // A streaming request doesn't page, and would take the stop as the end
+        // of the stream.
+        let stop_for_paging =
+            !is_streaming && last_buffering_top_n.is_none_or(|i| i < summary_slot_index);
 
         executor = match ed.get_tp() {
             ExecType::TypeSelection => {
@@ -749,6 +753,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             //   - paging_size_bytes: byte budget may stop the scan early
             // If none of these apply the executor can skip range tracking.
             is_streaming || paging_size.is_some() || paging_size_bytes.is_some(),
+            is_streaming,
         )?;
 
         let req_encode_type = req.get_encode_type();
@@ -1539,6 +1544,7 @@ mod tests {
                 vec![range],
                 Arc::new(config),
                 true,
+                false,
             )
             .unwrap();
 
@@ -1593,6 +1599,83 @@ mod tests {
         let (values, drained) = run(vec![partition_top_n, top_n(PAGING_SIZE, vec![])]);
         assert_eq!(values, [1, 2, 3, 4]);
         assert_eq!(drained, BatchExecIsDrain::Drain);
+    }
+
+    #[test]
+    fn test_paging_partition_top_n_streaming() {
+        const TABLE_ID: i64 = 1;
+        const ROWS: i64 = 3000;
+
+        // Rows are (handle, partition), with two rows per partition.
+        let mut ctx = EvalContext::default();
+        let data = (0..ROWS)
+            .map(|handle| {
+                let key = table::encode_row_key(TABLE_ID, handle);
+                let row = vec![Datum::I64(handle / 2)];
+                (key, Ok(table::encode_row(&mut ctx, row, &[2]).unwrap()))
+            })
+            .collect();
+
+        let mut handle_column = column_with_type(1, FieldTypeTp::LongLong);
+        handle_column.set_pk_handle(true);
+        let mut by_partition = ByItem::default();
+        by_partition.set_expr(ExprDefBuilder::column_ref(1, FieldTypeTp::LongLong).build());
+        let mut partition_top_n = top_n_descriptor();
+        partition_top_n.mut_top_n().set_limit(2);
+        partition_top_n
+            .mut_top_n()
+            .set_order_by(vec![by_partition.clone()].into());
+        partition_top_n
+            .mut_top_n()
+            .set_partition_by(vec![by_partition].into());
+        let mut dag = DagRequest::default();
+        dag.set_executors(
+            vec![
+                table_scan_descriptor(
+                    TABLE_ID,
+                    vec![handle_column, column_with_type(2, FieldTypeTp::LongLong)],
+                ),
+                partition_top_n,
+            ]
+            .into(),
+        );
+        dag.set_output_offsets(vec![0]);
+
+        let mut range = kvproto::coprocessor::KeyRange::default();
+        range.set_start(table::encode_row_key(TABLE_ID, 0));
+        range.set_end(table::encode_row_key(TABLE_ID, ROWS));
+        let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
+            dag,
+            vec![range],
+            FixtureStorage::new(data),
+            StubAccessor::none(),
+            Deadline::from_now(Duration::from_secs(300)),
+            // Odd, so that a response can end in the middle of a partition.
+            129,
+            true,
+            Some(4),
+            None,
+            None,
+            Arc::new(QuotaLimiter::default()),
+        )
+        .unwrap();
+
+        let mut handles = vec![];
+        loop {
+            let (resp, finished) = block_on(runner.handle_streaming_request()).unwrap();
+            if let Some((resp, _)) = resp {
+                let mut chunk = Chunk::default();
+                chunk.merge_from_bytes(resp.get_data()).unwrap();
+                let datums = datum::decode(&mut chunk.get_rows_data()).unwrap();
+                handles.extend(datums.iter().map(|d| d.i64()));
+            }
+            if finished {
+                break;
+            }
+        }
+        // The stream runs to the end of the range, past `paging_size`.
+        handles.sort_unstable();
+        assert_eq!(handles, (0..ROWS).collect_vec());
     }
 
     fn column_with_type(col_id: i64, tp: FieldTypeTp) -> ColumnInfo {
@@ -1840,6 +1923,7 @@ mod tests {
                 Some(MockRegionStorageAccessor::with_expect_mode()),
                 vec![],
                 Arc::new(cfg.clone()),
+                false,
                 false,
             )
         }
