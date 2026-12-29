@@ -73,7 +73,7 @@ use crate::{
         unsafe_recovery::{
             UnsafeRecoveryExecutePlanSyncer, UnsafeRecoveryForceLeaderSyncer, UnsafeRecoveryHandle,
         },
-        util::{KeysInfoFormatter, is_epoch_stale},
+        util::{KeysInfoFormatter, is_epoch_stale, is_region_initialized},
         worker::{
             AutoSplitController, ReadStats, SplitConfigChange, SplitValidator, WriteStats,
             split_controller::{SplitInfo, TOP_N},
@@ -195,6 +195,7 @@ where
     ValidatePeer {
         region: metapb::Region,
         peer: metapb::Peer,
+        create_by_peer_epoch: Option<metapb::RegionEpoch>,
     },
     ReadStats {
         read_stats: ReadStats,
@@ -447,6 +448,7 @@ where
             Task::ValidatePeer {
                 ref region,
                 ref peer,
+                ..
             } => write!(f, "validate peer {:?} with region {:?}", peer, region),
             Task::ReadStats { ref read_stats } => {
                 write!(f, "get the read statistics {:?}", read_stats)
@@ -1155,6 +1157,53 @@ fn log_store_heartbeat_top_read_cpu(
         "top_peers_p50_cpu" => top_peers_p50_cpu,
         "top_peers" => ?top_peers,
     );
+}
+
+fn can_validate_peer_with_pd(
+    pd_region_epoch: &metapb::RegionEpoch,
+    local_region: &metapb::Region,
+    create_by_peer_epoch: Option<&metapb::RegionEpoch>,
+) -> bool {
+    if is_region_initialized(local_region) {
+        return !is_epoch_stale(pd_region_epoch, local_region.get_region_epoch());
+    }
+
+    // An uninitialized peer has no meaningful local epoch. The raft message that
+    // created it came from a configuration containing the peer, so PD must know
+    // a newer conf version before the peer's absence can prove it was removed.
+    create_by_peer_epoch.is_some_and(|epoch| pd_region_epoch.get_conf_ver() > epoch.get_conf_ver())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ValidatePeerVerdict {
+    StalePdEpoch,
+    DestroyPeer,
+    ValidPeer,
+}
+
+fn validate_peer_with_pd(
+    pd_region: &metapb::Region,
+    local_region: &metapb::Region,
+    peer: &metapb::Peer,
+    create_by_peer_epoch: Option<&metapb::RegionEpoch>,
+) -> ValidatePeerVerdict {
+    if !can_validate_peer_with_pd(
+        pd_region.get_region_epoch(),
+        local_region,
+        create_by_peer_epoch,
+    ) {
+        return ValidatePeerVerdict::StalePdEpoch;
+    }
+
+    if pd_region
+        .get_peers()
+        .iter()
+        .all(|p| p.get_id() != peer.get_id())
+    {
+        ValidatePeerVerdict::DestroyPeer
+    } else {
+        ValidatePeerVerdict::ValidPeer
+    }
 }
 
 pub struct Runner<EK, ER, T>
@@ -1893,26 +1942,33 @@ where
         self.remote.spawn(f);
     }
 
-    fn handle_validate_peer(&self, local_region: metapb::Region, peer: metapb::Peer) {
+    fn handle_validate_peer(
+        &self,
+        local_region: metapb::Region,
+        peer: metapb::Peer,
+        create_by_peer_epoch: Option<metapb::RegionEpoch>,
+    ) {
         let router = self.router.clone();
         let resp = self.pd_client.get_region_by_id(local_region.get_id());
         let f = async move {
             match resp.await {
                 Ok(Some(pd_region)) => {
-                    if is_epoch_stale(
-                        pd_region.get_region_epoch(),
-                        local_region.get_region_epoch(),
-                    ) {
-                        // The local Region epoch is fresher than Region epoch in PD
-                        // This means the Region info in PD is not updated to the latest even
-                        // after `max_leader_missing_duration`. Something is wrong in the system.
+                    let verdict = validate_peer_with_pd(
+                        &pd_region,
+                        &local_region,
+                        &peer,
+                        create_by_peer_epoch.as_ref(),
+                    );
+                    if verdict == ValidatePeerVerdict::StalePdEpoch {
+                        // The Region info in PD is not updated to the latest even after
+                        // `max_leader_missing_duration`. Something is wrong in the system.
                         // Just add a log here for this situation.
                         info!(
-                            "local region epoch is greater the \
-                             region epoch in PD ignore validate peer";
+                            "PD region epoch is too stale to validate peer";
                             "region_id" => local_region.get_id(),
                             "peer_id" => peer.get_id(),
                             "local_region_epoch" => ?local_region.get_region_epoch(),
+                            "create_by_peer_epoch" => ?create_by_peer_epoch,
                             "pd_region_epoch" => ?pd_region.get_region_epoch()
                         );
                         PD_VALIDATE_PEER_COUNTER_VEC
@@ -1921,11 +1977,7 @@ where
                         return;
                     }
 
-                    if pd_region
-                        .get_peers()
-                        .iter()
-                        .all(|p| p.get_id() != peer.get_id())
-                    {
+                    if verdict == ValidatePeerVerdict::DestroyPeer {
                         // Peer is not a member of this Region anymore. Probably it's removed out.
                         // Send it a raft massage to destroy it since it's obsolete.
                         info!(
@@ -2795,7 +2847,11 @@ where
                 dr_autosync_status,
             } => self.handle_store_heartbeat(stats, false, report, dr_autosync_status),
             Task::ReportBatchSplit { regions } => self.handle_report_batch_split(regions),
-            Task::ValidatePeer { region, peer } => self.handle_validate_peer(region, peer),
+            Task::ValidatePeer {
+                region,
+                peer,
+                create_by_peer_epoch,
+            } => self.handle_validate_peer(region, peer, create_by_peer_epoch),
             Task::ReadStats { read_stats } => self.handle_read_stats(read_stats),
             Task::WriteStats { write_stats } => self.handle_write_stats(write_stats),
             Task::DestroyPeer { region_id } => self.handle_destroy_peer(region_id),
@@ -3113,6 +3169,134 @@ mod tests {
     use crate::store::util::build_key_range;
 
     const DEFAULT_TEST_STORE_ID: u64 = 1;
+
+    fn epoch(conf_ver: u64, version: u64) -> metapb::RegionEpoch {
+        let mut epoch = metapb::RegionEpoch::default();
+        epoch.set_conf_ver(conf_ver);
+        epoch.set_version(version);
+        epoch
+    }
+
+    #[test]
+    fn test_validate_uninitialized_peer_requires_newer_pd_conf_ver() {
+        let mut local_region = metapb::Region::default();
+        local_region.set_id(1);
+        local_region.set_region_epoch(epoch(0, 0));
+        let create_by_peer_epoch = epoch(16, 206);
+
+        // The uninitialized peer was created at conf_ver 16. A PD region record at
+        // conf_ver 15 or 16 cannot prove that the peer was removed after creation.
+        assert!(!can_validate_peer_with_pd(
+            &epoch(15, 206),
+            &local_region,
+            Some(&create_by_peer_epoch),
+        ));
+        assert!(!can_validate_peer_with_pd(
+            &epoch(16, 206),
+            &local_region,
+            Some(&create_by_peer_epoch),
+        ));
+        assert!(can_validate_peer_with_pd(
+            &epoch(17, 206),
+            &local_region,
+            Some(&create_by_peer_epoch),
+        ));
+        assert!(!can_validate_peer_with_pd(
+            &epoch(17, 206),
+            &local_region,
+            None,
+        ));
+    }
+
+    #[test]
+    fn test_validate_uninitialized_peer_with_stale_pd_view() {
+        let mut peer = metapb::Peer::default();
+        peer.set_id(3);
+        let mut local_region = metapb::Region::default();
+        local_region.set_id(1);
+        local_region.set_region_epoch(epoch(0, 0));
+        let create_by_peer_epoch = epoch(16, 206);
+
+        // PD's record is from before the peer was added, so it does not contain
+        // the peer even though the peer is still valid. Treating this stale view
+        // as authoritative would send a self-tombstone to the uninitialized peer.
+        let mut pd_region = metapb::Region::default();
+        pd_region.set_id(1);
+        pd_region.set_region_epoch(epoch(15, 206));
+        for id in [1, 2] {
+            let mut existing_peer = metapb::Peer::default();
+            existing_peer.set_id(id);
+            pd_region.mut_peers().push(existing_peer);
+        }
+        assert_eq!(
+            validate_peer_with_pd(
+                &pd_region,
+                &local_region,
+                &peer,
+                Some(&create_by_peer_epoch),
+            ),
+            ValidatePeerVerdict::StalePdEpoch,
+        );
+
+        pd_region.set_region_epoch(epoch(16, 206));
+        assert_eq!(
+            validate_peer_with_pd(
+                &pd_region,
+                &local_region,
+                &peer,
+                Some(&create_by_peer_epoch),
+            ),
+            ValidatePeerVerdict::StalePdEpoch,
+        );
+
+        // Only a strictly newer conf version can prove that the peer was removed
+        // after the raft message that created it.
+        pd_region.set_region_epoch(epoch(17, 206));
+        assert_eq!(
+            validate_peer_with_pd(
+                &pd_region,
+                &local_region,
+                &peer,
+                Some(&create_by_peer_epoch),
+            ),
+            ValidatePeerVerdict::DestroyPeer,
+        );
+
+        pd_region.mut_peers().push(peer.clone());
+        assert_eq!(
+            validate_peer_with_pd(
+                &pd_region,
+                &local_region,
+                &peer,
+                Some(&create_by_peer_epoch),
+            ),
+            ValidatePeerVerdict::ValidPeer,
+        );
+    }
+
+    #[test]
+    fn test_validate_initialized_peer_uses_region_epoch() {
+        let mut local_region = metapb::Region::default();
+        local_region.set_id(1);
+        local_region.set_region_epoch(epoch(16, 206));
+        local_region.mut_peers().push(metapb::Peer::default());
+
+        assert!(!can_validate_peer_with_pd(
+            &epoch(15, 206),
+            &local_region,
+            None,
+        ));
+        assert!(!can_validate_peer_with_pd(
+            &epoch(16, 205),
+            &local_region,
+            None,
+        ));
+        assert!(can_validate_peer_with_pd(
+            &epoch(16, 206),
+            &local_region,
+            None,
+        ));
+    }
 
     #[test]
     fn test_auto_split_message_ignores_sampled_peer() {

@@ -2845,6 +2845,7 @@ impl<EK: KvEngine, ER: RaftEngine, T: Transport> StoreFsmDelegate<'_, EK, ER, T>
             region_id,
             target.clone(),
             msg.get_from_peer().clone(),
+            msg.get_region_epoch().clone(),
             &self.ctx.raft_metrics,
         )?;
 
