@@ -1008,8 +1008,6 @@ dependencies = [
  "chrono",
  "concurrency_manager",
  "crc64fast",
- "crossbeam-utils",
- "dashmap",
  "derive_more 0.99.3",
  "encryption",
  "encryption_export",

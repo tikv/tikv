@@ -142,12 +142,9 @@ impl LogBackup for BackupStreamGrpcService {
         &mut self,
         _ctx: RpcContext<'_>,
         req: SubscribeFlushEventRequest,
-        #[allow(unused_variables)] sink: grpcio::ServerStreamingSink<SubscribeFlushEventResponse>,
+        sink: grpcio::ServerStreamingSink<SubscribeFlushEventResponse>,
     ) {
         info!("Received request to subscribe flush event."; "client_id" => req.get_client_id());
-        #[cfg(test)]
-        panic!("Service should not be used in an unit test");
-        #[cfg(not(test))]
         try_send!(
             self.endpoint,
             Task::RegionCheckpointsOp(RegionCheckpointOperation::Subscribe(sink))

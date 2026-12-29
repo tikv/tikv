@@ -7,6 +7,7 @@ mod metrics;
 pub mod store;
 pub mod test;
 
+pub(crate) use checkpoint_cache::CheckpointCache;
 pub use client::{
     Checkpoint, CheckpointProvider, MetadataClient, MetadataEvent, PauseStatus, StreamTask,
 };

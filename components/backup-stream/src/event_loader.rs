@@ -2,10 +2,10 @@
 
 use std::{marker::PhantomData, sync::Arc, time::Duration};
 
-use engine_traits::{CF_DEFAULT, CF_WRITE, KvEngine};
+use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE, KvEngine};
 use kvproto::{kvrpcpb::ExtraOp, metapb::Region, raft_cmdpb::CmdType};
 use raftstore::{
-    coprocessor::ObserveHandle,
+    coprocessor::{ObserveHandle, ObserveId},
     router::CdcHandle,
     store::{Callback, fsm::ChangeObserver},
 };
@@ -16,12 +16,12 @@ use tikv::storage::{
     txn::{TxnEntry, TxnEntryScanner},
 };
 use tikv_util::{
-    Either, box_err,
+    box_err,
     memory::{MemoryQuota, OwnedAllocated},
     time::{Instant, Limiter},
     worker::Scheduler,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, oneshot};
 use tracing::instrument;
 use tracing_active_tree::frame;
 use txn_types::{Key, TimeStamp};
@@ -30,8 +30,7 @@ use crate::{
     Task, annotate, debug,
     errors::{ContextualResultExt, Error, Result},
     metrics,
-    router::{ApplyEvent, ApplyEvents, Router},
-    subscription_track::{Ref, RefMut, SubscriptionTracer, TwoPhaseResolver},
+    router::{ApplyEvent, ApplyEvents},
     utils,
 };
 
@@ -47,11 +46,19 @@ struct ScanResult {
     statistics: Statistics,
 }
 
+/// The quota follows a snapshot batch through Endpoint and Collector.
+/// Only batches that hit the quota carry a barrier.
+pub struct ScanData {
+    pub(crate) id: ObserveId,
+    pub(crate) events: ApplyEvents,
+    pub(crate) quota: OwnedAllocated,
+    pub(crate) metrics: metrics::DataMetrics,
+    pub(crate) barrier: Option<oneshot::Sender<()>>,
+}
+
 /// EventLoader transforms data from the snapshot into ApplyEvent.
 pub struct EventLoader<S: Snapshot> {
     scanner: DeltaScanner<S>,
-    // pooling the memory.
-    region: Region,
     entry_batch: Vec<TxnEntry>,
 }
 
@@ -81,7 +88,6 @@ impl<S: Snapshot> EventLoader<S> {
 
         Ok(Self {
             scanner,
-            region: region.clone(),
             entry_batch: Vec::with_capacity(ENTRY_BATCH_SIZE),
         })
     }
@@ -128,13 +134,8 @@ impl<S: Snapshot> EventLoader<S> {
         Ok(self.scan_result(true))
     }
 
-    /// Drain the internal buffer, converting them to the [`ApplyEvents`],
-    /// and tracking the locks at the same time.
-    fn emit_entries_to(
-        &mut self,
-        result: &mut ApplyEvents,
-        resolver: &mut TwoPhaseResolver,
-    ) -> Result<()> {
+    /// Include prewrite locks even when the value is inlined in the lock.
+    fn emit_entries_to(&mut self, result: &mut ApplyEvents) {
         for entry in self.entry_batch.drain(..) {
             match entry {
                 TxnEntry::Prewrite {
@@ -150,26 +151,12 @@ impl<S: Snapshot> EventLoader<S> {
                             cmd_type: CmdType::Put,
                         });
                     }
-                    let lock_or_shared_locks =
-                        txn_types::parse_lock(&lock_value).map_err(|err| {
-                            annotate!(
-                                err,
-                                "BUG?: failed to parse ts from lock; key = {}",
-                                utils::redact(&lock_at)
-                            )
-                        })?;
-                    if let Either::Left(lock) = lock_or_shared_locks {
-                        debug!("meet lock during initial scanning."; "key" => %utils::redact(&lock_at), "ts" => %lock.ts);
-                        if utils::should_track_lock(&lock) {
-                            resolver
-                                .track_phase_one_lock(lock.ts, lock_at, lock.generation)
-                                .map_err(|_| Error::OutOfQuota {
-                                    region_id: self.region.id,
-                                })?;
-                        }
-                    } else {
-                        debug!("meet shared locks during initial scanning."; "key" => %utils::redact(&lock_at));
-                    }
+                    result.push(ApplyEvent {
+                        key: lock_at,
+                        value: lock_value,
+                        cf: CF_LOCK,
+                        cmd_type: CmdType::Put,
+                    });
                 }
                 TxnEntry::Commit { default, write, .. } => {
                     result.push(ApplyEvent {
@@ -189,7 +176,6 @@ impl<S: Snapshot> EventLoader<S> {
                 }
             }
         }
-        Ok(())
     }
 }
 
@@ -198,12 +184,7 @@ impl<S: Snapshot> EventLoader<S> {
 /// Note: maybe we can merge those two structures?
 #[derive(Clone)]
 pub struct InitialDataLoader<E: KvEngine, H> {
-    // Note: maybe we can make it an abstract thing like `EventSink` with
-    //       method `async (KvEvent) -> Result<()>`?
-    pub(crate) sink: Router,
-    pub(crate) tracing: SubscriptionTracer,
-    pub(crate) scheduler: Scheduler<Task>,
-
+    scheduler: Scheduler<Task>,
     pub(crate) quota: Arc<MemoryQuota>,
     pub(crate) limit: Limiter,
     // If there are too many concurrent initial scanning, the limit of disk speed or pending memory
@@ -223,18 +204,14 @@ where
     H: CdcHandle<E> + Sync,
 {
     pub fn new(
-        sink: Router,
-        tracing: SubscriptionTracer,
-        sched: Scheduler<Task>,
+        scheduler: Scheduler<Task>,
         quota: Arc<MemoryQuota>,
         limiter: Limiter,
         cdc_handle: H,
         concurrency_limit: Arc<Semaphore>,
     ) -> Self {
         Self {
-            sink,
-            tracing,
-            scheduler: sched,
+            scheduler,
             _engine: PhantomData,
             quota,
             cdc_handle,
@@ -300,11 +277,17 @@ where
     pub async fn observe_over_with_retry(
         &self,
         region: &Region,
-        mut cmd: impl FnMut() -> ChangeObserver,
+        handle: &ObserveHandle,
     ) -> Result<impl Snapshot> {
         let mut last_err = None;
         for _ in 0..MAX_GET_SNAPSHOT_RETRY {
-            let c = cmd();
+            if !handle.is_observing() {
+                return Err(Error::ObserveCanceled(
+                    region.id,
+                    region.get_region_epoch().clone(),
+                ));
+            }
+            let c = ChangeObserver::from_pitr(region.id, handle.clone());
             let r = self.capture_change(region, c).await;
             match r {
                 Ok(s) => {
@@ -345,62 +328,12 @@ where
         Err(last_err.expect("BUG: max retry time exceed but no error"))
     }
 
-    fn with_resolver<T: 'static>(
-        &self,
-        region: &Region,
-        handle: &ObserveHandle,
-        f: impl FnOnce(&mut TwoPhaseResolver) -> Result<T>,
-    ) -> Result<T> {
-        Self::with_resolver_by(&self.tracing, region, handle, f)
-    }
-
-    fn with_resolver_by<T: 'static>(
-        tracing: &SubscriptionTracer,
-        region: &Region,
-        handle: &ObserveHandle,
-        f: impl FnOnce(&mut TwoPhaseResolver) -> Result<T>,
-    ) -> Result<T> {
-        let region_id = region.get_id();
-        let mut v = tracing
-            .get_subscription_of(region_id)
-            .ok_or_else(|| Error::Other(box_err!("observer for region {} canceled", region_id)))
-            .and_then(|v| {
-                // NOTE: once we have compared the observer handle, perhaps we can remove this 
-                // check because epoch version changed implies observer handle changed.
-                raftstore::store::util::compare_region_epoch(
-                    region.get_region_epoch(),
-                    &v.value().meta,
-                    // No need for checking conf version because conf change won't cancel the
-                    // observation.
-                    false,
-                    true,
-                    false,
-                )?;
-                if v.value().handle().id != handle.id {
-                    return Err(box_err!("stale observe handle {:?}, should be {:?}, perhaps new initial scanning starts", 
-                        handle.id, v.value().handle().id));
-                }
-                Ok(v)
-            })
-            .map_err(|err| Error::Contextual {
-                // Both when we cannot find the region in the track and the epoch has changed means
-                // that we should cancel the current turn of initial scanning.
-                inner_error: Box::new(Error::ObserveCanceled(
-                    region_id,
-                    region.get_region_epoch().clone(),
-                )),
-                context: format!("{}", err),
-            })?;
-        f(v.value_mut().resolver())
-    }
-
     #[instrument(skip_all)]
     async fn scan_and_async_send(
         &self,
         region: &Region,
         handle: &ObserveHandle,
         mut event_loader: EventLoader<impl Snapshot>,
-        join_handles: &mut Vec<tokio::task::JoinHandle<()>>,
     ) -> Result<Statistics> {
         let mut stats = StatisticsSummary::default();
         let start = Instant::now();
@@ -408,6 +341,12 @@ where
             fail::fail_point!("scan_and_async_send", |msg| Err(Error::Other(box_err!(
                 "{:?}", msg
             ))));
+            if !handle.is_observing() {
+                return Err(Error::ObserveCanceled(
+                    region.id,
+                    region.get_region_epoch().clone(),
+                ));
+            }
             let mut events = ApplyEvents::with_capacity(1024, region.id);
             // Note: the call of `fill_entries` is the only step which would read the disk.
             //       we only need to record the disk throughput of this.
@@ -415,38 +354,38 @@ where
             let (res, disk_read) =
                 utils::with_record_read_throughput(|| event_loader.fill_entries(&mut allocated));
             let res = res?;
-            self.with_resolver(region, handle, |r| {
-                event_loader.emit_entries_to(&mut events, r)
-            })?;
+            event_loader.emit_entries_to(&mut events);
             stats.add_statistics(&res.statistics);
             let region_id = region.get_id();
-            let sink = self.sink.clone();
             let event_size = events.size();
             self.limit.consume(disk_read as _).await;
-            debug!("sending events to router"; "size" => %event_size, "region" => %region_id);
+            // The observation may have stopped during disk IO or rate limiting.
+            if !handle.is_observing() {
+                return Err(Error::ObserveCanceled(
+                    region.id,
+                    region.get_region_epoch().clone(),
+                ));
+            }
+            debug!("sending scan events to endpoint"; "size" => %event_size, "region" => %region_id);
             metrics::INCREMENTAL_SCAN_SIZE.observe(event_size as f64);
             metrics::INCREMENTAL_SCAN_DISK_READ.inc_by(disk_read as f64);
-            metrics::HEAP_MEMORY.add(event_size as _);
+            let metrics = metrics::DataMetrics::new(event_size, None);
             fail::fail_point!("scan_and_async_send::about_to_consume");
-            join_handles.push(tokio::spawn(async move {
-                sink.on_events(events).await;
-                metrics::HEAP_MEMORY.sub(event_size as _);
-                drop(allocated);
-                debug!("apply event done"; "size" => %event_size, "region" => %region_id);
-            }));
+            let (barrier, written) = res.out_of_memory.then(oneshot::channel).unzip();
+            self.scheduler.schedule(Task::ScanData(ScanData {
+                id: handle.id,
+                events,
+                quota: allocated,
+                metrics,
+                barrier,
+            }))?;
             if !res.more {
                 metrics::INITIAL_SCAN_DURATION.observe(start.saturating_elapsed_secs());
                 return Ok(stats.stat);
             }
-            if res.out_of_memory {
-                futures::future::try_join_all(join_handles.drain(..))
-                    .await
-                    .map_err(|err| {
-                        annotate!(
-                            err,
-                            "failed to join tokio runtime during out-of-memory-quota"
-                        )
-                    })?;
+            if let Some(written) = written {
+                // Even a lock-only batch must wait for earlier writes.
+                let _ = written.await;
             }
         }
     }
@@ -460,24 +399,15 @@ where
         start_ts: TimeStamp,
         snap: impl Snapshot,
     ) -> Result<Statistics> {
-        let mut join_handles = Vec::with_capacity(8);
-
-        let permit = frame!(self.concurrency_limit.acquire())
+        let _permit = frame!(self.concurrency_limit.acquire())
             .await
             .expect("BUG: semaphore closed");
 
         // It is ok to sink more data than needed. So scan to +inf TS for convenance.
         let event_loader = EventLoader::load_from(snap, start_ts, TimeStamp::max(), region)?;
-        let stats = self
-            .scan_and_async_send(region, &handle, event_loader, &mut join_handles)
-            .await?;
-        drop(permit);
-
-        frame!(futures::future::try_join_all(join_handles))
+        // ScanDone uses the same Endpoint scheduler as every ScanData batch.
+        self.scan_and_async_send(region, &handle, event_loader)
             .await
-            .map_err(|err| annotate!(err, "tokio runtime failed to join consuming threads"))?;
-
-        Ok(stats)
     }
 }
 
@@ -487,19 +417,13 @@ mod tests {
 
     use futures::executor::block_on;
     use kvproto::metapb::*;
-    use tikv::storage::{
-        TestEngineBuilder,
-        txn::{tests::*, txn_status_cache::TxnStatusCache},
-    };
+    use tikv::storage::{TestEngineBuilder, txn::tests::*};
     use tikv_kv::SnapContext;
     use tikv_util::memory::{MemoryQuota, OwnedAllocated};
     use txn_types::TimeStamp;
 
     use super::EventLoader;
-    use crate::{
-        router::ApplyEvents, subscription_track::TwoPhaseResolver,
-        utils::with_record_read_throughput,
-    };
+    use crate::{router::ApplyEvents, utils::with_record_read_throughput};
 
     #[test]
     fn test_disk_read() {
@@ -531,8 +455,7 @@ mod tests {
         });
         r.unwrap();
         let mut events = ApplyEvents::with_capacity(1024, 42);
-        let mut res = TwoPhaseResolver::new(42, None, Arc::new(TxnStatusCache::new_for_test()));
-        loader.emit_entries_to(&mut events, &mut res).unwrap();
+        loader.emit_entries_to(&mut events);
         assert_ne!(events.len(), 0);
         assert_ne!(data_load, 0);
     }

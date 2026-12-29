@@ -54,7 +54,7 @@ impl BackupStreamObserver {
     fn register_region(&self, region: &Region) {
         if let Err(err) = self
             .scheduler
-            .schedule(Task::ModifyObserve(ObserveOp::Start {
+            .schedule(Task::ModifyObserve(ObserveOp::BecomeLeader {
                 region: region.clone(),
             }))
         {
@@ -67,7 +67,7 @@ impl BackupStreamObserver {
     }
 
     /// Test whether a region should be observed by the observer.
-    fn should_register_region(&self, region: &Region) -> bool {
+    pub(crate) fn should_register_region(&self, region: &Region) -> bool {
         // If the end key is empty, it actually meant infinity.
         // However, this way is a little hacky, maybe we'd better make a
         // `RangesBound<R>` version for `is_overlapping`.
@@ -126,7 +126,7 @@ impl<E: KvEngine> CmdObserver<E> for BackupStreamObserver {
         if role == StateRole::Leader && self.should_register_region(region) {
             try_send!(
                 self.scheduler,
-                Task::ModifyObserve(ObserveOp::Start {
+                Task::ModifyObserve(ObserveOp::BecomeLeader {
                     region: region.clone(),
                 })
             );
@@ -186,9 +186,8 @@ impl RegionChangeObserver for BackupStreamObserver {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::time::Duration;
 
-    use dashmap::DashMap;
     use engine_panic::PanicEngine;
     use kvproto::metapb::Region;
     use raft::StateRole;
@@ -196,7 +195,6 @@ mod tests {
         Cmd, CmdBatch, CmdObserveInfo, CmdObserver, ObserveHandle, ObserveLevel, ObserverContext,
         RegionChangeEvent, RegionChangeObserver, RegionChangeReason, RoleChange, RoleObserver,
     };
-    use tikv::storage::txn::txn_status_cache::TxnStatusCache;
     use tikv_util::{HandyRwLock, worker::dummy_scheduler};
 
     use super::BackupStreamObserver;
@@ -219,10 +217,7 @@ mod tests {
 
         // Prepare: assuming a task wants the range of [0001, 0010].
         let o = BackupStreamObserver::new(sched);
-        let subs = SubscriptionTracer(
-            Arc::new(DashMap::new()),
-            Arc::new(TxnStatusCache::new_for_test()),
-        );
+        let mut subs = SubscriptionTracer::default();
         assert!(o.ranges.wl().add((b"0001".to_vec(), b"0010".to_vec())));
 
         // Test regions can be registered.
@@ -230,7 +225,7 @@ mod tests {
         o.register_region(&r);
         let task = rx.recv_timeout(Duration::from_secs(0)).unwrap().unwrap();
         let handle = ObserveHandle::new();
-        if let Task::ModifyObserve(ObserveOp::Start { ref region }) = task {
+        if let Task::ModifyObserve(ObserveOp::BecomeLeader { ref region }) = task {
             subs.register_region(region, handle.clone(), None);
         } else {
             panic!("unexpected message received: it is {}", task);
@@ -247,10 +242,7 @@ mod tests {
 
         // Prepare: assuming a task wants the range of [0001, 0010].
         let o = BackupStreamObserver::new(sched);
-        let subs = SubscriptionTracer(
-            Arc::new(DashMap::new()),
-            Arc::new(TxnStatusCache::new_for_test()),
-        );
+        let mut subs = SubscriptionTracer::default();
         assert!(o.ranges.wl().add((b"0001".to_vec(), b"0010".to_vec())));
 
         // Test regions can be registered.
@@ -258,7 +250,7 @@ mod tests {
         o.register_region(&r);
         let task = rx.recv_timeout(Duration::from_secs(0)).unwrap().unwrap();
         let handle = ObserveHandle::new();
-        if let Task::ModifyObserve(ObserveOp::Start { ref region }) = task {
+        if let Task::ModifyObserve(ObserveOp::BecomeLeader { ref region }) = task {
             subs.register_region(region, handle.clone(), None);
         } else {
             panic!("not match, it is {:?}", task);

@@ -1,30 +1,69 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cell::RefCell, collections::HashMap, sync::Arc, time::Duration};
-
-use futures::{
-    FutureExt, SinkExt, StreamExt,
-    channel::mpsc::{self as async_mpsc, Receiver, Sender},
-    future::BoxFuture,
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    future::poll_fn,
+    pin::Pin,
+    sync::Arc,
+    task::ready,
+    time::Duration,
 };
-use grpcio::{RpcStatus, RpcStatusCode, WriteFlags};
+
+use futures::{Sink, SinkExt};
+use grpcio::WriteFlags;
 use kvproto::{
     errorpb::{Error as PbError, *},
     logbackuppb::{FlushEvent, SubscribeFlushEventResponse},
     metapb::Region,
 };
 use pd_client::PdClient;
-use tikv_util::{box_err, defer, info, thread_name_prefix::BACKUP_STREAM_THREAD, warn};
+use tikv_util::{box_err, defer, thread_name_prefix::BACKUP_STREAM_THREAD, warn};
+use tokio::sync::{
+    mpsc::{self, Receiver, Sender, error::TrySendError},
+    oneshot,
+};
 use tracing::instrument;
 use txn_types::TimeStamp;
-use uuid::Uuid;
 
-use crate::{
-    annotate,
-    errors::{Error, Result},
-    future, metrics,
-    subscription_track::ResolveResult,
-};
+use crate::{collector::FlushResult, errors::Error, metrics, subscription_track::ResolveResult};
+
+#[derive(Debug)]
+pub enum RegionSet {
+    /// The universal set.
+    Universal,
+    /// A subset.
+    Regions(HashSet<(u64, u64)>),
+}
+
+#[allow(dead_code)]
+#[derive(Debug)]
+enum SampleCheckpoint {
+    NotFound {
+        region_id: u64,
+        region_epoch_version: u64,
+    },
+    EpochNotMatch {
+        region_id: u64,
+        region_epoch_version: u64,
+    },
+}
+
+impl SampleCheckpoint {
+    fn from_checkpoint_result(checkpoint: &GetCheckpointResult) -> Option<Self> {
+        match checkpoint {
+            GetCheckpointResult::EpochNotMatch { region, .. } => Some(Self::EpochNotMatch {
+                region_id: region.id,
+                region_epoch_version: region.get_region_epoch().get_version(),
+            }),
+            GetCheckpointResult::NotFound { id, .. } => Some(Self::NotFound {
+                region_id: id.region_id,
+                region_epoch_version: id.region_epoch_version,
+            }),
+            _ => None,
+        }
+    }
+}
 
 pub type RegionCheckpoints = HashMap<u64, LastFlushTsOfRegion>;
 
@@ -35,104 +74,145 @@ pub type RegionCheckpoints = HashMap<u64, LastFlushTsOfRegion>;
 #[derive(Default)]
 pub struct CheckpointManager {
     checkpoint_ts: RegionCheckpoints,
-    resolved_ts: RegionCheckpoints,
-    manager_handle: Option<Sender<SubscriptionOp>>,
 }
 
 impl std::fmt::Debug for CheckpointManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CheckpointManager")
             .field("checkpoints", &self.checkpoint_ts)
-            .field("resolved-ts", &self.resolved_ts)
             .finish()
     }
 }
 
-enum SubscriptionOp {
-    Add(Subscription),
-    Emit(Box<[FlushEvent]>),
-    Inspect(Box<dyn FnOnce(&SubscriptionManager) + Send>),
+pub type Subscription = grpcio::ServerStreamingSink<SubscribeFlushEventResponse>;
+type FlushReply = (Sender<FlushResult>, FlushResult);
+
+pub(crate) struct Notification {
+    events: Arc<[FlushEvent]>,
+    done: Option<oneshot::Sender<()>>,
 }
 
-pub struct SubscriptionManager {
-    subscribers: HashMap<Uuid, Subscription>,
-    input: Receiver<SubscriptionOp>,
+impl Notification {
+    fn complete(self) {
+        if let Some(done) = self.done {
+            let _ = done.send(());
+        }
+    }
 }
 
-impl SubscriptionManager {
-    pub async fn main_loop(mut self) {
-        info!("subscription manager started!");
-        defer! { info!("subscription manager exit.") }
-        while let Some(msg) = self.input.next().await {
-            metrics::ACTIVE_SUBSCRIPTION_NUMBER.set(self.subscribers.len() as _);
-            match msg {
-                SubscriptionOp::Add(sub) => {
-                    let uid = Uuid::new_v4();
-                    info!("log backup adding new subscriber"; "id" => %uid);
-                    self.subscribers.insert(uid, sub);
-                }
-                SubscriptionOp::Emit(events) => {
-                    self.emit_events(events).await;
-                }
-                SubscriptionOp::Inspect(f) => {
-                    f(&self);
-                }
+/// One RPC owns its sink. Only the Collector sends notifications to this queue.
+pub(crate) struct Subscriber<S> {
+    sink: S,
+    input: Receiver<Notification>,
+}
+
+impl<S: Sink<(SubscribeFlushEventResponse, WriteFlags), Error = grpcio::Error> + Unpin>
+    Subscriber<S>
+{
+    pub(crate) fn new(sink: S) -> (Sender<Notification>, Self) {
+        let (tx, input) = mpsc::channel(1024);
+        (tx, Self { sink, input })
+    }
+
+    pub(crate) async fn run(mut self, snapshot: Arc<[FlushEvent]>) {
+        metrics::ACTIVE_SUBSCRIPTION_NUMBER.inc();
+        defer! { metrics::ACTIVE_SUBSCRIPTION_NUMBER.dec() }
+        if let Err(err) = self.main_loop(snapshot).await {
+            self.input.close();
+            Error::from(err).report("sending subscription");
+            // FlushNow skips disconnected peers. A later publication may
+            // already be queued when the preceding send detects disconnect.
+            while let Some(notification) = self.input.recv().await {
+                notification.complete();
             }
         }
-        // NOTE: Maybe close all subscription streams here.
+    }
+
+    async fn main_loop(&mut self, snapshot: Arc<[FlushEvent]>) -> grpcio::Result<()> {
+        self.emit_events(&snapshot).await?;
+        drop(snapshot);
+        while let Some(notification) = self.next_notification().await? {
+            let result = self.emit_events(&notification.events).await;
+            // FlushNow waits for the local send attempt, even if the peer disconnected.
+            notification.complete();
+            result?;
+        }
+        Ok(())
+    }
+
+    async fn next_notification(&mut self) -> grpcio::Result<Option<Notification>> {
+        poll_fn(|cx| {
+            // grpcio polls the RPC close future in poll_ready. Register its
+            // waker even while idle so disconnects need no subsequent flush.
+            ready!(Pin::new(&mut self.sink).poll_ready(cx))?;
+            self.input.poll_recv(cx).map(Ok)
+        })
+        .await
     }
 
     #[instrument(skip_all, fields(length = events.len()))]
-    async fn emit_events(&mut self, events: Box<[FlushEvent]>) {
-        let mut canceled = vec![];
-        info!("log backup sending events"; "event_len" => %events.len(), "downstream" => %self.subscribers.len());
-        for (id, sub) in &mut self.subscribers {
-            let send_all = async {
-                for es in events.chunks(1024) {
-                    let mut resp = SubscribeFlushEventResponse::new();
-                    resp.set_events(es.to_vec().into());
-                    sub.feed((resp, WriteFlags::default())).await?;
-                }
-                sub.flush().await
-            };
-
-            if let Err(err) = send_all.await {
-                canceled.push(*id);
-                Error::from(err).report("sending subscription");
-            }
+    async fn emit_events(&mut self, events: &[FlushEvent]) -> grpcio::Result<()> {
+        if events.is_empty() {
+            return Ok(());
         }
-
-        for c in canceled {
-            self.remove_subscription(&c).await;
+        for es in events.chunks(1024) {
+            let mut resp = SubscribeFlushEventResponse::new();
+            resp.set_events(es.to_vec().into());
+            self.sink.feed((resp, WriteFlags::default())).await?;
         }
-    }
-
-    #[instrument(skip(self))]
-    async fn remove_subscription(&mut self, id: &Uuid) {
-        match self.subscribers.remove(id) {
-            Some(sub) => {
-                info!("client is gone, removing subscription"; "id" => %id);
-                // The stream is an endless stream -- we don't need to close it.
-                drop(sub);
-            }
-            None => {
-                warn!("BUG: the subscriber has been removed before we are going to remove it."; "id" => %id);
-            }
-        }
+        self.sink.flush().await
     }
 }
 
-// Note: can we make it more generic...?
-#[cfg(not(test))]
-pub type Subscription =
-    grpcio::ServerStreamingSink<kvproto::logbackuppb::SubscribeFlushEventResponse>;
+/// Enqueue in the Collector turn that published the checkpoints. Only the RPC
+/// reply waits for completion, so a stalled sink cannot stall the Collector.
+pub(crate) fn notify_subscribers<'a>(
+    subscribers: impl IntoIterator<Item = &'a Sender<Notification>>,
+    events: Arc<[FlushEvent]>,
+    reply: Option<FlushReply>,
+) {
+    let mut completions = Vec::new();
+    let mut full = false;
+    for tx in subscribers {
+        let (done, completion) = reply.as_ref().map(|_| oneshot::channel()).unzip();
+        match tx.try_send(Notification {
+            events: events.clone(),
+            done,
+        }) {
+            Ok(()) => completions.extend(completion),
+            // The Collector may still be waiting to reap this Subscriber.
+            Err(TrySendError::Closed(_)) => {}
+            Err(TrySendError::Full(_)) => {
+                full = true;
+                warn!("failed to queue checkpoint events"; "length" => events.len());
+            }
+        }
+    }
+    let Some((sender, mut result)) = reply else {
+        return;
+    };
+    if full {
+        result.error.get_or_insert_with(|| {
+            Box::new(Error::Other(box_err!("failed to queue flush notification")))
+        });
+    }
+    if completions.is_empty() {
+        let _ = sender.try_send(result);
+        return;
+    }
+    tokio::spawn(async move {
+        for done in completions {
+            if done.await.is_err() {
+                // The Collector or subscriber exited before attempting this notification.
+                result.error.get_or_insert_with(|| {
+                    Box::new(Error::Other(box_err!("flush notification canceled")))
+                });
+            }
+        }
+        let _ = sender.try_send(result);
+    });
+}
 
-#[cfg(test)]
-pub type Subscription = tests::MockSink;
-
-/// The result of getting a checkpoint.
-/// The possibility of failed to getting checkpoint is pretty high:
-/// because there is a gap between region leader change and flushing.
 #[derive(Debug)]
 pub enum GetCheckpointResult {
     Ok {
@@ -176,18 +256,41 @@ impl GetCheckpointResult {
 }
 
 impl CheckpointManager {
-    pub fn spawn_subscription_mgr(&mut self) -> future![()] {
-        let (tx, rx) = async_mpsc::channel(1024);
-        let sub = SubscriptionManager {
-            subscribers: Default::default(),
-            input: rx,
-        };
-        self.manager_handle = Some(tx);
-        sub.main_loop()
-    }
-
-    pub fn resolve_regions(&mut self, results: Vec<ResolveResult>) {
-        Self::merge_resolved(&mut self.resolved_ts, results);
+    pub(crate) fn get(&self, regions: &RegionSet) -> Vec<GetCheckpointResult> {
+        match regions {
+            RegionSet::Universal => self
+                .checkpoint_ts
+                .values()
+                .map(|c| GetCheckpointResult::ok(c.region.clone(), c.checkpoint))
+                .collect(),
+            RegionSet::Regions(rs) => {
+                const SAMPLE_COUNT: usize = 3;
+                let mut samples = Vec::with_capacity(SAMPLE_COUNT);
+                let checkpoints = rs
+                    .iter()
+                    .map(|(id, version)| {
+                        let checkpoint =
+                            self.get_from_region(RegionIdWithVersion::new(*id, *version));
+                        if samples.len() < SAMPLE_COUNT {
+                            if let Some(sample) =
+                                SampleCheckpoint::from_checkpoint_result(&checkpoint)
+                            {
+                                samples.push(sample);
+                            }
+                        }
+                        checkpoint
+                    })
+                    .collect::<Vec<_>>();
+                if !samples.is_empty() {
+                    warn!("log backup get region checkpoints has failed regions";
+                        "requested" => rs.len(),
+                        "checkpoint_count" => self.checkpoint_count(),
+                        "samples" => ?samples,
+                    );
+                }
+                checkpoints
+            }
+        }
     }
 
     pub(crate) fn merge_resolved(checkpoints: &mut RegionCheckpoints, results: Vec<ResolveResult>) {
@@ -196,28 +299,20 @@ impl CheckpointManager {
         }
     }
 
-    /// Hand the accumulated periodic resolves to this flush.
-    pub fn freeze(&mut self) -> RegionCheckpoints {
-        std::mem::take(&mut self.resolved_ts)
-    }
-
-    pub fn flush_and_notify(&mut self, checkpoints: RegionCheckpoints) {
+    pub(crate) fn publish(&mut self, checkpoints: RegionCheckpoints) {
         self.checkpoint_ts = checkpoints;
-        // Clippy doesn't know this iterator borrows `self.checkpoint_ts` :(
-        #[allow(clippy::needless_collect)]
-        let items = self
-            .checkpoint_ts
-            .values()
-            .cloned()
-            .map(|x| (x.region, x.checkpoint))
-            .collect::<Vec<_>>();
-        self.notify(items.into_iter());
     }
 
-    #[cfg(test)]
-    fn freeze_and_flush(&mut self) {
-        let checkpoints = self.freeze();
-        self.flush_and_notify(checkpoints);
+    pub(crate) fn events(&self) -> Arc<[FlushEvent]> {
+        self.checkpoint_ts
+            .values()
+            .map(|v| FlushEvent {
+                start_key: v.region.start_key.clone(),
+                end_key: v.region.end_key.clone(),
+                checkpoint: v.checkpoint.into_inner(),
+                ..Default::default()
+            })
+            .collect()
     }
 
     /// update a region checkpoint in need.
@@ -268,71 +363,6 @@ impl CheckpointManager {
         });
     }
 
-    pub fn add_subscriber(&mut self, sub: Subscription) -> BoxFuture<'static, Result<()>> {
-        let mgr = self.manager_handle.as_ref().cloned();
-        let initial_data = self
-            .checkpoint_ts
-            .values()
-            .map(|v| FlushEvent {
-                start_key: v.region.start_key.clone(),
-                end_key: v.region.end_key.clone(),
-                checkpoint: v.checkpoint.into_inner(),
-                ..Default::default()
-            })
-            .collect::<Box<[_]>>();
-
-        // NOTE: we cannot send the real error into the client directly because once
-        // we send the subscription into the sink, we cannot fetch it again :(
-        async move {
-            let mgr = mgr.ok_or(Error::Other(box_err!("subscription manager not get ready")));
-            let mut mgr = match mgr {
-                Ok(mgr) => mgr,
-                Err(err) => {
-                    sub.fail(RpcStatus::with_message(
-                        RpcStatusCode::UNAVAILABLE,
-                        "subscription manager not get ready.".to_owned(),
-                    ))
-                    .await
-                    .map_err(|err| {
-                        annotate!(err, "failed to send request to subscriber manager")
-                    })?;
-                    return Err(err);
-                }
-            };
-            mgr.send(SubscriptionOp::Add(sub))
-                .await
-                .map_err(|err| annotate!(err, "failed to send request to subscriber manager"))?;
-            mgr.send(SubscriptionOp::Emit(initial_data))
-                .await
-                .map_err(|err| {
-                    annotate!(err, "failed to send initial data to subscriber manager")
-                })?;
-            Ok(())
-        }
-        .boxed()
-    }
-
-    fn notify(&mut self, items: impl Iterator<Item = (Region, TimeStamp)>) {
-        if let Some(mgr) = self.manager_handle.as_mut() {
-            let r = items
-                .map(|(r, ts)| {
-                    let mut f = FlushEvent::new();
-                    f.set_checkpoint(ts.into_inner());
-                    f.set_start_key(r.start_key);
-                    f.set_end_key(r.end_key);
-                    f
-                })
-                .collect::<Box<[_]>>();
-            let event_size = r.len();
-            let res = mgr.try_send(SubscriptionOp::Emit(r));
-            // Note: perhaps don't batch in the channel but batch in the receiver side?
-            // If so, we can control the memory usage better.
-            if let Err(err) = res {
-                warn!("the channel is full, dropping some events."; "length" => %event_size, "err" => %err);
-            }
-        }
-    }
-
     /// get checkpoint from a region.
     pub fn get_from_region(&self, region: RegionIdWithVersion) -> GetCheckpointResult {
         let checkpoint = self.checkpoint_ts.get(&region.region_id);
@@ -348,37 +378,6 @@ impl CheckpointManager {
 
     pub fn checkpoint_count(&self) -> usize {
         self.checkpoint_ts.len()
-    }
-
-    /// get all checkpoints stored.
-    pub fn get_all(&self) -> Vec<LastFlushTsOfRegion> {
-        self.checkpoint_ts.values().cloned().collect()
-    }
-
-    pub fn get_resolved_ts(&self) -> Option<TimeStamp> {
-        self.resolved_ts.values().map(|x| x.checkpoint).min()
-    }
-
-    pub fn sync_with_subs_mgr<T: Send + 'static>(
-        &mut self,
-        f: impl FnOnce(&SubscriptionManager) -> T + Send + 'static,
-    ) -> T {
-        use std::sync::Mutex;
-
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let t = Arc::new(Mutex::new(None));
-        let tr = Arc::clone(&t);
-        self.manager_handle
-            .as_mut()
-            .unwrap()
-            .try_send(SubscriptionOp::Inspect(Box::new(move |x| {
-                *tr.lock().unwrap() = Some(f(x));
-                tx.send(()).unwrap();
-            })))
-            .unwrap();
-        rx.recv().unwrap();
-        let mut t = t.lock().unwrap();
-        t.take().unwrap()
     }
 }
 
@@ -471,11 +470,10 @@ pub(crate) async fn update_flush_safe_point(
 
 #[cfg(test)]
 pub mod tests {
-    use std::sync::{Arc, Mutex};
-
-    use futures::Sink;
-    use grpcio::{RpcStatus, RpcStatusCode};
+    use futures::{Sink, sink};
+    use grpcio::{RpcStatus, RpcStatusCode, WriteFlags};
     use kvproto::{logbackuppb::SubscribeFlushEventResponse, metapb::*};
+    use tokio::sync::{mpsc, oneshot};
     use txn_types::TimeStamp;
 
     use super::RegionIdWithVersion;
@@ -494,136 +492,122 @@ pub mod tests {
         r
     }
 
-    #[derive(Clone)]
-    pub struct MockSink(Arc<Mutex<MockSinkInner>>);
-
-    impl MockSink {
-        fn with_fail_once(code: RpcStatusCode) -> Self {
-            let mut failed = false;
-            let inner = MockSinkInner {
-                items: Vec::default(),
-                closed: false,
-                on_error: Box::new(move || {
-                    if failed {
-                        RpcStatusCode::OK
-                    } else {
-                        failed = true;
-                        code
-                    }
-                }),
-            };
-            Self(Arc::new(Mutex::new(inner)))
-        }
-
-        fn trivial() -> Self {
-            let inner = MockSinkInner {
-                items: Vec::default(),
-                closed: false,
-                on_error: Box::new(|| RpcStatusCode::OK),
-            };
-            Self(Arc::new(Mutex::new(inner)))
-        }
-
-        #[allow(clippy::unused_async)]
-        pub async fn fail(&self, status: RpcStatus) -> crate::errors::Result<()> {
-            panic!("failed in a case should never fail: {}", status);
-        }
-    }
-
-    struct MockSinkInner {
-        items: Vec<SubscribeFlushEventResponse>,
-        closed: bool,
-        on_error: Box<dyn FnMut() -> grpcio::RpcStatusCode + Send>,
-    }
-
-    impl Sink<(SubscribeFlushEventResponse, grpcio::WriteFlags)> for MockSink {
-        type Error = grpcio::Error;
-
-        fn poll_ready(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Result<(), Self::Error>> {
-            Ok(()).into()
-        }
-
-        fn start_send(
-            self: std::pin::Pin<&mut Self>,
-            item: (SubscribeFlushEventResponse, grpcio::WriteFlags),
-        ) -> Result<(), Self::Error> {
-            let mut guard = self.0.lock().unwrap();
-            let code = (guard.on_error)();
-            if code != RpcStatusCode::OK {
-                return Err(grpcio::Error::RpcFailure(RpcStatus::new(code)));
+    fn mock_sink(
+        mut gate: Option<oneshot::Receiver<()>>,
+    ) -> (
+        impl Sink<(SubscribeFlushEventResponse, WriteFlags), Error = grpcio::Error> + Unpin,
+        mpsc::UnboundedReceiver<SubscribeFlushEventResponse>,
+    ) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let sink = sink::unfold((), move |_, (resp, _)| {
+            tx.send(resp).unwrap();
+            let gate = gate.take();
+            async move {
+                if let Some(gate) = gate {
+                    gate.await.map_err(|_| {
+                        grpcio::Error::RpcFailure(RpcStatus::new(RpcStatusCode::CANCELLED))
+                    })?;
+                }
+                Ok(())
             }
-            guard.items.push(item.0);
-            Ok(())
-        }
-
-        fn poll_flush(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Result<(), Self::Error>> {
-            Ok(()).into()
-        }
-
-        fn poll_close(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Result<(), Self::Error>> {
-            let mut guard = self.0.lock().unwrap();
-            guard.closed = true;
-            Ok(()).into()
-        }
+        });
+        (Box::pin(sink), rx)
     }
 
-    fn simple_resolve_result() -> ResolveResult {
-        let mut region = Region::new();
-        region.set_id(42);
-        ResolveResult {
-            region,
-            checkpoint: 42.into(),
-            checkpoint_type: CheckpointType::MinTs,
-        }
+    fn flush_reply() -> (super::FlushReply, mpsc::Receiver<super::FlushResult>) {
+        let (tx, rx) = mpsc::channel(1);
+        (
+            (
+                tx,
+                super::FlushResult {
+                    task: "test".into(),
+                    error: None,
+                },
+            ),
+            rx,
+        )
     }
 
-    #[test]
-    fn test_rpc_sub() {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .build()
-            .unwrap();
+    #[tokio::test]
+    async fn test_flush_completion_waits_for_subscriber_without_blocking_collector() {
         let mut mgr = super::CheckpointManager::default();
-        rt.spawn(mgr.spawn_subscription_mgr());
-
-        let trivial_sink = MockSink::trivial();
-        rt.block_on(mgr.add_subscriber(trivial_sink.clone()))
-            .unwrap();
-
-        mgr.resolve_regions(vec![simple_resolve_result()]);
-        mgr.freeze_and_flush();
-        mgr.sync_with_subs_mgr(|_| {});
-        assert_eq!(trivial_sink.0.lock().unwrap().items.len(), 1);
+        mgr.update_region_checkpoint(&region(1, 1, 1), 42.into());
+        let (release, gate) = oneshot::channel();
+        let (slow, mut slow_rx) = mock_sink(Some(gate));
+        let (fast, mut fast_rx) = mock_sink(None);
+        let (a, slow) = super::Subscriber::new(slow);
+        let (b, fast) = super::Subscriber::new(fast);
+        let slow = tokio::spawn(slow.run(mgr.events()));
+        let fast = tokio::spawn(fast.run(mgr.events()));
+        assert_eq!(slow_rx.recv().await.unwrap().events[0].checkpoint, 42);
+        mgr.update_region_checkpoint(&region(1, 1, 1), 64.into());
+        let (reply, mut rx) = flush_reply();
+        super::notify_subscribers([&a, &b], mgr.events(), Some(reply));
+        // The slow subscriber is still sending its initial snapshot.
+        assert_eq!(fast_rx.recv().await.unwrap().events[0].checkpoint, 42);
+        assert_eq!(fast_rx.recv().await.unwrap().events[0].checkpoint, 64);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        release.send(()).unwrap();
+        assert!(rx.recv().await.unwrap().error.is_none());
+        assert_eq!(slow_rx.try_recv().unwrap().events[0].checkpoint, 64);
+        drop((a, b));
+        slow.await.unwrap();
+        fast.await.unwrap();
     }
 
-    #[test]
-    fn test_rpc_failure() {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .build()
-            .unwrap();
+    #[tokio::test]
+    async fn cancel_blocked_subscriber_releases_flush_waiter() {
         let mut mgr = super::CheckpointManager::default();
-        rt.spawn(mgr.spawn_subscription_mgr());
+        let (release, gate) = oneshot::channel();
+        let (sink, mut received) = mock_sink(Some(gate));
+        let (tx, sub) = super::Subscriber::new(sink);
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(sub.run(mgr.events()));
+        mgr.update_region_checkpoint(&region(1, 1, 1), 42.into());
+        let (reply, mut rx) = flush_reply();
+        super::notify_subscribers([&tx], mgr.events(), Some(reply));
+        received.recv().await.unwrap();
+        // Collector teardown must cancel an in-flight send without waiting
+        // for the peer or reporting a completed notification.
+        drop(tasks);
+        assert!(rx.recv().await.unwrap().error.is_some());
+        assert!(release.is_closed());
+    }
 
-        let error_sink = MockSink::with_fail_once(RpcStatusCode::INTERNAL);
-        rt.block_on(mgr.add_subscriber(error_sink.clone())).unwrap();
+    #[tokio::test]
+    async fn full_subscriber_queue_reports_flush_error() {
+        let mut mgr = super::CheckpointManager::default();
+        mgr.update_region_checkpoint(&region(1, 1, 1), 42.into());
+        let (tx, _rx) = mpsc::channel(1);
+        super::notify_subscribers([&tx], mgr.events(), None);
+        let (reply, mut rx) = flush_reply();
+        super::notify_subscribers([&tx], mgr.events(), Some(reply));
+        assert!(rx.recv().await.unwrap().error.is_some());
+    }
 
-        mgr.resolve_regions(vec![simple_resolve_result()]);
-        mgr.freeze_and_flush();
-        assert_eq!(mgr.sync_with_subs_mgr(|item| { item.subscribers.len() }), 0);
-        let sink = error_sink.0.lock().unwrap();
-        assert_eq!(sink.items.len(), 0);
-        // The stream shouldn't be closed when exit by a failure.
-        assert_eq!(sink.closed, false);
+    #[tokio::test]
+    async fn test_rpc_failure() {
+        let mut mgr = super::CheckpointManager::default();
+        let (fail, gate) = oneshot::channel();
+        let (sink, mut received) = mock_sink(Some(gate));
+        let (tx, sub) = super::Subscriber::new(sink);
+        let worker = tokio::spawn(sub.run(mgr.events()));
+        mgr.update_region_checkpoint(&region(1, 1, 1), 42.into());
+        let (reply, mut rx) = flush_reply();
+        super::notify_subscribers([&tx], mgr.events(), Some(reply));
+        received.recv().await.unwrap();
+        // A second publication can be queued while the first one is still
+        // sending. The disconnected peer must be skipped for both replies.
+        let (next_reply, mut next_rx) = flush_reply();
+        super::notify_subscribers([&tx], mgr.events(), Some(next_reply));
+        drop(fail);
+        worker.await.unwrap();
+        assert!(tx.is_closed());
+        assert!(rx.recv().await.unwrap().error.is_none());
+        assert!(next_rx.recv().await.unwrap().error.is_none());
     }
 
     fn resolve(id: u64, version: u64, ts: u64) -> ResolveResult {
@@ -637,17 +621,20 @@ pub mod tests {
     #[test]
     fn test_flush() {
         let mut mgr = super::CheckpointManager::default();
-        mgr.resolve_regions(vec![
-            resolve(1, 32, 8),
-            resolve(2, 34, 15),
-            resolve(2, 35, 16),
-            resolve(2, 35, 14),
-        ]);
-        let frozen = mgr.freeze();
+        let mut frozen = Default::default();
+        super::CheckpointManager::merge_resolved(
+            &mut frozen,
+            vec![
+                resolve(1, 32, 8),
+                resolve(2, 34, 15),
+                resolve(2, 35, 16),
+                resolve(2, 35, 14),
+            ],
+        );
         let r = mgr.get_from_region(RegionIdWithVersion::new(1, 32));
         assert!(matches!(r, GetCheckpointResult::NotFound { .. }));
 
-        mgr.flush_and_notify(frozen);
+        mgr.publish(frozen);
         let r = mgr.get_from_region(RegionIdWithVersion::new(1, 32));
         assert!(
             matches!(r, GetCheckpointResult::Ok { checkpoint , .. } if checkpoint.into_inner() == 8)
@@ -656,7 +643,7 @@ pub mod tests {
         assert!(
             matches!(r, GetCheckpointResult::Ok { checkpoint , .. } if checkpoint.into_inner() == 16)
         );
-        mgr.freeze_and_flush();
+        mgr.publish(Default::default());
         let r = mgr.get_from_region(RegionIdWithVersion::new(1, 32));
         assert!(matches!(r, GetCheckpointResult::NotFound { .. }));
     }

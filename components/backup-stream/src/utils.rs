@@ -4,15 +4,10 @@ use core::pin::Pin;
 use std::{
     borrow::Borrow,
     cell::RefCell,
-    collections::{BTreeMap, HashMap, hash_map::RandomState},
-    future::Future,
+    collections::BTreeMap,
     ops::{Bound, RangeBounds},
     path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    task::{Context, Waker},
+    task::Context,
     time::Duration,
 };
 
@@ -36,7 +31,6 @@ use tikv_util::{
 use tokio::{
     fs::File,
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter},
-    sync::{Mutex, RwLock},
 };
 use txn_types::{Key, Lock, LockType};
 
@@ -179,13 +173,6 @@ impl StopWatch {
         elapsed
     }
 }
-
-/// Slot is a shareable slot in the slot map.
-pub type Slot<T> = Mutex<T>;
-
-/// SlotMap is a trivial concurrent map which sharding over each key.
-/// NOTE: Maybe we can use dashmap for replacing the RwLock.
-pub type SlotMap<K, V, S = RandomState> = RwLock<HashMap<K, Slot<V>, S>>;
 
 /// Like `..=val`(a.k.a. `RangeToInclusive`), but allows `val` being a reference
 /// to DSTs.
@@ -446,75 +433,6 @@ pub fn should_track_lock(l: &Lock) -> bool {
         // (i.e. won't break the integration of data between [Lock.start_ts, get_ts()))
         // it is safe for ignoring them and advancing resolved_ts.
         LockType::Lock | LockType::Pessimistic | LockType::Shared => false,
-    }
-}
-
-pub struct FutureWaitGroup {
-    running: AtomicUsize,
-    wakers: std::sync::Mutex<Vec<Waker>>,
-}
-
-pub struct Work(Arc<FutureWaitGroup>);
-
-impl Drop for Work {
-    fn drop(&mut self) {
-        self.0.work_done();
-    }
-}
-
-pub struct WaitAll<'a>(&'a FutureWaitGroup);
-
-impl Future for WaitAll<'_> {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // Fast path: nothing to wait.
-        let running = self.0.running.load(Ordering::SeqCst);
-        if running == 0 {
-            return Poll::Ready(());
-        }
-
-        // <1>
-        let mut callbacks = self.0.wakers.lock().unwrap();
-        callbacks.push(cx.waker().clone());
-        let running = self.0.running.load(Ordering::SeqCst);
-        // Unlikely path: if all background tasks finish at <1>, there will be a long
-        // period that nobody will wake the `wakers` even the condition is ready.
-        // We need to help ourselves here.
-        if running == 0 {
-            callbacks.drain(..).for_each(|w| w.wake());
-        }
-        Poll::Pending
-    }
-}
-
-impl FutureWaitGroup {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            running: AtomicUsize::new(0),
-            wakers: Default::default(),
-        })
-    }
-
-    fn work_done(&self) {
-        let last = self.running.fetch_sub(1, Ordering::SeqCst);
-        if last == 1 {
-            self.wakers.lock().unwrap().drain(..).for_each(|x| {
-                x.wake();
-            })
-        }
-    }
-
-    /// wait until all running tasks done.
-    pub fn wait(&self) -> WaitAll<'_> {
-        WaitAll(self)
-    }
-
-    /// make a work, as long as the return value held, mark a work in the group
-    /// is running.
-    pub fn work(self: Arc<Self>) -> Work {
-        self.running.fetch_add(1, Ordering::SeqCst);
-        Work(self)
     }
 }
 
@@ -880,24 +798,14 @@ impl<D: std::fmt::Debug, T: Iterator<Item = D>> std::fmt::Debug for DebugIter<D,
 
 #[cfg(test)]
 mod test {
-    use std::{
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        },
-        time::Duration,
-    };
-
     use engine_traits::WriteOptions;
-    use futures::executor::block_on;
     use kvproto::metapb::{Region, RegionEpoch};
     use log_wrappers::RedactOption;
     use tokio::io::{AsyncWriteExt, BufReader};
 
     use crate::utils::{
         BACKUP_META_FLAG_PREFIX, BACKUP_META_MAX_TS_PREFIX, BACKUP_META_MIN_BEGIN_TS_PREFIX,
-        BACKUP_META_MIN_TS_PREFIX, FutureWaitGroup, SegmentMap, is_in_range,
-        parse_backupmeta_filename,
+        BACKUP_META_MIN_TS_PREFIX, SegmentMap, is_in_range, parse_backupmeta_filename,
     };
 
     #[test]
@@ -1047,73 +955,6 @@ mod test {
         assert!(!tree.is_overlapping((&9, &10)));
         assert!(tree.is_overlapping((&2, &10)));
         assert!(tree.is_overlapping((&0, &9999999)));
-    }
-
-    #[test]
-    fn test_wait_group() {
-        #[derive(Debug)]
-        struct Case {
-            bg_task: usize,
-            repeat: usize,
-        }
-
-        fn run_case(c: Case) {
-            let wg = FutureWaitGroup::new();
-            for i in 0..c.repeat {
-                let cnt = Arc::new(AtomicUsize::new(c.bg_task));
-                for _ in 0..c.bg_task {
-                    let cnt = cnt.clone();
-                    let work = wg.clone().work();
-                    tokio::spawn(async move {
-                        cnt.fetch_sub(1, Ordering::SeqCst);
-                        drop(work);
-                    });
-                }
-                block_on(tokio::time::timeout(Duration::from_secs(20), wg.wait())).unwrap();
-                assert_eq!(cnt.load(Ordering::SeqCst), 0, "{:?}@{}", c, i,);
-            }
-        }
-
-        let cases = [
-            Case {
-                bg_task: 200000,
-                repeat: 1,
-            },
-            Case {
-                bg_task: 65535,
-                repeat: 1,
-            },
-            Case {
-                bg_task: 512,
-                repeat: 1,
-            },
-            Case {
-                bg_task: 16,
-                repeat: 10000,
-            },
-            Case {
-                bg_task: 2,
-                repeat: 100000,
-            },
-            Case {
-                bg_task: 1,
-                repeat: 100000,
-            },
-            Case {
-                bg_task: 0,
-                repeat: 1,
-            },
-        ];
-
-        let pool = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_time()
-            .build()
-            .unwrap();
-        let _guard = pool.handle().enter();
-        for case in cases {
-            run_case(case)
-        }
     }
 
     #[test]

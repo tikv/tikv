@@ -15,7 +15,7 @@ use std::{
 
 use async_compression::futures::write::ZstdDecoder;
 use backup_stream::{
-    BackupStreamGrpcService, BackupStreamResolver, Endpoint, GetCheckpointResult,
+    BackupStreamGrpcService, BackupStreamResolver, Endpoint, GetCheckpointResult, ObserveOp,
     RegionCheckpointOperation, RegionSet, Task,
     errors::Result,
     metadata::{
@@ -606,6 +606,60 @@ impl Suite {
         for (k, v) in self.log_backup_cli.iter() {
             cb(*k, v)
         }
+    }
+
+    /// Drive one independent resolve when a test needs a specific checkpoint.
+    /// Returning means the resolve is queued ahead of the next collector event.
+    pub fn resolve_regions(&self) {
+        // Production resolves may run during a scan. These tests need a
+        // checkpoint that covers all initial data before forcing a flush.
+        assert!(self.wait_with_timeout(|ep| ep.initial_scan_finished(), Duration::from_secs(15)));
+        let min_ts = block_on(self.cluster.pd_client.get_tso()).unwrap();
+        let (done, rx) = std::sync::mpsc::channel();
+        for worker in self.endpoints.values() {
+            let sched = worker.scheduler();
+            let done = done.clone();
+            let resolve = move |instance_id| {
+                let sched = sched.clone();
+                let done = done.clone();
+                let start_time = tikv_util::time::Instant::now();
+                ObserveOp::ResolveRegions {
+                    min_ts,
+                    callback: Box::new(move |resolved| {
+                        sched
+                            .schedule(Task::RegionCheckpointsOp(
+                                RegionCheckpointOperation::Resolved {
+                                    instance_id,
+                                    resolved,
+                                    start_time,
+                                },
+                            ))
+                            .unwrap();
+                        done.send(()).unwrap();
+                    }),
+                }
+            };
+            worker
+                .scheduler()
+                .schedule(Task::Sync(
+                    Box::new(|| ()),
+                    Box::new(move |this| {
+                        let ep = this.downcast_mut::<TestEndpoint>().unwrap();
+                        let handler = ep
+                            .range_router
+                            .select_task_handler(TaskSelector::All.reference())
+                            .next()
+                            .unwrap();
+                        ep.on_modify_observe(resolve(handler.instance_id()));
+                        true
+                    }),
+                ))
+                .unwrap();
+        }
+        for _ in &self.endpoints {
+            rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        }
+        self.sync();
     }
 
     pub fn force_flush_files(&self, task: &str) {
