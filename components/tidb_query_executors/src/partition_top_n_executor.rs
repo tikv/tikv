@@ -53,6 +53,10 @@ pub struct BatchPartitionTopNExecutor<Src: BatchExecutor> {
     /// Rows returned so far, compared against `paging_size`.
     emitted_rows: usize,
 
+    /// False when a TopN above holds back its output until its input ends.
+    /// Stopping for paging would then cut its input short.
+    stop_for_paging: bool,
+
     context: EvalContext,
     src: Src,
 }
@@ -90,6 +94,7 @@ impl<Src: BatchExecutor> BatchPartitionTopNExecutor<Src> {
             order_is_desc: order_is_desc.into_boxed_slice(),
             n,
             emitted_rows: 0,
+            stop_for_paging: true,
 
             context: EvalContext::default(),
             src,
@@ -129,6 +134,7 @@ impl<Src: BatchExecutor> BatchPartitionTopNExecutor<Src> {
             order_is_desc: order_is_desc.into_boxed_slice(),
             n,
             emitted_rows: 0,
+            stop_for_paging: true,
 
             context: EvalContext::new(config),
             src,
@@ -142,6 +148,7 @@ impl<Src: BatchExecutor> BatchPartitionTopNExecutor<Src> {
         order_exprs_def: Vec<Expr>,
         order_is_desc: Vec<bool>,
         n: usize,
+        stop_for_paging: bool,
     ) -> Result<Self> {
         assert_eq!(order_exprs_def.len(), order_is_desc.len());
 
@@ -185,6 +192,7 @@ impl<Src: BatchExecutor> BatchPartitionTopNExecutor<Src> {
             order_is_desc: order_is_desc.into_boxed_slice(),
             n,
             emitted_rows: 0,
+            stop_for_paging,
             context: EvalContext::new(config),
             src,
             last_partition_key: None,
@@ -292,7 +300,8 @@ impl<Src: BatchExecutor> BatchPartitionTopNExecutor<Src> {
         // page resumes after the rows already scanned. Return the rows still in
         // the heap with this page, or they would be lost.
         if let Some(paging_size) = self.context.cfg.paging_size {
-            if src_is_drained.is_remain()
+            if self.stop_for_paging
+                && src_is_drained.is_remain()
                 && self.emitted_rows + result.rows_len() >= paging_size as usize
             {
                 src_is_drained = BatchExecIsDrain::PagingDrain;
