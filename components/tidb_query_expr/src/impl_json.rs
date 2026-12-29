@@ -82,31 +82,26 @@ fn json_array_append(args: &[ScalarValueRef]) -> Result<Option<Json>> {
         let path: Option<BytesRef> = chunk[0].as_bytes();
         let value: Option<JsonRef> = chunk[1].as_json();
 
+        let path = [try_opt!(parse_json_path(path))];
+        let Some(elem) = base.as_ref().extract(&path)? else {
+            continue;
+        };
+
         let value = value
             .as_ref()
             .map_or(Json::none(), |json| Ok(json.to_owned()))?;
-        // extract the element from the path, then merge the value into the element
-        // 1. extrace the element from the path
-        let tmp_path_expr_list = vec![try_opt!(parse_json_path(path))];
-        let element: Option<Json> = base.as_ref().extract(&tmp_path_expr_list)?;
-        // 2. merge the value into the element
-        if let Some(elem) = element {
-            // if both elem and value are json object, wrap elem into a vector
-            if elem.get_type() == JsonType::Object && value.get_type() == JsonType::Object {
-                let array_json: Json = Json::from_array(vec![elem.clone()])?;
-                let tmp_values = vec![array_json.as_ref(), value.as_ref()];
-                let tmp_value = Json::merge(tmp_values)?;
-                base =
-                    base.as_ref()
-                        .modify(&tmp_path_expr_list, vec![tmp_value], ModifyType::Set)?;
-            } else {
-                let tmp_values = vec![elem.as_ref(), value.as_ref()];
-                let tmp_value = Json::merge(tmp_values)?;
-                base =
-                    base.as_ref()
-                        .modify(&tmp_path_expr_list, vec![tmp_value], ModifyType::Set)?;
+        // Json::merge flattens arrays and combines adjacent objects. In either
+        // case, wrap the value so it is appended as a single element.
+        let value = match (elem.get_type(), value.get_type()) {
+            (_, JsonType::Array) | (JsonType::Object, JsonType::Object) => {
+                Json::from_array(vec![value])?
             }
-        }
+            _ => value,
+        };
+        let appended = Json::merge(vec![elem.as_ref(), value.as_ref()])?;
+        base = base
+            .as_ref()
+            .modify(&path, vec![appended], ModifyType::Set)?;
     }
     Ok(Some(base))
 }
@@ -1709,6 +1704,33 @@ mod tests {
                     Some(Json::from_str(r#""y""#).unwrap()).into(),
                 ],
                 Some(r#"{"a": 1, "b": [2, 3], "c": [4, "y"]}"#.parse().unwrap()),
+            ),
+            // The appended value is a single element, even when it is an array.
+            (
+                vec![
+                    Some(Json::from_str("[1]").unwrap()).into(),
+                    Some(b"$".to_vec()).into(),
+                    Some(Json::from_str("[2, 3]").unwrap()).into(),
+                ],
+                Some("[1, [2, 3]]".parse().unwrap()),
+            ),
+            (
+                vec![
+                    Some(Json::from_str(r#"{"a": []}"#).unwrap()).into(),
+                    Some(b"$.a".to_vec()).into(),
+                    Some(Json::from_str("[]").unwrap()).into(),
+                ],
+                Some(r#"{"a": [[]]}"#.parse().unwrap()),
+            ),
+            (
+                vec![
+                    Some(Json::from_str(r#"{"a": 1}"#).unwrap()).into(),
+                    Some(b"$.a".to_vec()).into(),
+                    Some(Json::from_str("[2]").unwrap()).into(),
+                    Some(b"$.a[1]".to_vec()).into(),
+                    Some(Json::from_str("[3, 4]").unwrap()).into(),
+                ],
+                Some(r#"{"a": [1, [2, [3, 4]]]}"#.parse().unwrap()),
             ),
             // Following tests come from MySQL test.
             (
