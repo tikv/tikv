@@ -145,6 +145,19 @@ impl<E: Engine> Tracker<E> {
         self.current_stage = TrackerState::Scheduled(now);
     }
 
+    /// Records wait time spent acquiring a concurrency permit before taking a
+    /// snapshot so it is accounted under suspend wait rather than snapshot
+    /// wait.
+    pub fn on_pre_snapshot_suspend_finished(&mut self) {
+        if let TrackerState::Scheduled(at) = self.current_stage {
+            let now = Instant::now();
+            self.total_suspend_time += now - at;
+            self.current_stage = TrackerState::Scheduled(now);
+        } else {
+            unreachable!()
+        }
+    }
+
     pub fn on_snapshot_finished(&mut self) {
         if let TrackerState::Scheduled(at) = self.current_stage {
             let now = Instant::now();
@@ -234,11 +247,12 @@ impl<E: Engine> Tracker<E> {
     /// Get ExecDetail according to previous collected metrics.
     /// TiDB asks for ExecDetail to be printed in its log.
     pub fn get_exec_details(&self) -> (kvrpcpb::ExecDetails, kvrpcpb::ExecDetailsV2) {
-        if let TrackerState::ItemFinished(_) = self.current_stage {
-            // TODO: Separate process time and suspend time
-            self.exec_details(self.total_process_time, self.total_suspend_time)
-        } else {
-            unreachable!()
+        match self.current_stage {
+            TrackerState::AllItemsBegan | TrackerState::ItemFinished(_) => {
+                // TODO: Separate process time and suspend time
+                self.exec_details(self.total_process_time, self.total_suspend_time)
+            }
+            _ => unreachable!(),
         }
     }
 
