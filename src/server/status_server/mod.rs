@@ -41,7 +41,7 @@ use lazy_static::lazy_static;
 use metrics::STATUS_REQUEST_DURATION;
 use online_config::OnlineConfig;
 use openssl::{
-    ssl::{Ssl, SslAcceptor, SslContext, SslFiletype, SslMethod, SslVerifyMode},
+    ssl::{Ssl, SslAcceptor, SslContext, SslFiletype, SslMethod, SslOptions, SslVerifyMode},
     x509::X509,
 };
 use profile::*;
@@ -1166,6 +1166,8 @@ fn ip_address_from_bytes(bytes: &[u8]) -> Option<IpAddr> {
 
 fn tls_acceptor(security_config: &SecurityConfig) -> Result<SslAcceptor> {
     let mut acceptor = SslAcceptor::mozilla_modern(SslMethod::tls())?;
+    // Re-enable TLS 1.3 while preserving mozilla_modern's TLS 1.2 cipher list.
+    acceptor.clear_options(SslOptions::NO_TLSV1_3);
     acceptor.set_ca_file(&security_config.ca_path)?;
     acceptor.set_certificate_chain_file(&security_config.cert_path)?;
     acceptor.set_private_key_file(&security_config.key_path, SslFiletype::PEM)?;
@@ -1459,7 +1461,7 @@ mod tests {
     use hyper_openssl::HttpsConnector;
     use in_memory_engine::{InMemoryEngineConfig, InMemoryEngineContext, RegionCacheMemoryEngine};
     use online_config::OnlineConfig;
-    use openssl::ssl::{SslConnector, SslFiletype, SslMethod};
+    use openssl::ssl::{SslConnector, SslFiletype, SslMethod, SslVersion};
     use raftstore::store::region_meta::RegionMeta;
     use security::SecurityConfig;
     use service::service_manager::GrpcServiceManager;
@@ -1552,8 +1554,7 @@ mod tests {
         do_test_security_status_service(HashSet::default(), allowed_san, false);
     }
 
-    #[test]
-    fn test_half_open_tls_handshake_does_not_block_accept() {
+    fn start_tls_status_server() -> StatusServer<MockRouter> {
         let mut status_server = StatusServer::new(
             1,
             ConfigController::default(),
@@ -1566,18 +1567,17 @@ mod tests {
         )
         .unwrap();
         status_server.start("127.0.0.1:0".to_owned()).unwrap();
-        let _half_open = TcpStream::connect(status_server.listening_addr()).unwrap();
+        status_server
+    }
 
+    fn assert_tls_metrics(status_server: &StatusServer<MockRouter>, version: Option<SslVersion>) {
         let mut connector = HttpConnector::new();
         connector.enforce_http(false);
         let mut ssl = SslConnector::builder(SslMethod::tls()).unwrap();
-        ssl.set_ca_file(format!(
-            "{}",
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("components/test_util/data/ca.pem")
-                .display()
-        ))
-        .unwrap();
+        ssl.set_ca_file(&status_server.security_config.ca_path)
+            .unwrap();
+        ssl.set_min_proto_version(version).unwrap();
+        ssl.set_max_proto_version(version).unwrap();
         let ssl = HttpsConnector::with_connector(connector, ssl).unwrap();
         let client = Client::builder().build::<_, Body>(ssl);
         let uri = Uri::builder()
@@ -1590,11 +1590,27 @@ mod tests {
         let handle = status_server.thread_pool.spawn(async move {
             let res = tokio::time::timeout(Duration::from_secs(3), client.get(uri))
                 .await
-                .expect("status request timed out behind a half-open TLS handshake")
+                .expect("TLS metrics request timed out")
                 .unwrap();
             assert_eq!(res.status(), StatusCode::OK);
         });
         block_on(handle).unwrap();
+    }
+
+    #[test]
+    fn test_status_service_tls_versions() {
+        let status_server = start_tls_status_server();
+        for version in [SslVersion::TLS1_2, SslVersion::TLS1_3] {
+            assert_tls_metrics(&status_server, Some(version));
+        }
+        status_server.stop();
+    }
+
+    #[test]
+    fn test_half_open_tls_handshake_does_not_block_accept() {
+        let status_server = start_tls_status_server();
+        let _half_open = TcpStream::connect(status_server.listening_addr()).unwrap();
+        assert_tls_metrics(&status_server, None);
         status_server.stop();
     }
 
