@@ -29,6 +29,7 @@ use crate::resource_metering::test_suite::MockReceiverServer;
 #[test]
 #[ignore = "the case is unstable, ref #11765"]
 pub fn test_read_keys() {
+    let _guard = super::lock_resource_metering_test();
     // Create & start receiver server.
     let (tx, rx) = unbounded();
     let mut server = MockReceiverServer::new(tx);
@@ -151,6 +152,7 @@ fn recv_read_keys(rx: &Receiver<Vec<ResourceUsageRecord>>) -> u32 {
 #[test]
 #[ignore = "the case is unstable, ref #11765"]
 fn test_read_keys_coprocessor() {
+    let _guard = super::lock_resource_metering_test();
     // Start resource metering.
     let mut cfg = resource_metering::Config::default();
     cfg.precision = ReadableDuration::millis(100);
