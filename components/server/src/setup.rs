@@ -27,9 +27,6 @@ use tikv_util::{self, config, logger, sys::thread::StdThreadBuildWrapper};
 // A workaround for checking if log is initialized.
 pub static LOG_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
-// How long `fatal!` waits for the async logger before exiting anyway.
-pub const FATAL_LOG_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
-
 // The info log file names does not end with ".log" since it conflict with
 // rocksdb WAL files.
 pub const DEFAULT_ROCKSDB_LOG_FILE: &str = "rocksdb.info";
@@ -47,11 +44,8 @@ macro_rules! fatal {
         } else {
             eprintln!($lvl $(, $arg)*);
         }
-        // Flushes the async logger, otherwise the line above can be lost.
-        ::tikv_util::logger::exit_process_after_best_effort_flush(
-            $crate::setup::FATAL_LOG_FLUSH_TIMEOUT,
-            1,
-        )
+        slog_global::clear_global();
+        ::std::process::exit(1)
     })
 }
 
