@@ -164,8 +164,7 @@ pub fn to_tirocks_opt(iter_opt: engine_traits::IterOptions) -> ReadOptions {
     } else if iter_opt.prefix_same_as_start() {
         opt.set_prefix_same_as_start(true);
     }
-    // TODO: enable it.
-    opt.set_adaptive_readahead(false);
+    opt.set_adaptive_readahead(iter_opt.adaptive_readahead());
 
     if iter_opt.hint_min_ts().is_some() || iter_opt.hint_max_ts().is_some() {
         opt.set_table_filter(TsFilter::new(
