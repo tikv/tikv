@@ -633,8 +633,9 @@ impl WaiterManager {
                 // When deadlock detected on a shared lock, some wait-for entries might have
                 // been registered to the detect table. So do clean up here to avoid those
                 // entries causing false-positive deadlock errors.
-                self.detector_scheduler
-                    .clean_up_wait_for(waiter_ts, waiter.wait_info.clone());
+                if let Some(edge) = waiter.registered_edge.clone() {
+                    self.detector_scheduler.clean_up_wait_for(waiter_ts, edge);
+                }
             }
             waiter.cancel_for_deadlock(lock, key, deadlock_key_hash, wait_chain);
         }
