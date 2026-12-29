@@ -1138,7 +1138,7 @@ impl<E: Engine> Endpoint<E> {
             tracker.on_begin_all_items();
 
             loop {
-                let result = {
+                let (result, logical_bytes) = {
                     tracker.on_begin_item();
 
                     let result = track(
@@ -1149,19 +1149,16 @@ impl<E: Engine> Endpoint<E> {
 
                     let mut storage_stats = Statistics::default();
                     handler.collect_scan_statistics(&mut storage_stats);
+                    let logical_bytes = storage_stats.processed_size as u64;
                     tracker.on_finish_item(Some(storage_stats));
 
-                    result
+                    (result, logical_bytes)
                 };
 
                 match result {
                     Err(e) => {
                         let (exec_details, exec_details_v2) = tracker.get_item_exec_details();
-                        record_logical_read_bytes(
-                            exec_details_v2
-                                .get_scan_detail_v2()
-                                .processed_versions_size,
-                        );
+                        record_logical_read_bytes(logical_bytes);
                         let mut resp = make_error_response(e);
                         resp.set_exec_details(exec_details);
                         resp.set_exec_details_v2(exec_details_v2);
@@ -1187,7 +1184,7 @@ impl<E: Engine> Endpoint<E> {
                                 .saturating_add(resp_size);
                         });
                         let (exec_details, exec_details_v2) = tracker.get_item_exec_details();
-                        record_logical_read_bytes(exec_details_v2.get_scan_detail_v2().processed_versions_size);
+                        record_logical_read_bytes(logical_bytes);
                         resp.set_exec_details(exec_details);
                         resp.set_exec_details_v2(exec_details_v2);
                         yield resp;
