@@ -355,6 +355,7 @@ Companion docs:
 - `src/storage.md`
 - `PERFORMANCE_CRITICAL_PATH.md`
 - `components/batch-system.md`
+- [`components/ptp-lease-fencing.md`](ptp-lease-fencing.md)
 
 ## Glossary
 
