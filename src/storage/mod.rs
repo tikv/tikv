@@ -97,8 +97,8 @@ use resource_control::{
     update_background_egress,
 };
 use resource_metering::{
-    FutureExt, ResourceTagFactory, record_logical_read_bytes, record_network_in_bytes,
-    record_network_out_bytes,
+    FutureExt, ResourceTagFactory, is_raw_point_range, record_logical_read_bytes,
+    record_network_in_bytes, record_network_out_bytes,
 };
 use tikv_kv::{OnAppliedCb, SnapshotExt};
 use tikv_util::{
@@ -174,6 +174,92 @@ macro_rules! check_key_size {
 /// Storage for Api V1
 /// To be convenience for test cases unrelated to RawKV.
 pub type StorageApiV1<E, L> = Storage<E, L, ApiV1>;
+
+// Decode only the two extremes of the batch. Appending zero to the upper
+// bound includes the last requested key in the half-open range.
+fn txn_raw_batch_get_ranges(keys: &[Key]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let Some((first, rest)) = keys.split_first() else {
+        return Vec::new();
+    };
+    let (mut min, mut max) = (first, first);
+    for key in rest {
+        if key.as_encoded() < min.as_encoded() {
+            min = key;
+        } else if key.as_encoded() > max.as_encoded() {
+            max = key;
+        }
+    }
+    if min.as_encoded() == max.as_encoded() {
+        return Vec::new();
+    }
+    let (Ok(min), Ok(mut max)) = (min.to_raw(), max.to_raw()) else {
+        return Vec::new();
+    };
+    max.push(0);
+    vec![(min, max)]
+}
+
+fn txn_raw_batch_get_command_ranges(requests: &[GetRequest]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let Some((first, rest)) = requests.split_first() else {
+        return Vec::new();
+    };
+    let target = |req: &GetRequest| {
+        let ctx = req.get_context();
+        let peer = ctx.get_peer();
+        (peer.get_store_id(), ctx.get_region_id(), peer.get_id())
+    };
+    let first_target = target(first);
+    let (mut min, mut max) = (first.get_key(), first.get_key());
+    for req in rest {
+        if target(req) != first_target {
+            return Vec::new();
+        }
+        min = min.min(req.get_key());
+        max = max.max(req.get_key());
+    }
+    if min == max {
+        return Vec::new();
+    }
+    let mut end = max.to_vec();
+    end.push(0);
+    vec![(min.to_vec(), end)]
+}
+
+// Normalizes transactional scan bounds to forward raw bounds for load split
+// attribution. Absent bounds are encoded as empty. An explicitly empty
+// exclusive upper bound defines an empty range and omits attribution.
+fn txn_raw_key_range(
+    start_key: Option<&Key>,
+    end_key: Option<&Key>,
+    reverse_scan: bool,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    if start_key.is_none() && end_key.is_none() {
+        return None;
+    }
+    let (lower, upper) = if reverse_scan {
+        (end_key, start_key)
+    } else {
+        (start_key, end_key)
+    };
+    let lower = match lower {
+        Some(key) => key.to_raw().ok()?,
+        None => Vec::new(),
+    };
+    let upper = match upper {
+        Some(key) => {
+            let raw = key.to_raw().ok()?;
+            if raw.is_empty() || raw <= lower {
+                return None;
+            }
+            raw
+        }
+        None => Vec::new(),
+    };
+    if is_raw_point_range(&lower, &upper) {
+        return None;
+    }
+    Some((lower, upper))
+}
 
 /// [`Storage`](Storage) implements transactional KV APIs and raw KV APIs on a
 /// given [`Engine`]. An [`Engine`] provides low level KV functionality.
@@ -650,10 +736,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             )
         });
         let priority_tag = get_priority_tag(priority);
-        let resource_tag = self.resource_tag_factory.new_tag_with_key_ranges(
-            &ctx,
-            vec![(key.as_encoded().to_vec(), key.as_encoded().to_vec())],
-        );
+        let resource_tag = self.resource_tag_factory.new_tag(&ctx);
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
         let busy_threshold = Duration::from_millis(ctx.busy_threshold_ms as u64);
@@ -841,42 +924,36 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         begin_instant: Instant,
     ) -> impl Future<Output = Result<()>> {
         const CMD: CommandKind = CommandKind::batch_get_command;
-        // all requests in a batch have the same region, epoch, term, replica_read
-        let priority = requests[0].get_context().get_priority();
-        let metadata =
-            TaskMetadata::from_ctx(requests[0].get_context().get_resource_control_context());
-        let resource_group_name = requests[0]
-            .get_context()
-            .get_resource_control_context()
-            .get_resource_group_name();
-        let group_priority = requests[0]
-            .get_context()
-            .get_resource_control_context()
-            .get_override_priority();
+        let Some(first) = requests.first() else {
+            return FuturesEither::Left(future::ok(()));
+        };
+        let ctx = first.get_context();
+        let priority = ctx.get_priority();
+        let metadata = TaskMetadata::from_ctx(ctx.get_resource_control_context());
+        let resource_group_name = ctx.get_resource_control_context().get_resource_group_name();
+        let group_priority = ctx.get_resource_control_context().get_override_priority();
         let resource_priority = ResourcePriority::from(group_priority);
         // The whole batch shares a group, which the consumer uses as a label.
         let resource_group = group_label(resource_group_name).to_owned();
         let resource_limiter = self.resource_manager.as_ref().and_then(|r| {
             r.get_resource_limiter(
                 resource_group_name,
-                requests[0].get_context().get_request_source(),
+                ctx.get_request_source(),
                 group_priority,
             )
         });
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
-        let busy_threshold =
-            Duration::from_millis(requests[0].get_context().busy_threshold_ms as u64);
+        let busy_threshold = Duration::from_millis(ctx.busy_threshold_ms as u64);
 
-        // The resource tags of these batched requests are not the same, and it is quite
-        // expensive to distinguish them, so we can find random one of them as a
-        // representative.
+        // ReqBatcher groups Gets by resource group, so a batch can span Regions.
+        // Mixed targets omit key ranges, but the CPU tag still charges the
+        // entire batch to the Region of one randomly sampled request.
         let rand_index = rand::thread_rng().gen_range(0, requests.len());
         let rand_ctx = requests[rand_index].get_context();
-        let rand_key = requests[rand_index].get_key().to_vec();
         let resource_tag = self
             .resource_tag_factory
-            .new_tag_with_key_ranges(rand_ctx, vec![(rand_key.clone(), rand_key)]);
+            .new_tag_with_key_ranges(rand_ctx, txn_raw_batch_get_command_ranges(&requests));
         // Unset the TLS tracker because the future below does not belong to any
         // specific request
         clear_tls_tracker_token();
@@ -887,7 +964,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .map(|req| Self::get_deadline(req.get_context()))
             .max_by_key(|deadline| deadline.remaining_duration());
         let egress_limiter = resource_limiter.clone();
-        self.read_pool_spawn_with_busy_check(
+        let result = self.read_pool_spawn_with_busy_check(
             busy_threshold,
             async move {
                 KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
@@ -1086,7 +1163,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             metadata,
             resource_limiter,
             admission_deadline,
-        )
+        );
+        FuturesEither::Right(result)
     }
 
     pub fn buffer_batch_get(
@@ -1109,13 +1187,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let priority_tag = get_priority_tag(priority);
         keys.sort();
         keys.dedup();
-        let key_ranges = keys
-            .iter()
-            .map(|k| (k.as_encoded().to_vec(), k.as_encoded().to_vec()))
-            .collect();
+        let raw_key_ranges = txn_raw_batch_get_ranges(&keys);
         let resource_tag = self
             .resource_tag_factory
-            .new_tag_with_key_ranges(&ctx, key_ranges);
+            .new_tag_with_key_ranges(&ctx, raw_key_ranges);
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
         let busy_threshold = Duration::from_millis(ctx.busy_threshold_ms as u64);
@@ -1325,13 +1400,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             )
         });
         let priority_tag = get_priority_tag(priority);
-        let key_ranges = keys
-            .iter()
-            .map(|k| (k.as_encoded().to_vec(), k.as_encoded().to_vec()))
-            .collect();
+        let raw_key_ranges = txn_raw_batch_get_ranges(&keys);
         let resource_tag = self
             .resource_tag_factory
-            .new_tag_with_key_ranges(&ctx, key_ranges);
+            .new_tag_with_key_ranges(&ctx, raw_key_ranges);
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
         let busy_threshold = Duration::from_millis(ctx.busy_threshold_ms as u64);
@@ -1556,16 +1628,12 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             )
         });
         let priority_tag = get_priority_tag(priority);
-        let resource_tag = self.resource_tag_factory.new_tag_with_key_ranges(
-            &ctx,
-            vec![(
-                start_key.as_encoded().to_vec(),
-                match &end_key {
-                    Some(k) => k.as_encoded().to_vec(),
-                    None => vec![],
-                },
-            )],
-        );
+        let raw_key_ranges = txn_raw_key_range(Some(&start_key), end_key.as_ref(), reverse_scan)
+            .into_iter()
+            .collect();
+        let resource_tag = self
+            .resource_tag_factory
+            .new_tag_with_key_ranges(&ctx, raw_key_ranges);
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
         let busy_threshold = Duration::from_millis(ctx.busy_threshold_ms as u64);
@@ -1753,19 +1821,12 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             )
         });
         let priority_tag = get_priority_tag(priority);
-        let resource_tag = self.resource_tag_factory.new_tag_with_key_ranges(
-            &ctx,
-            vec![(
-                match &start_key {
-                    Some(k) => k.as_encoded().to_vec(),
-                    None => vec![],
-                },
-                match &end_key {
-                    Some(k) => k.as_encoded().to_vec(),
-                    None => vec![],
-                },
-            )],
-        );
+        let raw_key_ranges = txn_raw_key_range(start_key.as_ref(), end_key.as_ref(), false)
+            .into_iter()
+            .collect();
+        let resource_tag = self
+            .resource_tag_factory
+            .new_tag_with_key_ranges(&ctx, raw_key_ranges);
         let concurrency_manager = self.concurrency_manager.clone();
         // Do not allow replica read for scan_lock.
         ctx.set_replica_read(false);
@@ -7807,6 +7868,132 @@ mod tests {
             (b"c3".to_vec(), vec![]),
         ]);
         assert!(!<StorageApiV1<RocksEngine, MockLockManager>>::check_key_ranges(&ranges, true));
+    }
+
+    #[test]
+    fn test_txn_raw_key_range_drops_malformed_bound() {
+        let start_key = Key::from_raw(b"a");
+        let end_key = Key::from_raw(b"z");
+        assert_eq!(
+            txn_raw_key_range(Some(&start_key), Some(&end_key), false),
+            Some((b"a".to_vec(), b"z".to_vec()))
+        );
+
+        let malformed_end_key = Key::from_encoded(vec![0xff]);
+        assert_eq!(
+            txn_raw_key_range(Some(&start_key), Some(&malformed_end_key), false),
+            None,
+            "a malformed end key must not widen attribution to an unbounded range"
+        );
+        assert_eq!(
+            txn_raw_key_range(Some(&end_key), Some(&start_key), true),
+            Some((b"a".to_vec(), b"z".to_vec()))
+        );
+        assert_eq!(
+            txn_raw_key_range(Some(&end_key), None, true),
+            Some((Vec::new(), b"z".to_vec()))
+        );
+        assert_eq!(txn_raw_key_range(None, None, false), None);
+        assert_eq!(
+            txn_raw_key_range(None, Some(&end_key), false),
+            Some((Vec::new(), b"z".to_vec())),
+            "scan_lock without a start bound must still record [region_start, end)"
+        );
+
+        let malformed_start_key = Key::from_encoded(vec![0xff]);
+        assert_eq!(
+            txn_raw_key_range(Some(&malformed_start_key), Some(&end_key), false),
+            None
+        );
+    }
+
+    #[test]
+    fn test_txn_raw_key_range_filters_unsplittable_bounds() {
+        let empty = Key::from_raw(b"");
+        let zero = Key::from_raw(b"\0");
+        let a = Key::from_raw(b"a");
+        let a_next = Key::from_raw(b"a\0");
+        let b = Key::from_raw(b"b");
+        for (lower, upper) in [(&empty, &zero), (&a, &a), (&a, &a_next), (&b, &a)] {
+            assert_eq!(txn_raw_key_range(Some(lower), Some(upper), false), None);
+            assert_eq!(txn_raw_key_range(Some(upper), Some(lower), true), None);
+        }
+        assert_eq!(txn_raw_key_range(None, Some(&zero), false), None);
+        assert_eq!(
+            txn_raw_key_range(Some(&empty), None, false),
+            Some((vec![], vec![]))
+        );
+        assert_eq!(txn_raw_key_range(Some(&empty), None, true), None);
+        assert_eq!(txn_raw_key_range(Some(&empty), Some(&a), true), None);
+        assert_eq!(txn_raw_key_range(Some(&a), Some(&empty), false), None);
+        assert_eq!(
+            txn_raw_key_range(Some(&a), None, false),
+            Some((b"a".to_vec(), vec![]))
+        );
+        assert_eq!(
+            txn_raw_key_range(Some(&b), None, true),
+            Some((vec![], b"b".to_vec()))
+        );
+    }
+
+    #[test]
+    fn test_txn_raw_batch_get_ranges() {
+        let a = Key::from_raw(b"a");
+        let a_next = Key::from_raw(b"a\0");
+        let z = Key::from_raw(b"z");
+        let empty = Key::from_raw(b"");
+        assert!(txn_raw_batch_get_ranges(&[]).is_empty());
+        assert!(txn_raw_batch_get_ranges(std::slice::from_ref(&empty)).is_empty());
+        assert!(txn_raw_batch_get_ranges(&[a.clone(), a.clone()]).is_empty());
+        assert_eq!(
+            txn_raw_batch_get_ranges(&[z.clone(), a.clone(), z.clone(), a_next.clone()]),
+            vec![(b"a".to_vec(), b"z\0".to_vec())]
+        );
+        assert_eq!(
+            txn_raw_batch_get_ranges(&[a_next, a.clone()]),
+            vec![(b"a".to_vec(), b"a\0\0".to_vec())]
+        );
+        assert_eq!(
+            txn_raw_batch_get_ranges(&[z.clone(), empty]),
+            vec![(vec![], b"z\0".to_vec())]
+        );
+        assert!(txn_raw_batch_get_ranges(&[a, Key::from_encoded(vec![0xff])]).is_empty());
+        assert!(txn_raw_batch_get_ranges(&[z, Key::from_encoded(vec![0])]).is_empty());
+    }
+
+    #[test]
+    fn test_txn_raw_batch_get_command_ranges() {
+        let request = |key: &[u8], (store, region, peer)| {
+            let mut req = GetRequest::default();
+            req.set_key(key.to_vec());
+            let ctx = req.mut_context();
+            ctx.set_region_id(region);
+            ctx.mut_peer().set_store_id(store);
+            ctx.mut_peer().set_id(peer);
+            req
+        };
+        let target = (1, 2, 3);
+        let a = request(b"a", target);
+        let z = request(b"z", target);
+        let empty = request(b"", target);
+        assert!(txn_raw_batch_get_command_ranges(&[]).is_empty());
+        assert!(txn_raw_batch_get_command_ranges(std::slice::from_ref(&a)).is_empty());
+        assert!(txn_raw_batch_get_command_ranges(&[empty.clone(), empty.clone()]).is_empty());
+        assert_eq!(
+            txn_raw_batch_get_command_ranges(&[z.clone(), a.clone(), z.clone()]),
+            vec![(b"a".to_vec(), b"z\0".to_vec())]
+        );
+        assert_eq!(
+            txn_raw_batch_get_command_ranges(&[z.clone(), empty]),
+            vec![(vec![], b"z\0".to_vec())]
+        );
+        for other in [(4, 2, 3), (1, 4, 3), (1, 2, 4)] {
+            assert!(
+                txn_raw_batch_get_command_ranges(&[z.clone(), a.clone(), request(b"m", other)])
+                    .is_empty(),
+                "mixed target {other:?}"
+            );
+        }
     }
 
     #[test]

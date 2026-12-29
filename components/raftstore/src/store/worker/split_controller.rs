@@ -302,8 +302,8 @@ impl Recorder {
         self.cpu_usage = cpu_usage;
     }
 
-    fn update_hottest_key_range(&mut self, key_range: KeyRange) {
-        self.hottest_key_range = Some(key_range);
+    fn update_hottest_key_range(&mut self, key_range: Option<KeyRange>) {
+        self.hottest_key_range = key_range;
     }
 
     fn is_ready(&self) -> bool {
@@ -792,7 +792,7 @@ impl AutoSplitController {
                     .and_modify(|(cpu_time, _)| *cpu_time += record.cpu_time as f64)
                     .or_insert_with(|| (record.cpu_time as f64, None));
                 // Calculate the (Region ID, Key Range) -> CPU Time.
-                tag.key_ranges.iter().for_each(|key_range| {
+                tag.raw_key_ranges.iter().for_each(|key_range| {
                     region_key_range_cpu_time_map
                         .entry((tag.region_id, key_range))
                         .and_modify(|cpu_time| *cpu_time += record.cpu_time)
@@ -851,16 +851,28 @@ impl AutoSplitController {
         thread_stats: &mut ThreadInfoStatistics,
         split_validator: &SplitValidator,
     ) -> (Vec<usize>, Vec<SplitInfo>) {
-        let mut top_cpu_usage = vec![];
-        let mut top_qps = BinaryHeap::with_capacity(TOP_N);
         let region_infos_map = Self::collect_read_stats(ctx, read_stats_receiver);
         let region_cpu_map = self.collect_cpu_stats(ctx, cpu_stats_receiver);
-        // Prepare some diagnostic info.
         thread_stats.record();
-        let (grpc_thread_usage, unified_read_pool_thread_usage) = (
+        self.record_and_split(
+            region_infos_map,
+            region_cpu_map,
             Self::collect_thread_usage(thread_stats, GRPC_SERVER_THREAD),
             Self::collect_thread_usage(thread_stats, UNIFIED_READ_POOL_THREAD),
-        );
+            split_validator,
+        )
+    }
+
+    fn record_and_split(
+        &mut self,
+        region_infos_map: HashMap<u64, Vec<RegionInfo>>,
+        region_cpu_map: &HashMap<u64, (f64, Option<KeyRange>)>,
+        grpc_thread_usage: f64,
+        unified_read_pool_thread_usage: f64,
+        split_validator: &SplitValidator,
+    ) -> (Vec<usize>, Vec<SplitInfo>) {
+        let mut top_cpu_usage = vec![];
+        let mut top_qps = BinaryHeap::with_capacity(TOP_N);
         // Update first before calculating the latest average gRPC poll CPU usage.
         self.update_grpc_thread_usage(grpc_thread_usage);
         let avg_grpc_thread_usage = self.get_avg_grpc_thread_usage();
@@ -939,9 +951,7 @@ impl AutoSplitController {
                 .or_insert_with(|| Recorder::new(detect_times));
             recorder.update_peer(&region_infos[0].peer);
             recorder.update_cpu_usage(cpu_usage);
-            if let Some(hottest_key_range) = hottest_key_range {
-                recorder.update_hottest_key_range(hottest_key_range);
-            }
+            recorder.update_hottest_key_range(hottest_key_range);
 
             let key_ranges = sample(
                 self.cfg.sample_num,
@@ -1389,9 +1399,6 @@ mod tests {
         }
 
         // test high CPU usage
-        fail::cfg("mock_grpc_poll_is_not_busy", "return(0)").unwrap();
-        fail::cfg("mock_unified_read_pool_is_busy", "return(0)").unwrap();
-        fail::cfg("mock_region_is_busy", "return(0)").unwrap();
         for _ in 0..100 {
             let key_ranges = vec![
                 build_key_range(b"a", b"l", false),
@@ -1431,9 +1438,6 @@ mod tests {
                 b"l",
             );
         }
-        fail::remove("mock_grpc_poll_is_not_busy");
-        fail::remove("mock_unified_read_pool_is_busy");
-        fail::remove("mock_region_is_busy");
     }
 
     fn new_auto_split_controller_ctx(
@@ -1502,20 +1506,18 @@ mod tests {
         end_key: &[u8],
     ) {
         let mode = String::from_utf8(Vec::from(mode)).unwrap();
-        let mut hub = AutoSplitController::default();
+        let mut hub = AutoSplitController::new(SplitConfigManager::default(), 1, 3, None);
         hub.cfg.qps_threshold = Some(1);
         hub.cfg.sample_threshold = 0;
 
         for i in 0..10 {
             let (mut ctx, read_stats_receiver, cpu_stats_receiver) =
                 new_auto_split_controller_ctx(qps_stats.clone(), cpu_stats.clone());
-            let (_, split_infos) = hub.flush(
-                &mut ctx,
-                &read_stats_receiver,
-                &cpu_stats_receiver,
-                &mut ThreadInfoStatistics::default(),
-                &SplitValidator::new(),
-            );
+            let region_infos =
+                AutoSplitController::collect_read_stats(&mut ctx, &read_stats_receiver);
+            let region_cpu = hub.collect_cpu_stats(&mut ctx, &cpu_stats_receiver);
+            let (_, split_infos) =
+                hub.record_and_split(region_infos, region_cpu, 0.0, 3.0, &SplitValidator::new());
             if (i + 1) % hub.cfg.detect_times != 0 {
                 continue;
             }
@@ -1539,6 +1541,66 @@ mod tests {
                 "mode: {:?}",
                 mode
             );
+        }
+    }
+
+    #[test]
+    fn test_point_only_cpu_interval_clears_stale_hottest_key_range() {
+        let scan_range = build_key_range(b"a", b"c", false);
+        let mut scan_reads = ReadStats::with_sample_num(DEFAULT_SAMPLE_NUM);
+        scan_reads.add_query_num(1, &Peer::default(), scan_range.clone(), QueryKind::Scan);
+        let scan_cpu = gen_cpu_stats(1, vec![scan_range.clone()], vec![60]);
+        let point_reads = gen_read_stats(1, vec![build_key_range(b"z", b"z", false)]);
+        let point_cpu = Arc::new(RawRecords {
+            duration: Duration::from_millis(100),
+            records: [(
+                Arc::new(TagInfos {
+                    region_id: 1,
+                    ..Default::default()
+                }),
+                RawRecord {
+                    cpu_time: 90,
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        });
+
+        let split_validator = SplitValidator::new();
+        let flush = |hub: &mut AutoSplitController, reads, cpu| {
+            let (mut ctx, read_stats_receiver, cpu_stats_receiver) =
+                new_auto_split_controller_ctx(vec![reads], vec![cpu]);
+            let region_infos =
+                AutoSplitController::collect_read_stats(&mut ctx, &read_stats_receiver);
+            let region_cpu = hub.collect_cpu_stats(&mut ctx, &cpu_stats_receiver);
+            hub.record_and_split(region_infos, region_cpu, 0.0, 1.0, &split_validator)
+                .1
+        };
+
+        // Top-1 fallback removes its recorder. With one more required interval,
+        // the same two ticks let us inspect the updated recorder directly.
+        for detect_times in [2, 3] {
+            let mut hub = AutoSplitController::new(SplitConfigManager::default(), 1, 1, None);
+            hub.cfg.detect_times = detect_times;
+            assert!(flush(&mut hub, scan_reads.clone(), scan_cpu.clone()).is_empty());
+            assert_eq!(
+                hub.recorders[&1].hottest_key_range.as_ref(),
+                Some(&scan_range)
+            );
+
+            let empty_range = &LOAD_BASE_SPLIT_EVENT.empty_hottest_key_range;
+            let before = empty_range.get();
+            assert!(flush(&mut hub, point_reads.clone(), point_cpu.clone()).is_empty());
+            if detect_times == 2 {
+                assert_eq!(empty_range.get(), before + 1);
+                assert!(!hub.recorders.contains_key(&1));
+            } else {
+                let recorder = &hub.recorders[&1];
+                assert_eq!(recorder.cpu_usage, 0.9);
+                assert!(recorder.hottest_key_range.is_none());
+            }
         }
     }
 
@@ -1643,7 +1705,7 @@ mod tests {
                 store_id: 0,
                 region_id,
                 peer_id: 0,
-                key_ranges: vec![(key_range.start_key.clone(), key_range.end_key.clone())],
+                raw_key_ranges: vec![(key_range.start_key.clone(), key_range.end_key.clone())],
                 extra_attachment: Arc::new(vec![]),
             });
             raw_records.records.insert(
@@ -2081,21 +2143,21 @@ mod tests {
             store_id: 0,
             region_id: 1,
             peer_id: 0,
-            key_ranges: vec![(b"a".to_vec(), b"b".to_vec())],
+            raw_key_ranges: vec![(b"a".to_vec(), b"b".to_vec())],
             extra_attachment: Arc::new(vec![]),
         });
         let cd_key_range_tag = Arc::new(TagInfos {
             store_id: 0,
             region_id: 1,
             peer_id: 0,
-            key_ranges: vec![(b"c".to_vec(), b"d".to_vec())],
+            raw_key_ranges: vec![(b"c".to_vec(), b"d".to_vec())],
             extra_attachment: Arc::new(vec![]),
         });
         let multiple_key_ranges_tag = Arc::new(TagInfos {
             store_id: 0,
             region_id: 1,
             peer_id: 0,
-            key_ranges: vec![
+            raw_key_ranges: vec![
                 (b"a".to_vec(), b"b".to_vec()),
                 (b"c".to_vec(), b"d".to_vec()),
             ],
@@ -2105,7 +2167,7 @@ mod tests {
             store_id: 0,
             region_id: 1,
             peer_id: 0,
-            key_ranges: vec![],
+            raw_key_ranges: vec![],
             extra_attachment: Arc::new(vec![]),
         });
 

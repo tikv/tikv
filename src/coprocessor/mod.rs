@@ -210,6 +210,9 @@ pub struct ReqContextInner {
     /// Whether the request is a descending scan (only applicable to DAG)
     pub is_desc_scan: Option<bool>,
 
+    /// Whether the first DAG executor supports prefix-next point lookups.
+    pub accept_point_range: bool,
+
     /// The transaction start_ts of the request
     pub txn_start_ts: TimeStamp,
 
@@ -282,6 +285,7 @@ impl ReqContextInner {
             deadline,
             peer,
             is_desc_scan,
+            accept_point_range: false,
             txn_start_ts,
             ranges,
             bypass_locks,
