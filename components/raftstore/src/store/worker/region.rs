@@ -364,6 +364,9 @@ where
             .kv
             .gc_ranges()
             .begin_snapshot_apply(start_key.clone()..end_key.clone());
+        fail_point!("apply_snap_after_gc_fence", |_| {
+            Err(Error::Other(box_err!("injected snapshot apply I/O error")))
+        });
         self.clean_overlap_ranges(start_key, end_key)?;
         check_abort(&abort)?;
         fail_point!("apply_snap_cleanup_range", |_| { Ok(()) });
@@ -1203,6 +1206,110 @@ pub(crate) mod tests {
         assert_eq!(engine.kv.get_value(b"k2").unwrap().unwrap(), b"v2");
         for i in 0..9 {
             assert!(engine.kv.get_value(&ranges[i]).unwrap().is_none());
+        }
+    }
+
+    fn new_gc_fence_runner(
+        dir: &tempfile::TempDir,
+    ) -> RegionRunner<KvTestEngine, engine_test::raft::RaftTestEngine, TestRaftStoreRouter> {
+        let engines = get_test_db_for_regions(dir, None, None, None, &[1]).unwrap();
+        let mgr = SnapManager::new(dir.path().join("snap").to_str().unwrap());
+        mgr.init().unwrap();
+        let router = TestRaftStoreRouter::new(mpsc::sync_channel(1).0, mpsc::sync_channel(1).0);
+        RegionRunner::new(
+            engines,
+            Arc::new(Mutex::new(StoreMeta::new(1))),
+            mgr,
+            make_raftstore_cfg(false),
+            CoprocessorHost::default(),
+            router,
+        )
+    }
+
+    #[test]
+    fn test_pending_delete_range_expands_gc_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runner = new_gc_fence_runner(&dir);
+        let db = runner.engines.kv.clone();
+        // Pin an older sequence so DeleteFilesInRange cannot discard the SST.
+        let _pin = db.snapshot();
+        let mut wb = db.write_batch();
+        for i in 0..=engine_rocks::MAX_DELETE_COUNT_BY_KEY {
+            wb.put(&data_key(format!("b{i}").as_bytes()), b"old")
+                .unwrap();
+        }
+        wb.put(&data_key(b"m"), b"old").unwrap();
+        wb.put(&data_key(b"y"), b"old").unwrap();
+        wb.write().unwrap();
+        db.flush_cf(CF_DEFAULT, true).unwrap();
+        db.put(&data_key(b"z"), b"keep").unwrap();
+        runner.insert_pending_delete_range(2, data_key(b"a"), data_key(b"z"));
+
+        let gc = db
+            .gc_ranges()
+            .track_gc(data_key(b"b")..data_key(b"c"))
+            .unwrap();
+        let adjacent = db
+            .gc_ranges()
+            .track_gc(data_key(b"z")..data_key(b"zz"))
+            .unwrap();
+        let mut state = runner.region_state(1).unwrap();
+        state.mut_region().set_start_key(b"m".to_vec());
+        state.mut_region().set_end_key(b"n".to_vec());
+        db.put_msg_cf(CF_RAFT, &keys::region_state_key(1), &state)
+            .unwrap();
+
+        // Drive the real snapshot worker through cleanup. There is no snapshot
+        // file to install. Only the deletion SST can fence GC outside [m,n).
+        let err = runner
+            .apply_snap(1, 1, Arc::new(AtomicUsize::new(JOB_STATUS_RUNNING)))
+            .unwrap_err();
+        assert!(err.to_string().contains("not exists"), "{err}");
+        assert!(gc.lock_for_write().is_none());
+        assert!(adjacent.lock_for_write().is_some());
+        assert_eq!(runner.pending_delete_ranges.len(), 0);
+        for key in [b"b0".as_slice(), b"m", b"y"] {
+            assert!(db.get_value(&data_key(key)).unwrap().is_none());
+        }
+        assert_eq!(db.get_value(&data_key(b"z")).unwrap().unwrap(), b"keep");
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn test_apply_failure_releases_gc_fence() {
+        for cancel in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut runner = new_gc_fence_runner(&dir);
+            let db = runner.engines.kv.clone();
+            let range = data_key(b"b")..data_key(b"c");
+            let old = db.gc_ranges().track_gc(range.clone()).unwrap();
+            let status = Arc::new(AtomicUsize::new(JOB_STATUS_PENDING));
+            let current = thread::current().id();
+            let _hook = fail::FailGuard::with_callback("apply_snap_after_gc_fence", {
+                let status = status.clone();
+                let db = db.clone();
+                let range = range.clone();
+                move || {
+                    if thread::current().id() == current {
+                        assert!(db.gc_ranges().track_gc(range.clone()).is_none());
+                        if cancel {
+                            status.store(JOB_STATUS_CANCELLING, Ordering::SeqCst);
+                        }
+                    }
+                }
+            })
+            .unwrap();
+            // Without cancellation, opening the missing snapshot fails after cleanup.
+            runner.handle_apply(1, 1, status.clone());
+            let expected = if cancel {
+                JOB_STATUS_CANCELLED
+            } else {
+                JOB_STATUS_FAILED
+            };
+            assert_eq!(status.load(Ordering::SeqCst), expected);
+            assert!(old.lock_for_write().is_none());
+            let fresh = db.gc_ranges().track_gc(range.clone()).unwrap();
+            let _write = fresh.lock_for_write().unwrap();
         }
     }
 

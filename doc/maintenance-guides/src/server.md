@@ -243,12 +243,16 @@ Start triage with:
   diagnostics modules.
 - Metrics are extensive and often the fastest signal for regressions.
 - Many runtime issues require end-to-end validation with a running node.
-- `tests/failpoints/cases/test_gc_worker.rs::test_gc_snapshot_apply_*` and
-  `test_raw_gc_snapshot_apply_*` exercise actual Raft snapshot installation
-  across paused transactional and API V2 RawKV GC writes, including small
-  WriteBatch snapshots, a merged target replacing source keys, and intermediate
-  GC flushes. Each case transfers leadership to the recovered peer and checks
-  that deleted transactional and RawKV values stay invisible.
+- `tests/failpoints/cases/test_gc_worker.rs` exercises actual Raft snapshot
+  installation against paused transactional and API V2 RawKV GC writes. The
+  cases cover small WriteBatch snapshots, a multi-Region GC batch spanning a
+  merge target, and intermediate flushes of a single RawKV key. These cases
+  transfer leadership to the recovered peer and check that deleted keys stay
+  invisible. The same suite checks GC retries during and after snapshot apply.
+- `components/raftstore/src/store/worker/region.rs` tests fence release after
+  failed or cancelled apply and deletion SST ingest beyond the incoming
+  Region. `tests/failpoints/cases/test_sst_ingest.rs` tests that compaction
+  can release a RocksDB write stall while ingest waits on an active GC writer.
 
 ## Common Failure Modes
 

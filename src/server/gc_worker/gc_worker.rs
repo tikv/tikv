@@ -415,12 +415,14 @@ impl<E: Engine> GcRunnerCore<E> {
             fail_point!("gc_keys_before_write");
             let _guard = if let Some(range) = gc_range {
                 let Some(guard) = range.lock_for_write() else {
+                    fail_point!("gc_keys_write_interrupted");
                     return Err(box_err!("GC interrupted by snapshot apply"));
                 };
                 Some(guard)
             } else {
                 None
             };
+            fail_point!("gc_keys_after_write_guard");
             engine.modify_on_kv_engine(modifies)?;
         }
         Ok(())
@@ -1078,6 +1080,7 @@ impl<E: Engine> GcRunnerCore<E> {
             } => {
                 match self.raw_gc_keys(keys, safe_point, region_info_provider) {
                     Ok((handled, wasted)) => {
+                        fail_point!("raw_gc_keys_finished");
                         GC_COMPACTION_FILTER_MVCC_DELETION_HANDLED
                             .with_label_values(&[STAT_RAW_KEYMODE])
                             .inc_by(handled as _);

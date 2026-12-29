@@ -127,6 +127,61 @@ mod tests {
     }
 
     #[test]
+    fn test_snapshot_drains_only_overlapping_gc_writers() {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let ranges = GcRanges::default();
+        let left = ranges.track_gc(vec![1]..vec![4]).unwrap();
+        let right = ranges.track_gc(vec![3]..vec![7]).unwrap();
+        let adjacent = ranges.track_gc(vec![6]..vec![8]).unwrap();
+        let disjoint = ranges.track_gc(vec![9]..vec![10]).unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        thread::scope(|scope| {
+            let _unrelated = disjoint.lock_for_write().unwrap();
+            let mut releases = Vec::new();
+            for batch in [&left, &right] {
+                let (tx, rx) = mpsc::channel();
+                releases.push(tx);
+                let ready = ready_tx.clone();
+                scope.spawn(move || {
+                    let _write = batch.lock_for_write().unwrap();
+                    ready.send(()).unwrap();
+                    let _ = rx.recv();
+                });
+            }
+            let timeout = Duration::from_secs(5);
+            for _ in 0..2 {
+                ready_rx.recv_timeout(timeout).unwrap();
+            }
+            let (tx, rx) = mpsc::channel();
+            let worker = ranges.clone();
+            scope.spawn(move || {
+                let applying = worker.begin_snapshot_apply(vec![2]..vec![6]);
+                tx.send(applying).unwrap();
+            });
+            let deadline = std::time::Instant::now() + timeout;
+            while ranges.track_gc(vec![2]..vec![3]).is_some() {
+                assert!(std::time::Instant::now() < deadline);
+                thread::yield_now();
+            }
+            assert!(adjacent.lock_for_write().is_some());
+            releases[0].send(()).unwrap();
+            // Verify that apply drained the first writer while the other
+            // overlapping writer still keeps it from completing.
+            while left.lock_for_write().is_some() {
+                assert!(std::time::Instant::now() < deadline);
+                thread::yield_now();
+            }
+            assert!(rx.try_recv().is_err());
+            releases[1].send(()).unwrap();
+            let _applying = rx.recv_timeout(timeout).unwrap();
+            assert!(left.lock_for_write().is_none());
+            assert!(right.lock_for_write().is_none());
+            assert!(adjacent.lock_for_write().is_some());
+        });
+    }
+
+    #[test]
     fn test_gc_range_snapshot_apply() {
         let ranges = GcRanges::default();
         let gc = ranges.track_gc(vec![1]..vec![5]).unwrap();
