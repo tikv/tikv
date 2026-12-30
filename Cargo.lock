@@ -1065,6 +1065,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "backup_export"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "engine_rocks",
+ "engine_traits",
+ "external_storage",
+ "futures 0.3.32",
+ "keys",
+ "kvproto",
+ "log",
+ "openssl",
+ "protobuf 2.8.0",
+ "serde_json",
+ "tempfile",
+ "tidb_query_common",
+ "tidb_query_datatype",
+ "tikv_util",
+ "tokio",
+ "txn_types",
+]
+
+[[package]]
 name = "base-x"
 version = "0.2.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
