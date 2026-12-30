@@ -44,7 +44,7 @@ use tikv_util::{
 };
 use tokio::{
     io::Result as TokioResult,
-    runtime::{Handle, Runtime},
+    runtime::Runtime,
     sync::{Semaphore, mpsc::Sender},
 };
 use tokio_stream::StreamExt;
@@ -62,7 +62,10 @@ use crate::{
     errors::{Error, ReportableResult, Result},
     event_loader::InitialDataLoader,
     future,
-    metadata::{CheckpointProvider, MetadataClient, MetadataEvent, StreamTask, store::MetaStore},
+    metadata::{
+        CheckpointProvider, MetadataClient, MetadataEvent, StreamTask,
+        store::{BoxFuture, MetaStore},
+    },
     metrics::{self, TaskStatus},
     observer::BackupStreamObserver,
     router::{
@@ -188,7 +191,6 @@ where
             {
                 err.report("failed to start watch tasks");
             }
-            info!("started task watcher!");
         }));
 
         let initial_scan_memory_quota = Arc::new(MemoryQuota::new(
@@ -363,155 +365,117 @@ where
         }
     }
 
+    /// Load the tasks, then keep following their changes.
+    ///
+    /// Every round reads the whole task list and watches tasks and pauses from
+    /// its revision. A broken watch may have lost events, so the next round
+    /// reads the list again instead of skipping to a newer revision.
     // TODO find a proper way to exit watch tasks
     #[instrument(skip_all)]
     async fn start_and_watch_tasks(
         meta_client: MetadataClient<S>,
         scheduler: Scheduler<Task>,
     ) -> Result<()> {
-        let tasks;
+        let mut is_startup = true;
         loop {
-            let r = meta_client.get_tasks().await;
-            match r {
-                Ok(t) => {
-                    tasks = t;
-                    break;
-                }
+            let tasks = match meta_client.get_tasks().await {
+                Ok(t) => t,
                 Err(e) => {
                     e.report("failed to get backup stream task");
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     continue;
                 }
+            };
+            let revision = tasks.revision;
+
+            if is_startup {
+                for task in tasks.inner {
+                    info!("backup stream watch task"; "task" => ?task);
+                    if task.is_paused {
+                        continue;
+                    }
+                    // move task to schedule
+                    scheduler.schedule(Task::WatchTask(TaskOp::AddTask(task)))?;
+                }
+                info!("started task watcher!");
+                is_startup = false;
+            } else {
+                scheduler.schedule(Task::WatchTask(TaskOp::SyncTasks(tasks.inner)))?;
             }
+
+            Self::watch_tasks(&meta_client, &scheduler, revision).await?;
         }
+    }
 
-        for task in tasks.inner {
-            info!("backup stream watch task"; "task" => ?task);
-            if task.is_paused {
-                continue;
+    /// Forward the task and pause changes after `revision` to the endpoint,
+    /// until either watch breaks.
+    async fn watch_tasks(
+        meta_client: &MetadataClient<S>,
+        scheduler: &Scheduler<Task>,
+        revision: i64,
+    ) -> Result<()> {
+        let mut task_watcher = match meta_client.events_from(revision).await {
+            Ok(w) => w,
+            Err(e) => {
+                e.report("failed to start watch task");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                return Ok(());
             }
-            // move task to schedule
-            scheduler.schedule(Task::WatchTask(TaskOp::AddTask(task)))?;
-        }
-
-        let revision = tasks.revision;
-        let meta_client_clone = meta_client.clone();
-        let scheduler_clone = scheduler.clone();
-
-        Handle::current().spawn(root!("task_watcher"; async move {
-            if let Err(err) =
-                Self::starts_watch_task(meta_client_clone, scheduler_clone, revision).await
-            {
-                err.report("failed to start watch tasks");
+        };
+        info!("start watching the task changes."; "from_rev" => %revision);
+        let mut pause_watcher = match meta_client.events_from_pause(revision).await {
+            Ok(w) => w,
+            Err(e) => {
+                e.report("failed to start watch pause");
+                Self::cancel_watch(task_watcher.cancel).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                return Ok(());
             }
-        }));
+        };
+        info!("start watching the pausing events."; "from_rev" => %revision);
 
-        Handle::current().spawn(root!("pause_watcher"; async move {
-            if let Err(err) = Self::starts_watch_pause(meta_client, scheduler, revision).await {
-                err.report("failed to start watch pause");
-            }
-        }));
+        let backoff = loop {
+            let event = tokio::select! {
+                event = task_watcher.stream.next() => {
+                    info!("backup stream watch task from etcd"; "event" => ?event);
+                    event
+                }
+                event = pause_watcher.stream.next() => {
+                    info!("backup stream watch pause from etcd"; "event" => ?event);
+                    event
+                }
+            };
+            let op = match event {
+                Some(MetadataEvent::AddTask { task }) => TaskOp::AddTask(task),
+                Some(MetadataEvent::RemoveTask { task }) => TaskOp::RemoveTask(task),
+                Some(MetadataEvent::PauseTask { task }) => TaskOp::PauseTask(task),
+                Some(MetadataEvent::ResumeTask { task }) => TaskOp::ResumeTask(task),
+                Some(MetadataEvent::Error { err }) => {
+                    err.report("metadata client watch meet error");
+                    break Duration::from_secs(2);
+                }
+                None => break Duration::from_secs(1),
+            };
+            scheduler.schedule(Task::WatchTask(op))?;
+        };
 
+        tokio::join!(
+            Self::cancel_watch(task_watcher.cancel),
+            Self::cancel_watch(pause_watcher.cancel)
+        );
+        tokio::time::sleep(backoff).await;
         Ok(())
     }
 
-    async fn starts_watch_task(
-        meta_client: MetadataClient<S>,
-        scheduler: Scheduler<Task>,
-        revision: i64,
-    ) -> Result<()> {
-        let mut revision_new = revision;
-        loop {
-            let watcher = meta_client.events_from(revision_new).await;
-            let mut watcher = match watcher {
-                Ok(w) => w,
-                Err(e) => {
-                    e.report("failed to start watch task");
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    continue;
-                }
-            };
-            info!("start watching the task changes."; "from_rev" => %revision_new);
-
-            loop {
-                if let Some(event) = watcher.stream.next().await {
-                    info!("backup stream watch task from etcd"; "event" => ?event);
-
-                    let revision = meta_client.get_reversion().await;
-                    if let Ok(r) = revision {
-                        revision_new = r;
-                        info!("update the revision"; "revision" => revision_new);
-                    }
-
-                    match event {
-                        MetadataEvent::AddTask { task } => {
-                            scheduler.schedule(Task::WatchTask(TaskOp::AddTask(task)))?;
-                        }
-                        MetadataEvent::RemoveTask { task } => {
-                            scheduler.schedule(Task::WatchTask(TaskOp::RemoveTask(task)))?;
-                        }
-                        MetadataEvent::Error { err } => {
-                            err.report("metadata client watch meet error");
-                            tokio::time::sleep(Duration::from_secs(2)).await;
-                            break;
-                        }
-                        _ => warn!("BUG: invalid event"; "event" => ?event),
-                    }
-                } else {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    break;
-                }
-            }
-        }
-    }
-
-    async fn starts_watch_pause(
-        meta_client: MetadataClient<S>,
-        scheduler: Scheduler<Task>,
-        revision: i64,
-    ) -> Result<()> {
-        let mut revision_new = revision;
-
-        loop {
-            let watcher = meta_client.events_from_pause(revision_new).await;
-            let mut watcher = match watcher {
-                Ok(w) => w,
-                Err(e) => {
-                    e.report("failed to start watch pause");
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    continue;
-                }
-            };
-            info!("start watching the pausing events."; "from_rev" => %revision_new);
-
-            loop {
-                if let Some(event) = watcher.stream.next().await {
-                    info!("backup stream watch pause from etcd"; "event" => ?event);
-                    let revision = meta_client.get_reversion().await;
-                    if let Ok(r) = revision {
-                        revision_new = r;
-                        info!("update the revision"; "revision" => revision_new);
-                    }
-
-                    match event {
-                        MetadataEvent::PauseTask { task } => {
-                            scheduler.schedule(Task::WatchTask(TaskOp::PauseTask(task)))?;
-                        }
-                        MetadataEvent::ResumeTask { task } => {
-                            scheduler.schedule(Task::WatchTask(TaskOp::ResumeTask(task)))?;
-                        }
-                        MetadataEvent::Error { err } => {
-                            err.report("metadata client watch meet error");
-                            tokio::time::sleep(Duration::from_secs(2)).await;
-                            break;
-                        }
-                        _ => warn!("BUG: invalid event"; "event" => ?event),
-                    }
-                } else {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    break;
-                }
-            }
+    /// Cancel a watch, giving up after a while. `MetaStore` doesn't promise
+    /// that the future completes, and waiting on it forever would leave nothing
+    /// watching.
+    async fn cancel_watch(cancel: BoxFuture<()>) {
+        if tokio::time::timeout(Duration::from_secs(5), cancel)
+            .await
+            .is_err()
+        {
+            warn!("timed out cancelling a metadata watch");
         }
     }
 
@@ -626,6 +590,35 @@ where
             }
             TaskOp::ResumeTask(task) => {
                 self.on_resume(task);
+            }
+            TaskOp::SyncTasks(tasks) => {
+                self.on_sync_tasks(tasks);
+            }
+        }
+    }
+
+    /// Bring the loaded tasks in line with a full listing from the metadata
+    /// store, to make up for changes the watchers may have missed.
+    fn on_sync_tasks(&mut self, tasks: Vec<StreamTask>) {
+        // Unload first: only one task can be active at a time.
+        for name in self.range_router.select_task(TaskSelector::All.reference()) {
+            match tasks.iter().find(|t| t.info.name == name) {
+                None => {
+                    self.on_unregister(&name);
+                }
+                Some(t) if t.is_paused => self.on_pause(&name),
+                Some(_) => {}
+            }
+        }
+
+        for task in tasks.into_iter().filter(|t| !t.is_paused) {
+            if self.range_router.has_task(&task.info.name) {
+                // Replaces the handler only if the definition changed.
+                self.on_register(task);
+            } else {
+                // The listing can be older than a pause made by a fatal error
+                // here, so let `on_resume` read the current state.
+                self.on_resume(task.info.name);
             }
         }
     }
@@ -1625,6 +1618,8 @@ pub enum TaskOp {
     RemoveTask(String),
     PauseTask(String),
     ResumeTask(String),
+    /// Every task in the metadata store, sent after a watch was broken.
+    SyncTasks(Vec<StreamTask>),
 }
 
 /// The callback for resolving region.
@@ -1758,6 +1753,7 @@ impl Task {
                 TaskOp::RemoveTask(_) => "watch_task.remove",
                 TaskOp::PauseTask(_) => "watch_task.pause",
                 TaskOp::ResumeTask(_) => "watch_task.resume",
+                TaskOp::SyncTasks(_) => "watch_task.sync",
             },
             Task::BatchEvent(_) => "batch_event",
             Task::ChangeConfig(_) => "change_config",
@@ -1794,5 +1790,254 @@ where
 
     fn run(&mut self, task: Task) {
         self.run_task(task)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicI64, Ordering},
+            mpsc,
+        },
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use async_trait::async_trait;
+    use engine_test::kv::KvTestEngine;
+    use raftstore::coprocessor::region_info_accessor::MockRegionInfoProvider;
+    use test_pd_client::TestPdClient;
+    use tikv_util::worker::{Scheduler, dummy_scheduler};
+    use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+    use tokio_stream::{StreamExt, wrappers::UnboundedReceiverStream};
+
+    use super::{Endpoint, Task, TaskOp};
+    use crate::{
+        errors::{Error, Result},
+        metadata::{
+            MetadataClient, StreamTask,
+            store::{
+                CondTransaction, Keys, KvChangeSubscription, KvEvent, MetaStore, SlashEtcStore,
+                Subscription, Transaction,
+            },
+        },
+    };
+
+    struct Watch {
+        cut: Arc<AtomicBool>,
+        tx: UnboundedSender<Result<KvEvent>>,
+    }
+
+    /// `SlashEtcStore` with watches that can be broken. It also keeps replayed
+    /// events inside the watched range, and keeps reading a watch until it is
+    /// cancelled, because the fake panics on writing to a dropped one.
+    #[derive(Clone, Default)]
+    struct FlakyStore {
+        inner: SlashEtcStore,
+        watches: Arc<Mutex<Vec<Watch>>>,
+        /// Watches starting at or before this revision are rejected.
+        compacted: Arc<AtomicI64>,
+        hang_cancel: Arc<AtomicBool>,
+    }
+
+    impl FlakyStore {
+        /// Silently drop everything the current watches would deliver.
+        fn cut(&self) {
+            for w in self.watches.lock().unwrap().iter() {
+                w.cut.store(true, Ordering::SeqCst);
+            }
+        }
+
+        fn fail(&self) {
+            for w in self.watches.lock().unwrap().drain(..) {
+                let _ = w.tx.send(Err(Error::Other("watch broken".into())));
+            }
+        }
+
+        fn wait_for_watches(&self) {
+            let start = Instant::now();
+            while self.watches.lock().unwrap().len() < 2 {
+                assert!(start.elapsed() < Duration::from_secs(20), "not watching");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[async_trait]
+    impl MetaStore for FlakyStore {
+        type Snap = <SlashEtcStore as MetaStore>::Snap;
+
+        async fn snapshot(&self) -> Result<Self::Snap> {
+            self.inner.snapshot().await
+        }
+
+        async fn watch(&self, keys: Keys, start_rev: i64) -> Result<KvChangeSubscription> {
+            if start_rev <= self.compacted.load(Ordering::SeqCst) {
+                return Err(Error::Other("revision has been compacted".into()));
+            }
+            let (start, end) = keys.clone().into_bound();
+            let Subscription { mut stream, cancel } = self.inner.watch(keys, start_rev).await?;
+            let (tx, rx) = unbounded_channel();
+            let cut = Arc::new(AtomicBool::new(false));
+            self.watches.lock().unwrap().push(Watch {
+                cut: cut.clone(),
+                tx: tx.clone(),
+            });
+            tokio::spawn(async move {
+                while let Some(event) = stream.next().await {
+                    let watched = event.as_ref().map_or(true, |e| {
+                        e.pair.key() >= start.as_slice() && e.pair.key() < end.as_slice()
+                    });
+                    if watched && !cut.load(Ordering::SeqCst) {
+                        let _ = tx.send(event);
+                    }
+                }
+            });
+            let cancel = if self.hang_cancel.load(Ordering::SeqCst) {
+                Box::pin(std::future::pending())
+            } else {
+                cancel
+            };
+            Ok(Subscription {
+                stream: Box::pin(UnboundedReceiverStream::new(rx)),
+                cancel,
+            })
+        }
+
+        async fn txn(&self, txn: Transaction) -> Result<()> {
+            self.inner.txn(txn).await
+        }
+
+        async fn txn_cond(&self, txn: CondTransaction) -> Result<()> {
+            self.inner.txn_cond(txn).await
+        }
+    }
+
+    type TestEndpoint = Endpoint<FlakyStore, MockRegionInfoProvider, KvTestEngine, TestPdClient>;
+
+    struct Watcher {
+        rt: tokio::runtime::Runtime,
+        store: FlakyStore,
+        cli: MetadataClient<FlakyStore>,
+        ops: mpsc::Receiver<TaskOp>,
+    }
+
+    impl Watcher {
+        fn start(tasks: &[&str]) -> Self {
+            Self::start_with(FlakyStore::default(), tasks)
+        }
+
+        fn start_with(store: FlakyStore, tasks: &[&str]) -> Self {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let cli = MetadataClient::new(store.clone(), 1);
+            for name in tasks {
+                rt.block_on(cli.insert_task_with_range(&task(name), &[]))
+                    .unwrap();
+            }
+            let (scheduler, mut receiver): (Scheduler<Task>, _) = dummy_scheduler();
+            let (tx, ops) = mpsc::channel();
+            thread::spawn(move || {
+                while let Some(t) = receiver.recv() {
+                    if let Task::WatchTask(op) = t {
+                        if tx.send(op).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            rt.spawn(TestEndpoint::start_and_watch_tasks(cli.clone(), scheduler));
+            store.wait_for_watches();
+            let watcher = Watcher {
+                rt,
+                store,
+                cli,
+                ops,
+            };
+            for name in tasks {
+                assert!(matches!(watcher.next_op(), TaskOp::AddTask(t) if t.info.name == *name));
+            }
+            watcher
+        }
+
+        fn next_op(&self) -> TaskOp {
+            self.ops
+                .recv_timeout(Duration::from_secs(20))
+                .expect("no task operation scheduled")
+        }
+
+        fn add_task(&self, name: &str) {
+            self.rt
+                .block_on(self.cli.insert_task_with_range(&task(name), &[]))
+                .unwrap();
+        }
+
+        /// The tasks carried by the next operation, as (name, is_paused).
+        fn next_listing(&self) -> Vec<(String, bool)> {
+            let tasks = match self.next_op() {
+                TaskOp::AddTask(task) => vec![task],
+                TaskOp::SyncTasks(tasks) => tasks,
+                op => panic!("unexpected operation {:?}", op),
+            };
+            tasks
+                .into_iter()
+                .map(|t| (t.info.name.clone(), t.is_paused))
+                .collect()
+        }
+    }
+
+    fn task(name: &str) -> StreamTask {
+        let mut task = StreamTask::default();
+        task.info.set_name(name.to_owned());
+        task
+    }
+
+    #[test]
+    fn test_task_added_while_watch_is_broken() {
+        let w = Watcher::start(&[]);
+        w.store.cut();
+        w.add_task("missed");
+        w.store.fail();
+
+        assert_eq!(w.next_listing(), [("missed".to_owned(), false)]);
+    }
+
+    #[test]
+    fn test_task_removed_and_paused_while_watch_is_broken() {
+        let w = Watcher::start(&["paused", "removed"]);
+        w.store.cut();
+        w.rt.block_on(w.cli.pause("paused")).unwrap();
+        w.rt.block_on(w.cli.remove_task("removed")).unwrap();
+        w.store.fail();
+
+        assert_eq!(w.next_listing(), [("paused".to_owned(), true)]);
+    }
+
+    #[test]
+    fn test_resync_when_cancel_never_completes() {
+        let store = FlakyStore::default();
+        store.hang_cancel.store(true, Ordering::SeqCst);
+        let w = Watcher::start_with(store, &[]);
+        w.store.cut();
+        w.add_task("missed");
+        w.store.fail();
+
+        assert_eq!(w.next_listing(), [("missed".to_owned(), false)]);
+    }
+
+    #[test]
+    fn test_watch_recovers_from_compaction() {
+        let w = Watcher::start(&[]);
+        w.store.cut();
+        w.add_task("compacted");
+        let revision = w.rt.block_on(w.cli.get_reversion()).unwrap();
+        w.store.compacted.store(revision, Ordering::SeqCst);
+        w.store.fail();
+
+        assert_eq!(w.next_listing(), [("compacted".to_owned(), false)]);
+        w.store.wait_for_watches();
+        w.add_task("live");
+        assert!(matches!(w.next_op(), TaskOp::AddTask(t) if t.info.name == "live"));
     }
 }

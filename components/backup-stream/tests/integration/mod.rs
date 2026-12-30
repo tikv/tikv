@@ -13,8 +13,8 @@ mod all {
     };
 
     use backup_stream::{
-        GetCheckpointResult, RegionCheckpointOperation, RegionSet, Task, router::TaskSelector,
-        utils,
+        GetCheckpointResult, RegionCheckpointOperation, RegionSet, Task, TaskOp,
+        metadata::StreamTask, router::TaskSelector, utils,
     };
     use futures::{Stream, StreamExt};
     use kvproto::metapb::RegionEpoch;
@@ -46,6 +46,45 @@ mod all {
             suite.flushed_files.path(),
             round1.union(&round2).map(Vec::as_slice),
         );
+        suite.cluster.shutdown();
+    }
+
+    #[test]
+    fn sync_tasks() {
+        let mut suite = SuiteBuilder::new_named("sync_tasks").nodes(1).build();
+        suite.must_register_task(1, "sync_tasks");
+        let task = run_async_test(suite.get_meta_cli().get_task("sync_tasks"))
+            .unwrap()
+            .unwrap();
+        let sync = |tasks: Vec<StreamTask>| {
+            suite.run(|| Task::WatchTask(TaskOp::SyncTasks(tasks.clone())));
+            suite.sync();
+        };
+        let handler = || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            suite.wait_with_router(move |r| {
+                tx.send(r.get_task_handler("sync_tasks").ok()).unwrap();
+                true
+            });
+            rx.recv().unwrap()
+        };
+
+        let first = handler().unwrap();
+        sync(vec![task.clone()]);
+        sync(vec![task.clone()]);
+        assert!(std::sync::Arc::ptr_eq(&first, &handler().unwrap()));
+
+        let mut paused = task.clone();
+        paused.is_paused = true;
+        sync(vec![paused]);
+        assert!(handler().is_none());
+
+        // Resumed while the watch was broken.
+        sync(vec![task.clone()]);
+        assert!(handler().is_some());
+
+        sync(vec![]);
+        assert!(handler().is_none());
         suite.cluster.shutdown();
     }
 
