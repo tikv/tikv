@@ -103,6 +103,18 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
             .get_write_with_commit_ts(key, ts, Some(self.start_ts))
     }
 
+    /// Resolve an already loaded Write CF head to its visible Put, skipping
+    /// Lock and Rollback records. None means the row is known to be absent.
+    pub fn data_write_from(
+        &mut self,
+        key: &Key,
+        head: Option<(Write, TimeStamp)>,
+    ) -> Result<Option<(Write, TimeStamp)>> {
+        let ts = head.as_ref().map_or(TimeStamp::max(), |(_, ts)| *ts);
+        self.reader
+            .data_write_from(key, ts, Some(self.start_ts), head.map(|(w, ts)| (ts, w)))
+    }
+
     #[inline(always)]
     pub fn seek_write(&mut self, key: &Key, ts: TimeStamp) -> Result<Option<(TimeStamp, Write)>> {
         self.reader.seek_write(key, ts)
@@ -576,18 +588,27 @@ impl<S: EngineSnapshot> MvccReader<S> {
             .map(|(w, _)| w))
     }
 
-    /// Gets the write record of the specified key's latest version before
-    /// specified `ts` (i.e. a PUT or a DELETE), and additionally the write
-    /// record's `commit_ts`, if any.
+    /// Returns the visible Put and its commit timestamp at `ts`.
+    /// A Delete or an absent key yields None.
     ///
     /// See also [`MvccReader::get_write`].
     pub fn get_write_with_commit_ts(
         &mut self,
         key: &Key,
-        mut ts: TimeStamp,
+        ts: TimeStamp,
         gc_fence_limit: Option<TimeStamp>,
     ) -> Result<Option<(Write, TimeStamp)>> {
-        let mut seek_res = self.seek_write(key, ts)?;
+        let head = self.seek_write(key, ts)?;
+        self.data_write_from(key, ts, gc_fence_limit, head)
+    }
+
+    fn data_write_from(
+        &mut self,
+        key: &Key,
+        mut ts: TimeStamp,
+        gc_fence_limit: Option<TimeStamp>,
+        mut seek_res: Option<(TimeStamp, Write)>,
+    ) -> Result<Option<(Write, TimeStamp)>> {
         loop {
             match seek_res {
                 Some((commit_ts, write)) => {
@@ -1202,6 +1223,7 @@ pub mod tests {
                 false,
                 false,
                 |_| false,
+                None,
             )
             .unwrap();
             self.write(txn.into_modifies());

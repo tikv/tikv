@@ -157,6 +157,7 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLockR
                 false,
                 params.is_shared_lock_upgrade,
                 |_| false,
+                params.expected_commit_ts,
             ) {
                 Ok((key_res, old_value, key_locked)) => {
                     // When `lock_only_if_exists` succeeds on an absent, unlocked row
@@ -378,6 +379,7 @@ mod tests {
         let for_update_ts = for_update_ts.into();
         assert!(for_update_ts >= start_ts);
         let parameters = PessimisticLockParameters {
+            expected_commit_ts: None,
             pb_ctx: Context::default(),
             primary: key.to_vec(),
             start_ts,
@@ -462,7 +464,10 @@ mod tests {
         assert_eq!(res.0.len(), 5);
         res.0[0].assert_locked_with_conflict(Some(b"v1"), 35);
         res.0[1].assert_waiting();
-        res.0[2].assert_value(Some(b"v3"));
+        assert_eq!(
+            res.0[2],
+            PessimisticLockKeyResult::Value(Some((b"v3".to_vec(), 29.into())))
+        );
         res.0[3].assert_existence(false);
         res.0[4].assert_empty();
         must_pessimistic_locked(&mut engine, b"k1", 31, 35);

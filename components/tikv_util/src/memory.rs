@@ -68,7 +68,7 @@ macro_rules! impl_zero_heap_size{
 }
 
 impl_zero_heap_size! {
-    bool, u8, u64,
+    bool, u8, u64, usize,
 }
 
 // Do not impl HeapSize for [T], because type coercions make it error-prone.

@@ -28,6 +28,7 @@ use yatp::queue::Extras;
 use crate::storage::{
     kv::{Engine, FlowStatsReporter, Statistics, destroy_tls_engine, set_tls_engine},
     metrics::*,
+    mvcc::metrics::TLS_ROW_VERSION_CHECKS,
     test_util::latest_feature_gate,
 };
 
@@ -368,6 +369,7 @@ pub fn tls_collect_scan_details(cmd: &'static str, stats: &Statistics) {
 }
 
 pub fn tls_flush<R: FlowStatsReporter>(reporter: &R) {
+    TLS_ROW_VERSION_CHECKS.with(|checks| checks.flush());
     TLS_SCHED_METRICS.with(|m| {
         let mut m = m.borrow_mut();
         for (cmd, stat) in m.local_scan_details.drain() {

@@ -771,6 +771,7 @@ fn test_pipelined_pessimistic_lock() {
     fail::remove(rockskv_async_write_fp);
 
     // Shouldn't release latches until async write finished.
+    let expected = PessimisticLockKeyResult::Value(Some((val, 20.into())));
     fail::cfg(scheduler_async_write_finish_fp, "pause").unwrap();
     for blocked in &[false, true] {
         storage
@@ -784,9 +785,7 @@ fn test_pipelined_pessimistic_lock() {
                 ),
                 expect_pessimistic_lock_res_callback(
                     tx.clone(),
-                    PessimisticLockResults(vec![PessimisticLockKeyResult::Value(Some(
-                        val.clone(),
-                    ))]),
+                    PessimisticLockResults(vec![expected.clone()]),
                 ),
             )
             .unwrap();
@@ -809,7 +808,7 @@ fn test_pipelined_pessimistic_lock() {
             new_acquire_pessimistic_lock_command(vec![(key.clone(), false)], 50, 50, true, false),
             expect_pessimistic_lock_res_callback(
                 tx.clone(),
-                PessimisticLockResults(vec![PessimisticLockKeyResult::Value(Some(val.clone()))]),
+                PessimisticLockResults(vec![expected.clone()]),
             ),
         )
         .unwrap();
@@ -832,10 +831,7 @@ fn test_pipelined_pessimistic_lock() {
             ),
             expect_pessimistic_lock_res_callback(
                 tx,
-                PessimisticLockResults(vec![
-                    PessimisticLockKeyResult::Value(Some(val)),
-                    PessimisticLockKeyResult::Value(None),
-                ]),
+                PessimisticLockResults(vec![expected, PessimisticLockKeyResult::Value(None)]),
             ),
         )
         .unwrap();
@@ -1197,6 +1193,8 @@ fn test_async_apply_prewrite_impl<E: Engine, F: KvFormat>(
         storage
             .sched_txn_command(
                 commands::AcquirePessimisticLock::new(
+                    vec![],
+                    false,
                     vec![(Key::from_raw(key), false, false)],
                     key.to_vec(),
                     start_ts,
@@ -1552,6 +1550,8 @@ fn test_async_apply_prewrite_1pc_impl<E: Engine, F: KvFormat>(
         storage
             .sched_txn_command(
                 commands::AcquirePessimisticLock::new(
+                    vec![],
+                    false,
                     vec![(Key::from_raw(key), false, false)],
                     key.to_vec(),
                     start_ts,

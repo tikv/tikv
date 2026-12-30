@@ -99,6 +99,11 @@ High-risk service contracts:
 
 - `service/kv.rs` is the most important file in this module.
 - It maps gRPC methods to storage, coprocessor, GC, and raft paths.
+- For `PessimisticLock`, `return_value_commit_ts` controls whether the RPC
+  includes the commit timestamp of each returned value. Normal mode aligns
+  `value_commit_ts` with `values`. Force Lock sets it on each result that
+  carries a value, including a conflict that returns a value even when
+  `return_values` is false. Keep `locked_with_conflict_ts` independent.
 - It is hot-path code and should be reviewed with latency and allocation in
   mind.
 

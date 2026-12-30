@@ -141,9 +141,9 @@ pub fn must_prewrite_put_impl_with_should_not_exist<E: Engine>(
     let mut reader = SnapshotReader::new(ts, snapshot, true);
 
     let mutation = if should_not_exist {
-        Mutation::Insert((Key::from_raw(key), value.to_vec()), assertion)
+        Mutation::Insert((Key::from_raw(key), value.to_vec()), assertion.into())
     } else {
-        Mutation::Put((Key::from_raw(key), value.to_vec()), assertion)
+        Mutation::Put((Key::from_raw(key), value.to_vec()), assertion.into())
     };
     let txn_kind = if for_update_ts.is_zero() {
         TransactionKind::Optimistic(false)
@@ -216,7 +216,7 @@ pub fn flush_put_impl<E: Engine>(
     generation: u64,
     should_not_exist: bool,
 ) -> txn::Result<WriteResult> {
-    flush_put_impl_with_assertion(
+    flush_put_impl_with_checks(
         engine,
         key,
         value,
@@ -228,7 +228,7 @@ pub fn flush_put_impl<E: Engine>(
     )
 }
 
-pub fn flush_put_impl_with_assertion<E: Engine>(
+pub fn flush_put_impl_with_checks<E: Engine>(
     engine: &mut E,
     key: &[u8],
     value: impl Into<Vec<u8>>,
@@ -236,16 +236,15 @@ pub fn flush_put_impl_with_assertion<E: Engine>(
     start_ts: impl Into<TimeStamp>,
     generation: u64,
     should_not_exist: bool,
-    assertion: Assertion,
+    checks: impl Into<txn_types::MutationChecks>,
 ) -> txn::Result<WriteResult> {
-    let key = Key::from_raw(key);
+    let row = (Key::from_raw(key), value.into());
     let start_ts = start_ts.into();
-    let mut m = if should_not_exist {
-        Mutation::make_insert(key, value.into())
+    let m = if should_not_exist {
+        Mutation::Insert(row, checks.into())
     } else {
-        Mutation::make_put(key, value.into())
+        Mutation::Put(row, checks.into())
     };
-    m.set_assertion(assertion);
     let cmd = Flush::new(
         start_ts,
         pk.into(),
@@ -680,9 +679,9 @@ pub fn must_prewrite_put_err_impl_with_should_not_exist<E: Engine>(
     let mut txn = MvccTxn::new(ts, cm);
     let mut reader = SnapshotReader::new(ts, snapshot, true);
     let mutation = if should_not_exist {
-        Mutation::Insert((Key::from_raw(key), value.to_vec()), assertion)
+        Mutation::Insert((Key::from_raw(key), value.to_vec()), assertion.into())
     } else {
-        Mutation::Put((Key::from_raw(key), value.to_vec()), assertion)
+        Mutation::Put((Key::from_raw(key), value.to_vec()), assertion.into())
     };
     let commit_kind = if secondary_keys.is_some() {
         CommitKind::Async(max_commit_ts.into())
