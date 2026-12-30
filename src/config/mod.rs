@@ -137,10 +137,10 @@ fn bloom_filter_ratio(et: EngineType) -> f64 {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct TitanCfConfig {
-    /// Record raw blob sizes in SSTs. Requires restart.
+    /// Index raw sizes in new blob files. Requires restart.
     #[online_config(skip)]
     pub enable_blob_raw_size: bool,
-    /// Allow extra blob reads during manual repair and startup recovery.
+    /// Allow manual migration of legacy blobs and extra reads during recovery.
     pub enable_blob_raw_size_backfill: bool,
     pub min_blob_size: Option<ReadableSize>,
     pub blob_file_compression: CompressionType,

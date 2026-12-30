@@ -1061,12 +1061,11 @@
 
 ## Options for "Default" Column Family for `Titan`.
 [rocksdb.defaultcf.titan]
-## Record known raw blob sizes in SSTs for Region size estimates. Requires restart.
-## Older RocksDB builds with assertions enabled can abort on SST checksum verification.
+## Index raw sizes in new blob files for Region size estimates. Requires restart.
 # enable-blob-raw-size = true
 
-## Allow extra blob reads for missing sizes during manual repair and startup
-## recovery. Only takes effect when enable-blob-raw-size is true. Can be
+## Allow manual repair to rewrite legacy blobs and startup recovery to read
+## them. Only takes effect when enable-blob-raw-size is true. Can be
 ## changed online. Recovery uses the value at startup.
 ## To repair a Region, use tikv-ctl compact -r <region-id> --bottommost=force.
 # enable-blob-raw-size-backfill = true

@@ -64,33 +64,28 @@ With `rocksdb.defaultcf.titan.enable-blob-raw-size` enabled, TiKV
 uses the original blob value length when building `tikv.range_index`. The
 range index, BlobIndex and WAL encodings stay unchanged.
 
-Titan stores known lengths in the optional `TitanDB.blob_raw_sizes` SST
-meta block. V1 starts with a version byte and a compression byte. Each entry
-uses 20 bytes before compression (8-byte file number, 8-byte offset, 4-byte
-raw length). Titan uses Zstd only when it saves space. The table reader
-keeps the block handle. Reading table properties during GC initialization
-or Region size estimation does not load the list of lengths.
-
-Each input iterator loads the block on its first lookup for a BlobIndex
-retained by compaction. Titan searches the sorted entries by blob address.
-Flush records lengths for new blobs and looks up GC replacements in the
-per-CF cache. Ordinary compaction carries known lengths forward. These
-paths work even when backfill is disabled.
+With the feature enabled, flush and Blob GC record the original lengths
+in the blob file's meta index under `TitanDB.blob_raw_sizes`. V1 uses
+a page directory and up to 1,024 pairs of file offset (8 bytes) and
+length (4 bytes) per page. Each page uses Zstd when it saves space.
+An SST rewrite does not copy this index. Titan reads it on demand when
+an output record references an existing blob. The DB caches encoded indexes
+(256 MiB LRU). Each output builder caches one decoded page per active file
+(32 MiB LRU). A cold lookup reads file metadata even with backfill disabled.
 
 The online switch `enable-blob-raw-size-backfill` defaults to true and
-takes effect only when `enable-blob-raw-size` is enabled. Manual repair
-checks it before each missing length. Use `tikv-ctl compact -r <region-id>
---bottommost=force` to request a bottommost same-level rewrite above L0.
-The rewrite can span adjacent Regions, but only missing lengths inside the
-requested range can trigger blob reads. Recovery uses the startup setting
-for GC writes during WAL replay and the startup flush. The engine's read
-limiter still applies.
+requires `enable-blob-raw-size`. It permits extra record reads for missing
+sizes. WAL replay and the startup flush use the startup setting. For manual
+repair use `tikv-ctl compact -r <region-id> --bottommost=force`. During a
+bottommost same-level rewrite above L0, Titan checks the online switch and
+the original key range before reading each missing value. In normal mode,
+repair writes these values to new indexed blob files. Allow extra disk
+space until GC reclaims the old files. Recovery, read-only mode and
+`paranoid_file_checks` keep the original addresses. In these cases the
+estimate is fixed for this SST and a later rewrite may need another repair.
 
-When a length remains unknown, Titan keeps the BlobIndex and omits its
-length. TiKV counts the encoded blob length plus key and index bytes.
-A later manual repair can retry and update the estimate.
-Before downgrading, check the target build. Older RocksDB builds with
-assertions enabled can abort when verifying an SST with this block.
+If the length remains unknown, TiKV counts the encoded blob length plus
+key and index bytes. A later manual repair can retry.
 
 `tikv_engine_titan_blob_raw_size_entries_total{state="known|unknown"}` counts
 valid BlobIndex entries observed while building range properties. Counts are
@@ -107,8 +102,8 @@ blob-read attempts in `ResolveRawSize` during recovery and compaction.
 Its subset
 `tikv_engine_titan_blob_raw_size_backfill_read_failures_total{db="kv"}` counts
 all failed attempts, including NotFound, I/O and corruption errors. Known
-meta block entries and GC size-cache hits do not increment either counter;
-ordinary value reads, level merge and GC relocation reads are also excluded.
+lengths from blob file indexes, ordinary value reads, level merge and GC
+relocations are excluded.
 These use Titan tickers exported by the existing engine-statistics reporter,
 so they include attempts even if the output build later fails. The exported
 Prometheus counters accumulate across reporting intervals and reset on process

@@ -839,7 +839,7 @@ mod tests {
                         }
                         assert!(blob_sizes.is_empty());
                     }
-                    // Raw sizes belong in a separate meta block. Reading table properties
+                    // Raw sizes live in blob files. Reading table properties
                     // for a Region estimate should never return the per-blob list.
                     assert!(properties.get(b"TitanDB.blob_raw_sizes").is_none());
                 }
