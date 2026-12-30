@@ -5,7 +5,6 @@
 //! each downloaded shard with backpressure from the caller.
 
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
     io::ErrorKind,
     time::Duration,
@@ -29,7 +28,8 @@ use serde_json::Value;
 pub use tidb_query_common::storage::OwnedKvPairEntry as RawKv;
 use tidb_query_common::util::convert_to_prefix_next;
 use tidb_query_datatype::codec::table::{
-    PREFIX_LEN, TABLE_PREFIX, decode_table_id, encode_row_key,
+    INDEX_PREFIX_SEP, PREFIX_LEN, TABLE_PREFIX, TABLE_PREFIX_KEY_LEN, decode_table_id,
+    encode_row_key,
 };
 use tikv_util::{codec::number::NumberEncoder, time::Limiter};
 use txn_types::{Key, TimeStamp, WriteRef, WriteType};
@@ -57,7 +57,8 @@ pub struct Table {
     pub table_name: String,
     /// TiDB TableInfo at the snapshot timestamp.
     pub table_info: Value,
-    /// Whether the table reports nonzero BR row statistics.
+    /// Whether BR supplied a nonzero table KV count (including indexes).
+    /// A zero count can also mean that BR skipped the table checksum.
     pub has_table_stats: bool,
     /// Disjoint record ranges ordered by raw key.
     pub shards: Vec<Shard>,
@@ -106,7 +107,10 @@ impl Checksum {
 }
 
 impl Snapshot {
-    /// Load and validate a full snapshot without downloading data SSTs.
+    /// Load a full snapshot without downloading data SSTs.
+    ///
+    /// Check the inventory against BR table totals when present. Without those
+    /// totals an absent range cannot be distinguished from an empty range.
     pub async fn load(storage: &dyn ExternalStorage) -> Result<Self> {
         let bytes = crate::read_metadata(storage.read("backupmeta"))
             .await
@@ -141,12 +145,19 @@ impl Snapshot {
 
         let mut schemas = metadata.take_schemas().into_vec();
         read_index(storage, metadata.take_schema_index(), |mut leaf| {
+            ensure!(
+                leaf.get_data_files().is_empty(),
+                "data files in BR schema index"
+            );
             schemas.extend(leaf.take_schemas().into_vec());
+            Ok(())
         })
         .await?;
         let mut files = metadata.take_files().into_vec();
         read_index(storage, metadata.take_file_index(), |mut leaf| {
+            ensure!(leaf.get_schemas().is_empty(), "schemas in BR file index");
             files.extend(leaf.take_data_files().into_vec());
+            Ok(())
         })
         .await?;
 
@@ -252,15 +263,22 @@ impl Snapshot {
                 total.add(default)?;
             }
 
-            // Skip index ranges and require each record SST to fit entirely
-            // within its table so its BR count is an exact row count.
+            // Only a range wholly inside this table's index prefix may be
+            // skipped. Counting an unknown range above and dropping it here
+            // would let the inventory check pass with missing rows.
+            if start.get(TABLE_PREFIX_KEY_LEN..PREFIX_LEN) == Some(INDEX_PREFIX_SEP) {
+                let mut index_end = start[..PREFIX_LEN].to_vec();
+                convert_to_prefix_next(&mut index_end);
+                ensure!(
+                    end <= index_end.as_slice(),
+                    "BR index range crosses the index prefix for table {id}"
+                );
+                continue;
+            }
             let mut record_start = encode_row_key(id, i64::MIN);
             record_start.truncate(PREFIX_LEN);
             let mut record_end = record_start.clone();
             convert_to_prefix_next(&mut record_end);
-            if end <= record_start.as_slice() || start >= record_end.as_slice() {
-                continue;
-            }
             // PrefixNext on the maximal integer handle may carry into the
             // record separator and leave a suffix of zero bytes.
             let end = if end
@@ -272,8 +290,8 @@ impl Snapshot {
                 end
             };
             ensure!(
-                start >= record_start.as_slice() && end <= record_end.as_slice(),
-                "BR range mixes record and non-record keys for table {id}"
+                start >= record_start.as_slice() && start < end && end <= record_end.as_slice(),
+                "invalid BR record range for table {id}"
             );
             ensure!(
                 entries > 0,
@@ -371,14 +389,14 @@ fn schema_name(value: &Value) -> Option<String> {
 async fn read_index(
     storage: &dyn ExternalStorage,
     root: MetaFile,
-    mut visit: impl FnMut(MetaFile),
+    mut visit: impl FnMut(MetaFile) -> Result<()>,
 ) -> Result<()> {
     let mut seen_names = HashSet::new();
     let mut pending = Vec::new();
     let mut node = root;
     loop {
         pending.extend(node.take_meta_files().into_vec().into_iter().rev());
-        visit(node);
+        visit(node)?;
         let Some(reference) = pending.pop() else {
             return Ok(());
         };
@@ -469,7 +487,7 @@ impl Shard {
         Ok(DownloadedShard {
             write,
             default,
-            shard: Cow::Borrowed(self),
+            shard: self,
         })
     }
 }
@@ -541,13 +559,13 @@ struct VerifiedSst {
 pub struct DownloadedShard<'a> {
     write: VerifiedSst,
     default: Option<VerifiedSst>,
-    shard: Cow<'a, Shard>,
+    shard: &'a Shard,
 }
 
 impl DownloadedShard<'_> {
     /// Source range and metadata for these SSTs.
     pub fn shard(&self) -> &Shard {
-        &self.shard
+        self.shard
     }
 
     /// Stream visible records in [start, end) in key order, including commit

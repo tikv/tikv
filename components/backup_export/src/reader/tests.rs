@@ -10,7 +10,7 @@ use tempfile::TempDir;
 use tidb_query_datatype::{
     codec::{
         Datum, datum,
-        table::{encode_common_handle, encode_row},
+        table::{encode_common_handle, encode_index_seek_key, encode_row},
     },
     expr::EvalContext,
 };
@@ -257,6 +257,60 @@ fn rejects_missing_files_unknown_metadata_and_duplicate_versions() -> Result<()>
             assert!(err.to_string().contains("inventory mismatch"));
             Ok(())
         })
+}
+
+#[tokio::test]
+async fn validates_ranges_before_skipping_secondary_indexes() -> Result<()> {
+    let backup = TempDir::new()?;
+    let dir = backup.path();
+    let storage = LocalStorage::new(dir)?;
+    let mut meta = snapshot_with_rows(dir, &[(1, 22)])?;
+    let save =
+        |meta: &BackupMeta| fs::write(dir.join("backupmeta"), meta.write_to_bytes().unwrap());
+
+    // Index files contribute to the table checksum but produce no rows.
+    let mut index = meta.get_files()[0].clone();
+    index.set_name("index_write.sst".into());
+    index.set_start_key(encode_index_seek_key(102, 1, &[]));
+    index.set_end_key(encode_index_seek_key(102, 2, &[]));
+    meta.mut_files().push(index);
+    meta.mut_schemas()[0].set_total_kvs(2);
+    save(&meta)?;
+    let snapshot = Snapshot::load(&storage).await?;
+    assert_eq!(snapshot.tables[0].shards.len(), 1);
+
+    let index_end = meta.get_files()[1].get_end_key().to_vec();
+    meta.mut_files()[1].set_end_key(encode_row_key(102, 1));
+    save(&meta)?;
+    assert!(Snapshot::load(&storage).await.is_err());
+    meta.mut_files()[1].set_end_key(index_end);
+
+    // These file totals still match even if the record range points elsewhere.
+    let record = &mut meta.mut_files()[0];
+    let mut start = encode_row_key(102, 1);
+    start[PREFIX_LEN - 1] = b's';
+    let mut end = start.clone();
+    convert_to_prefix_next(&mut end);
+    record.set_start_key(start);
+    record.set_end_key(end);
+    save(&meta)?;
+    assert!(Snapshot::load(&storage).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_data_files_in_the_schema_index_without_table_stats() -> Result<()> {
+    let backup = TempDir::new()?;
+    let dir = backup.path();
+    let mut meta = snapshot_with_rows(dir, &[(1, 22)])?;
+    meta.mut_schemas()[0].set_total_kvs(0);
+    let mut leaf = MetaFile::default();
+    leaf.set_data_files(meta.take_files());
+    meta.set_schema_index(write_index(dir, "schema", leaf)?);
+    fs::write(dir.join("backupmeta"), meta.write_to_bytes()?)?;
+    let storage = LocalStorage::new(dir)?;
+    assert!(Snapshot::load(&storage).await.is_err());
+    Ok(())
 }
 
 fn test_table_schema(common_handle: bool) -> Result<Vec<u8>> {
