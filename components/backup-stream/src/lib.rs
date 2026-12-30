@@ -21,6 +21,6 @@ pub mod utils;
 
 pub use checkpoint_manager::GetCheckpointResult;
 pub use endpoint::{
-    BackupStreamResolver, Endpoint, ObserveOp, RegionCheckpointOperation, RegionSet, Task,
+    BackupStreamResolver, Endpoint, ObserveOp, RegionCheckpointOperation, RegionSet, Task, TaskOp,
 };
 pub use service::BackupStreamGrpcService;
