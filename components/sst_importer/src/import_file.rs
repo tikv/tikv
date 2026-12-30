@@ -39,6 +39,14 @@ impl SyncableWrite for EncrypterWriter<File> {
     }
 }
 
+/// Makes a newly created or renamed file's directory entry durable.
+pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    match path.parent() {
+        Some(dir) => sync_dir(dir),
+        None => Ok(()),
+    }
+}
+
 #[derive(Clone)]
 pub struct ImportPath {
     // The path of the file that has been uploaded.
@@ -160,6 +168,7 @@ impl ImportFile {
         } else {
             file_system::rename(&self.path.temp, &self.path.save)?;
         }
+        sync_parent_dir(&self.path.save)?;
         Ok(())
     }
 
