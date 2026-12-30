@@ -2942,7 +2942,10 @@ impl<EK: KvEngine, ER: RaftEngine, T: Transport> StoreFsmDelegate<'_, EK, ER, T>
             return;
         }
 
-        let ranges = self.ranges_for_full_compact();
+        let Some(ranges) = self.ranges_for_full_compact() else {
+            debug!("no initialized region to compact, skip full compaction");
+            return;
+        };
 
         let compact_load_controller =
             FullCompactController::new(1, 15 * 60, Box::new(compact_predicate_fn));
@@ -2965,7 +2968,7 @@ impl<EK: KvEngine, ER: RaftEngine, T: Transport> StoreFsmDelegate<'_, EK, ER, T>
     }
 
     /// Use ranges assigned to each region as increments for full compaction.
-    fn ranges_for_full_compact(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+    fn ranges_for_full_compact(&self) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
         let meta = self.ctx.store_meta.lock().unwrap();
         full_compact_ranges(meta.regions.values())
     }
@@ -3725,20 +3728,30 @@ impl<EK: KvEngine, ER: RaftEngine, T: Transport> StoreFsmDelegate<'_, EK, ER, T>
 }
 
 /// Returns the encoded key ranges of the regions to compact in a periodic full
-/// compaction.
+/// compaction, or `None` if there is nothing to compact.
 ///
 /// `StoreMeta::regions` also holds uninitialized regions: a peer created by a
 /// raft message is registered there before its snapshot is applied, with no
 /// peers and no key range yet. They have no data to compact, and
 /// `keys::enc_start_key` asserts on them, so they are skipped.
+///
+/// An empty list of ranges makes the compaction cover the whole engine. This is
+/// kept for a store with no region at all, but a store whose regions are all
+/// uninitialized has nothing to compact.
 fn full_compact_ranges<'a>(
     regions: impl IntoIterator<Item = &'a metapb::Region>,
-) -> Vec<(Vec<u8>, Vec<u8>)> {
-    regions
+) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut has_regions = false;
+    let ranges: Vec<_> = regions
         .into_iter()
+        .inspect(|_| has_regions = true)
         .filter(|region| util::is_region_initialized(region))
         .map(|region| (keys::enc_start_key(region), keys::enc_end_key(region)))
-        .collect()
+        .collect();
+    if has_regions && ranges.is_empty() {
+        return None;
+    }
+    Some(ranges)
 }
 
 #[cfg(test)]
@@ -4073,8 +4086,11 @@ mod tests {
         let ranges = full_compact_ranges([&uninitialized, &initialized]);
         assert_eq!(
             ranges,
-            vec![(keys::data_key(b"a"), keys::data_end_key(b"z"))]
+            Some(vec![(keys::data_key(b"a"), keys::data_end_key(b"z"))])
         );
-        assert!(full_compact_ranges([&uninitialized]).is_empty());
+        // Only uninitialized regions: nothing to compact.
+        assert_eq!(full_compact_ranges([&uninitialized]), None);
+        // No region at all: compact the whole engine, as before.
+        assert_eq!(full_compact_ranges(std::iter::empty()), Some(vec![]));
     }
 }
