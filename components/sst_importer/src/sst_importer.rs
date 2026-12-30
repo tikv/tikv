@@ -634,6 +634,8 @@ impl<E: KvEngine> SstImporter<E> {
 
         match self.read_existing_sst_range(path) {
             Ok(range) => {
+                // The attempt that placed it may have failed to sync.
+                sync_parent_dir(path)?;
                 info!("reuse existing downloaded SST"; "meta" => ?meta, "path" => ?path, "range" => ?range);
                 Ok(Some(range))
             }
@@ -764,6 +766,9 @@ impl<E: KvEngine> SstImporter<E> {
             }
         }
 
+        // The attempt that placed them may have failed to sync. Both are in the
+        // same directory.
+        sync_parent_dir(&write_path.save)?;
         info!("reuse existing latest MVCC SSTs"; "meta" => ?basic_meta, "range" => ?range, "ssts" => ?ssts);
         Ok(Some(Some(DownloadFilesExtResult { range, ssts })))
     }
@@ -4459,7 +4464,8 @@ mod tests {
 
     // A directory that is writable but not readable still allows creating and
     // renaming files in it, but it can't be opened to be synced. So each of these
-    // fails only if it syncs the directory after putting the SST there.
+    // fails only if it syncs the directory, both when putting the SST there and
+    // when a retry finds it there.
     #[cfg(unix)]
     #[test]
     fn test_sst_placement_syncs_import_dir() {
@@ -4492,13 +4498,26 @@ mod tests {
         let write_backend = external_storage::make_local_backend(ext_write_dir.path());
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        for case in ["rename", "rewrite", "batch", "merged", "upload"] {
+        let (_key_dir, key_manager) = new_key_manager_for_test();
+        let cases = [
+            ("rename", None),
+            ("rewrite", None),
+            ("batch", None),
+            ("merged", None),
+            ("upload", None),
+            ("upload", Some(key_manager)),
+        ];
+        for (case, key_manager) in cases {
             let importer_dir = tempfile::tempdir().unwrap();
             let cfg = Config::default();
-            let importer =
-                SstImporter::<TestEngine>::new(&cfg, &importer_dir, None, ApiVersion::V1, false)
-                    .unwrap();
-            let db = create_sst_test_engine().unwrap();
+            let importer = SstImporter::<TestEngine>::new(
+                &cfg,
+                &importer_dir,
+                key_manager.clone(),
+                ApiVersion::V1,
+                false,
+            )
+            .unwrap();
 
             let target_meta = match case {
                 "batch" => &multi_basic_meta,
@@ -4507,69 +4526,63 @@ mod tests {
             };
             let save = importer.dir.join_for_write(target_meta).unwrap().save;
             let dir = save.parent().unwrap().to_owned();
-            let mut upload = (case == "upload").then(|| {
-                let mut upload_meta = meta.clone();
-                upload_meta.set_crc32(crc32fast::hash(b"data"));
-                let mut file = importer.create(&upload_meta).unwrap();
-                file.append(b"data").unwrap();
-                file
-            });
-
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
-            // Permissions don't stop root, so there is nothing to observe.
-            if fs::File::open(&dir).is_ok() {
-                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-                return;
-            }
-
-            let result = match case {
-                "rename" | "rewrite" => {
-                    let rule = if case == "rewrite" {
-                        new_rewrite_rule(b"t123", b"t567", 0)
-                    } else {
-                        RewriteRule::default()
-                    };
-                    importer
-                        .download(
-                            &meta,
-                            &backend,
-                            "sample.sst",
-                            &rule,
+            let mut upload_meta = meta.clone();
+            upload_meta.set_crc32(crc32fast::hash(b"data"));
+            let attempt = || -> Result<()> {
+                let db = create_sst_test_engine().unwrap();
+                match case {
+                    "rename" | "rewrite" => {
+                        let rule = if case == "rewrite" {
+                            new_rewrite_rule(b"t123", b"t567", 0)
+                        } else {
+                            RewriteRule::default()
+                        };
+                        importer
+                            .download(
+                                &meta,
+                                &backend,
+                                "sample.sst",
+                                &rule,
+                                None,
+                                Limiter::new(f64::INFINITY),
+                                db,
+                            )
+                            .map(|_| ())
+                    }
+                    "batch" => runtime
+                        .block_on(importer.download_files_ext_with_ssts(
+                            &multi_basic_meta,
+                            &multi_metas,
+                            &multi_backend,
+                            &RewriteRule::default(),
                             None,
                             Limiter::new(f64::INFINITY),
                             db,
-                        )
-                        .map(|_| ())
+                            DownloadExt::default(),
+                        ))
+                        .map(|_| ()),
+                    "merged" => runtime
+                        .block_on(importer.download_files_ext_with_latest_mvcc(
+                            &write_meta,
+                            &write_metas,
+                            &write_backend,
+                            &RewriteRule::default(),
+                            None,
+                            Limiter::new(f64::INFINITY),
+                            db,
+                            DownloadExt::default().req_type(DownloadRequestType::Keyspace),
+                        ))
+                        .map(|_| ()),
+                    _ => {
+                        let mut file = importer.create(&upload_meta)?;
+                        file.append(b"data")?;
+                        file.finish()
+                    }
                 }
-                "batch" => runtime
-                    .block_on(importer.download_files_ext_with_ssts(
-                        &multi_basic_meta,
-                        &multi_metas,
-                        &multi_backend,
-                        &RewriteRule::default(),
-                        None,
-                        Limiter::new(f64::INFINITY),
-                        db,
-                        DownloadExt::default(),
-                    ))
-                    .map(|_| ()),
-                "merged" => runtime
-                    .block_on(importer.download_files_ext_with_latest_mvcc(
-                        &write_meta,
-                        &write_metas,
-                        &write_backend,
-                        &RewriteRule::default(),
-                        None,
-                        Limiter::new(f64::INFINITY),
-                        db,
-                        DownloadExt::default().req_type(DownloadRequestType::Keyspace),
-                    ))
-                    .map(|_| ()),
-                _ => upload.as_mut().unwrap().finish(),
             };
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-
-            match result {
+            let set_mode =
+                |mode| fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            let assert_sync_failed = |result: Result<()>| match result {
                 Err(Error::Io(e)) => {
                     assert_eq!(e.kind(), ErrorKind::PermissionDenied, "{}", case)
                 }
@@ -4577,6 +4590,30 @@ mod tests {
                     "{}: expected the directory sync to fail, got {:?}",
                     case, other
                 ),
+            };
+
+            set_mode(0o300);
+            // Permissions don't stop root, so there is nothing to observe.
+            if fs::File::open(&dir).is_ok() {
+                set_mode(0o700);
+                return;
+            }
+            assert_sync_failed(attempt());
+
+            if case == "upload" {
+                // Nothing is left behind to reject the retry.
+                set_mode(0o700);
+                check_file_not_exists(&save, key_manager.as_deref());
+                attempt().unwrap();
+                assert!(save.is_file(), "{}", case);
+            } else {
+                assert_sync_failed(attempt());
+                set_mode(0o700);
+                attempt().unwrap();
+                // The SST is there now, and reusing it has to sync too.
+                set_mode(0o300);
+                assert_sync_failed(attempt());
+                set_mode(0o700);
             }
         }
     }

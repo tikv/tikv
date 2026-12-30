@@ -168,8 +168,25 @@ impl ImportFile {
         } else {
             file_system::rename(&self.path.temp, &self.path.save)?;
         }
-        sync_parent_dir(&self.path.save)?;
+        if let Err(e) = sync_parent_dir(&self.path.save) {
+            // The upload failed, don't leave a file that rejects the retry.
+            self.remove_saved();
+            return Err(e.into());
+        }
         Ok(())
+    }
+
+    fn remove_saved(&self) {
+        let path = &self.path.save;
+        if let Some(ref manager) = self.key_manager {
+            if let Err(e) = manager.delete_file(path.to_str().unwrap(), None) {
+                warn!("fail to remove encryption metadata of the unsynced file";
+                      "file" => ?self, "err" => ?e);
+            }
+        }
+        if let Err(e) = file_system::remove_file(path) {
+            warn!("fail to remove the unsynced file"; "file" => ?self, "err" => ?e);
+        }
     }
 
     fn cleanup(&mut self) -> Result<()> {
