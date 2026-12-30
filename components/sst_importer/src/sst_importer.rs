@@ -57,7 +57,7 @@ use crate::{
         cache_map::{CacheMap, ShareOwned},
         storage_cache::StorageBackendFactory,
     },
-    import_file::{ImportDir, ImportFile},
+    import_file::{ImportDir, ImportFile, sync_parent_dir},
     import_mode::{ImportModeSwitcher, RocksDbMetricsFn},
     import_mode2::{HashRange, ImportModeSwitcherV2},
     metrics::*,
@@ -634,6 +634,8 @@ impl<E: KvEngine> SstImporter<E> {
 
         match self.read_existing_sst_range(path) {
             Ok(range) => {
+                // The attempt that placed it may have failed to sync.
+                sync_parent_dir(path)?;
                 info!("reuse existing downloaded SST"; "meta" => ?meta, "path" => ?path, "range" => ?range);
                 Ok(Some(range))
             }
@@ -764,6 +766,9 @@ impl<E: KvEngine> SstImporter<E> {
             }
         }
 
+        // The attempt that placed them may have failed to sync. Both are in the
+        // same directory.
+        sync_parent_dir(&write_path.save)?;
         info!("reuse existing latest MVCC SSTs"; "meta" => ?basic_meta, "range" => ?range, "ssts" => ?ssts);
         Ok(Some(Some(DownloadFilesExtResult { range, ssts })))
     }
@@ -2071,25 +2076,7 @@ impl<E: KvEngine> SstImporter<E> {
         })()?;
 
         if let Some(range) = direct_retval {
-            if let Some(key_manager) = &self.key_manager {
-                let temp_str = path
-                    .temp
-                    .to_str()
-                    .ok_or_else(|| Error::InvalidSstPath(path.temp.clone()))?;
-                let save_str = path
-                    .save
-                    .to_str()
-                    .ok_or_else(|| Error::InvalidSstPath(path.save.clone()))?;
-                key_manager.link_file(temp_str, save_str)?;
-                let r = file_system::rename(&path.temp, &path.save);
-                let del_file = if r.is_ok() { temp_str } else { save_str };
-                if let Err(e) = key_manager.delete_file(del_file, None) {
-                    warn!("fail to remove encryption metadata during 'do_download'"; "err" => ?e);
-                }
-                r?;
-            } else {
-                file_system::rename(&path.temp, &path.save)?;
-            }
+            path.save(self.key_manager.as_deref())?;
             IMPORTER_DOWNLOAD_DURATION
                 .with_label_values(&["rename"])
                 .observe(start_rename_rewrite.saturating_elapsed().as_secs_f64());
@@ -2228,6 +2215,7 @@ impl<E: KvEngine> SstImporter<E> {
         if let Some(start_key) = first_key {
             let start_finish = Instant::now();
             sst_writer.finish()?;
+            sync_parent_dir(&path.save)?;
             IMPORTER_DOWNLOAD_DURATION
                 .with_label_values(&["finish"])
                 .observe(start_finish.saturating_elapsed().as_secs_f64());
@@ -2781,6 +2769,7 @@ impl<E: KvEngine> SstImporter<E> {
         if let Some(start_key) = first_key {
             let start_finish = Instant::now();
             sst_writer.finish()?;
+            sync_parent_dir(&dst_file_name)?;
             IMPORTER_DOWNLOAD_DURATION
                 .with_label_values(&["finish"])
                 .observe(start_finish.saturating_elapsed().as_secs_f64());
@@ -3027,6 +3016,8 @@ impl<E: KvEngine> SstImporter<E> {
 
             let start_finish = Instant::now();
             let write_info = write_writer.finish()?;
+            // `default_dst` is in the same directory, so one sync covers both.
+            sync_parent_dir(&write_dst)?;
             IMPORTER_DOWNLOAD_DURATION
                 .with_label_values(&["finish"])
                 .observe(start_finish.saturating_elapsed().as_secs_f64());
@@ -4469,6 +4460,162 @@ mod tests {
         assert_eq!(range.get_end(), b"t123_r13");
         let sst_reader = new_sst_reader(path.save.to_str().unwrap(), None);
         sst_reader.verify_checksum().unwrap();
+    }
+
+    // A directory that is writable but not readable still allows creating and
+    // renaming files in it, but it can't be opened to be synced. So each of these
+    // fails only if it syncs the directory, both when putting the SST there and
+    // when a retry finds it there.
+    #[cfg(unix)]
+    #[test]
+    fn test_sst_placement_syncs_import_dir() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        use engine_traits::CF_WRITE;
+
+        let (_ext_sst_dir, backend, meta) = create_sample_external_sst_file().unwrap();
+        let (_ext_multi_dir, multi_backend, multi_metas) =
+            create_multiple_external_sst_files(2).unwrap();
+        let multi_basic_meta = multi_metas[0].1.clone();
+        let multi_metas: HashMap<String, SstMeta> = multi_metas.into_iter().collect();
+
+        let ext_write_dir = tempfile::tempdir().unwrap();
+        let write_path = ext_write_dir.path().join("w.sst");
+        let mut writer = new_sst_writer(write_path.to_str().unwrap());
+        writer
+            .put(
+                &get_encoded_key(b"tmerge_a", 100),
+                &get_write_value(WriteType::Put, 50, Some(b"v".to_vec())),
+            )
+            .unwrap();
+        let mut write_meta = meta.clone();
+        write_meta.set_cf_name(CF_WRITE.to_owned());
+        write_meta.set_length(writer.finish().unwrap().file_size());
+        write_meta.clear_range();
+        write_meta.mut_range().set_start(b"tmerge_a".to_vec());
+        write_meta.mut_range().set_end(b"tmerge_z".to_vec());
+        let write_metas = HashMap::from([("w.sst".to_owned(), write_meta.clone())]);
+        let write_backend = external_storage::make_local_backend(ext_write_dir.path());
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (_key_dir, key_manager) = new_key_manager_for_test();
+        let cases = [
+            ("rename", None),
+            ("rewrite", None),
+            ("batch", None),
+            ("merged", None),
+            ("upload", None),
+            ("upload", Some(key_manager)),
+        ];
+        for (case, key_manager) in cases {
+            let importer_dir = tempfile::tempdir().unwrap();
+            let cfg = Config::default();
+            let importer = SstImporter::<TestEngine>::new(
+                &cfg,
+                &importer_dir,
+                key_manager.clone(),
+                ApiVersion::V1,
+                false,
+            )
+            .unwrap();
+
+            let target_meta = match case {
+                "batch" => &multi_basic_meta,
+                "merged" => &write_meta,
+                _ => &meta,
+            };
+            let save = importer.dir.join_for_write(target_meta).unwrap().save;
+            let dir = save.parent().unwrap().to_owned();
+            let mut upload_meta = meta.clone();
+            upload_meta.set_crc32(crc32fast::hash(b"data"));
+            let attempt = || -> Result<()> {
+                let db = create_sst_test_engine().unwrap();
+                match case {
+                    "rename" | "rewrite" => {
+                        let rule = if case == "rewrite" {
+                            new_rewrite_rule(b"t123", b"t567", 0)
+                        } else {
+                            RewriteRule::default()
+                        };
+                        importer
+                            .download(
+                                &meta,
+                                &backend,
+                                "sample.sst",
+                                &rule,
+                                None,
+                                Limiter::new(f64::INFINITY),
+                                db,
+                            )
+                            .map(|_| ())
+                    }
+                    "batch" => runtime
+                        .block_on(importer.download_files_ext_with_ssts(
+                            &multi_basic_meta,
+                            &multi_metas,
+                            &multi_backend,
+                            &RewriteRule::default(),
+                            None,
+                            Limiter::new(f64::INFINITY),
+                            db,
+                            DownloadExt::default(),
+                        ))
+                        .map(|_| ()),
+                    "merged" => runtime
+                        .block_on(importer.download_files_ext_with_latest_mvcc(
+                            &write_meta,
+                            &write_metas,
+                            &write_backend,
+                            &RewriteRule::default(),
+                            None,
+                            Limiter::new(f64::INFINITY),
+                            db,
+                            DownloadExt::default().req_type(DownloadRequestType::Keyspace),
+                        ))
+                        .map(|_| ()),
+                    _ => {
+                        let mut file = importer.create(&upload_meta)?;
+                        file.append(b"data")?;
+                        file.finish()
+                    }
+                }
+            };
+            let set_mode =
+                |mode| fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            let assert_sync_failed = |result: Result<()>| match result {
+                Err(Error::Io(e)) => {
+                    assert_eq!(e.kind(), ErrorKind::PermissionDenied, "{}", case)
+                }
+                other => panic!(
+                    "{}: expected the directory sync to fail, got {:?}",
+                    case, other
+                ),
+            };
+
+            set_mode(0o300);
+            // Permissions don't stop root, so there is nothing to observe.
+            if fs::File::open(&dir).is_ok() {
+                set_mode(0o700);
+                return;
+            }
+            assert_sync_failed(attempt());
+
+            if case == "upload" {
+                // Nothing is left behind to reject the retry.
+                set_mode(0o700);
+                check_file_not_exists(&save, key_manager.as_deref());
+                attempt().unwrap();
+                assert!(save.is_file(), "{}", case);
+            } else {
+                assert_sync_failed(attempt());
+                set_mode(0o700);
+                attempt().unwrap();
+                // The SST is there now, and reusing it has to sync too.
+                set_mode(0o300);
+                assert_sync_failed(attempt());
+                set_mode(0o700);
+            }
+        }
     }
 
     #[test]
