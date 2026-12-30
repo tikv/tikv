@@ -216,7 +216,7 @@ pub fn flush_put_impl<E: Engine>(
     generation: u64,
     should_not_exist: bool,
 ) -> txn::Result<WriteResult> {
-    flush_put_impl_with_assertion(
+    flush_put_impl_with_checks(
         engine,
         key,
         value,
@@ -228,7 +228,7 @@ pub fn flush_put_impl<E: Engine>(
     )
 }
 
-pub fn flush_put_impl_with_assertion<E: Engine>(
+pub fn flush_put_impl_with_checks<E: Engine>(
     engine: &mut E,
     key: &[u8],
     value: impl Into<Vec<u8>>,
@@ -236,16 +236,15 @@ pub fn flush_put_impl_with_assertion<E: Engine>(
     start_ts: impl Into<TimeStamp>,
     generation: u64,
     should_not_exist: bool,
-    assertion: Assertion,
+    checks: impl Into<txn_types::MutationChecks>,
 ) -> txn::Result<WriteResult> {
-    let key = Key::from_raw(key);
+    let row = (Key::from_raw(key), value.into());
     let start_ts = start_ts.into();
-    let mut m = if should_not_exist {
-        Mutation::make_insert(key, value.into())
+    let m = if should_not_exist {
+        Mutation::Insert(row, checks.into())
     } else {
-        Mutation::make_put(key, value.into())
+        Mutation::Put(row, checks.into())
     };
-    m.set_assertion(assertion);
     let cmd = Flush::new(
         start_ts,
         pk.into(),

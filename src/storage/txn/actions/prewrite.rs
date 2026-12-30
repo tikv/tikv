@@ -223,9 +223,10 @@ pub fn prewrite_with_generation<S: Snapshot>(
     // Reuse the write from lock amendment or constraint checking for both
     // the row version and the assertion. `None` means the row is absent
     // only when `prev_write_loaded` is true.
+    let check_constraint = !lock_amended && !mutation.skip_constraint_check();
     let (mut prev_write, mut prev_write_loaded) = if lock_amended {
         (check_lock_amendment(&mut mutation, reader)?, true)
-    } else if !mutation.skip_constraint_check() {
+    } else if check_constraint {
         (mutation.check_for_newer_version(reader)?, true)
     } else {
         (None, false)
@@ -242,11 +243,6 @@ pub fn prewrite_with_generation<S: Snapshot>(
         } else {
             prev_write = if !prev_write_loaded {
                 reader.get_write_with_commit_ts(&mutation.key, TimeStamp::max())?
-            } else if mutation.should_not_exist && !lock_amended {
-                // `check_for_newer_version` verified absence even below Lock/Rollback.
-                // Lock amendment only checks that the latest write predates
-                // `start_ts`, so an older Put may still exist.
-                None
             } else {
                 reader.data_write_from(&mutation.key, prev_write)?
             };
@@ -265,6 +261,11 @@ pub fn prewrite_with_generation<S: Snapshot>(
                 prev_write.as_ref(),
             )?;
         }
+    }
+
+    // Report a stale read as a write conflict before checking uniqueness.
+    if let (true, Some((write, ts))) = (check_constraint, &prev_write) {
+        check_data_constraint(reader, mutation.should_not_exist, write, *ts, &mutation.key)?;
     }
 
     // Pipelined DML drops a mutation from the client buffer after flushing it.
@@ -709,10 +710,6 @@ impl<'a> PrewriteMutation<'a> {
                     }
                 }
             }
-            // Should check it when no lock exists, otherwise it can report error when there
-            // is a lock belonging to a committed transaction which deletes the key.
-            check_data_constraint(reader, self.should_not_exist, &write, commit_ts, &self.key)?;
-
             return Ok(Some((write, commit_ts)));
         }
         // If seek_ts is max and it goes here, there is no write record for this key.
@@ -912,7 +909,9 @@ impl<'a> PrewriteMutation<'a> {
         // the check was skipped before.
         if assertion_err.is_err() {
             if self.skip_constraint_check() {
-                self.check_for_newer_version(reader)?;
+                if let Some((write, ts)) = self.check_for_newer_version(reader)? {
+                    check_data_constraint(reader, self.should_not_exist, &write, ts, &self.key)?;
+                }
             }
             let (write, commit_ts) = write
                 .as_ref()

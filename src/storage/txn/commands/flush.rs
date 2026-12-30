@@ -220,9 +220,9 @@ impl Flush {
 #[cfg(test)]
 mod tests {
 
-    use kvproto::kvrpcpb::{Assertion, Context};
+    use kvproto::kvrpcpb::{Assertion, Context, WriteConflictReason};
     use tikv_kv::Engine;
-    use txn_types::TimeStamp;
+    use txn_types::{MutationChecks, TimeStamp};
 
     use crate::storage::{
         ProcessResult, TestEngineBuilder,
@@ -234,9 +234,10 @@ mod tests {
         txn::{
             Error, ErrorInner,
             tests::{
-                flush_put_impl, flush_put_impl_with_assertion, must_acquire_pessimistic_lock,
+                flush_put_impl, flush_put_impl_with_checks, must_acquire_pessimistic_lock,
                 must_acquire_pessimistic_lock_err, must_commit, must_flush_put,
-                must_pessimistic_locked, must_prewrite_put, must_prewrite_put_err,
+                must_pessimistic_locked, must_prewrite_lock, must_prewrite_put,
+                must_prewrite_put_err, must_rollback,
             },
         },
     };
@@ -250,7 +251,7 @@ mod tests {
         generation: u64,
         assertion: Assertion,
     ) {
-        let res = flush_put_impl_with_assertion(
+        let res = flush_put_impl_with_checks(
             engine, key, value, pk, start_ts, generation, false, assertion,
         );
         assert!(res.is_ok());
@@ -395,6 +396,46 @@ mod tests {
             Error(box ErrorInner::Mvcc(MvccError(box MvccErrorInner::AlreadyExist { key, existing_start_ts})))
             if key == k  && existing_start_ts == 1.into()
         ));
+    }
+
+    #[test]
+    fn test_flush_row_version() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let k = b"k";
+        must_prewrite_put(&mut engine, k, b"v", k, 80);
+        must_commit(&mut engine, k, 80, 90);
+        must_prewrite_lock(&mut engine, k, k, 95);
+        must_commit(&mut engine, k, 95, 100);
+        must_rollback(&mut engine, k, 110, false);
+
+        let flush = |engine: &mut _, generation, insert, ts: u64| {
+            let checks = MutationChecks::RowVersion {
+                assertion: Assertion::None,
+                commit_ts: ts.into(),
+                skip_if_locked: false,
+            };
+            flush_put_impl_with_checks(engine, k, *b"new", k, 120, generation, insert, checks)
+        };
+        // An insert is a duplicate only if the observed version still matches.
+        assert!(matches!(
+            flush(&mut engine, 1, true, 90),
+            Err(Error(box ErrorInner::Mvcc(MvccError(box MvccErrorInner::AlreadyExist {
+                ..
+            }))))
+        ));
+        let insert = flush(&mut engine, 1, true, 0);
+        let first = flush(&mut engine, 1, false, 90).unwrap();
+        engine.write(&Context::new(), first.to_be_write).unwrap();
+        let second = flush(&mut engine, 2, false, 110);
+        for result in [insert, second] {
+            assert!(matches!(
+                result,
+                Err(Error(box ErrorInner::Mvcc(MvccError(box MvccErrorInner::WriteConflict {
+                    reason: WriteConflictReason::ExpectedCommitTsMismatch,
+                    conflict_commit_ts, ..
+                })))) if conflict_commit_ts == 90.into()
+            ));
+        }
     }
 
     #[test]

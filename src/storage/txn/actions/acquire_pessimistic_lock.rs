@@ -259,11 +259,10 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
     let mut conflict_info = None;
 
     // Conflict checks use the newest write, which can be a Lock or Rollback.
-    // Resolve the visible Put only when its value or version is needed.
+    // Resolve the visible Put for existence, value or version checks.
     let mut last_change;
-    let mut prev_write = if let Some((commit_ts, write)) =
-        reader.seek_write(&key, TimeStamp::max())?
-    {
+    let head = reader.seek_write(&key, TimeStamp::max())?;
+    let mut prev_write = if let Some((commit_ts, write)) = head {
         // A write newer than the locking read's snapshot requires a retry
         // or Force Lock. Even a write at or before for_update_ts can differ
         // from the row the client used, so check expected_commit_ts below.
@@ -323,35 +322,15 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
             }
         }
 
-        // Check data constraint when acquiring pessimistic lock.
-        check_data_constraint(reader, should_not_exist, &write, commit_ts, &key).or_else(|e| {
-            if is_already_exist(&e) {
-                // If `allow_lock_with_conflict` is set and there is write conflict,
-                // and the constraint check doesn't pass on the latest version,
-                // return a WriteConflict error instead of AlreadyExist, to inform the
-                // client to retry.
-                if let Some(conflict_info) = conflict_info {
-                    return Err(conflict_info.into_write_conflict_error(
-                        reader.start_ts,
-                        primary.to_vec(),
-                        key.to_raw()?,
-                    ));
-                }
-            }
-            Err(e)
-        })?;
-
         last_change = next_last_change_info(&key, &write, txn.start_ts, reader, commit_ts)?;
-
-        // A successful absence check already looked through any non-data writes.
-        (!should_not_exist).then_some((write, commit_ts))
+        Some((write, commit_ts))
     } else {
         last_change = LastChange::NotExist;
         None
     };
     // Force Lock also returns the row so TiDB can retry from its cache.
     let return_value = need_value || conflict_info.is_some();
-    if return_value || need_check_existence || expected_commit_ts.is_some() {
+    if should_not_exist || return_value || need_check_existence || expected_commit_ts.is_some() {
         prev_write = reader.data_write_from(&key, prev_write)?;
         if let Some(expected) = expected_commit_ts {
             check_row_version(
@@ -363,6 +342,19 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
                 prev_write.as_ref(),
             )?;
         }
+    }
+    if let Some((ref write, ts)) = prev_write {
+        check_data_constraint(reader, should_not_exist, write, ts, &key).or_else(|e| {
+            // Force Lock must report a concurrent write so the client retries.
+            if let Some(info) = conflict_info.filter(|_| is_already_exist(&e)) {
+                return Err(info.into_write_conflict_error(
+                    reader.start_ts,
+                    primary.to_vec(),
+                    key.to_raw()?,
+                ));
+            }
+            Err(e)
+        })?;
     }
     if !tls_can_enable(LAST_CHANGE_TS) {
         last_change = LastChange::Unknown;
@@ -1982,7 +1974,7 @@ pub mod tests {
         let need_check_existence = false;
         let mut txn = MvccTxn::new(start_ts, cm.clone());
         let mut reader = SnapshotReader::new(start_ts, snapshot, true);
-        let _res = acquire_pessimistic_lock(
+        let err = acquire_pessimistic_lock(
             &mut txn,
             &mut reader,
             Key::from_raw(key),
@@ -1999,10 +1991,13 @@ pub mod tests {
             false,
             false,
             |_| false,
-            None,
+            Some(TimeStamp::zero()),
         )
         .unwrap_err();
-
+        assert!(matches!(*err.0, ErrorInner::WriteConflict {
+            reason: WriteConflictReason::ExpectedCommitTsMismatch,
+            conflict_commit_ts, ..
+        } if conflict_commit_ts == 5.into()));
         assert_eq!(cm.max_ts().into_inner(), 15);
 
         // T3: start_ts = 8, commit_ts = max_ts + 1 = 16, prewrite a DELETE operation on
