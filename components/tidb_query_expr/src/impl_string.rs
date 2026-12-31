@@ -742,38 +742,30 @@ pub fn substring_index(
     if count == 0 || s.is_empty() || delim.is_empty() {
         return Ok(writer.write_ref(Some(b"")));
     }
-    let finder = if count > 0 {
-        memmem::find
-    } else {
-        memmem::rfind
-    };
-    let mut remaining = s;
-    let mut remaining_pattern_count = count.abs();
-    let mut bound = 0;
-    while remaining_pattern_count > 0 {
-        if let Some(offset) = finder(remaining, delim) {
-            if count > 0 {
-                bound += offset + delim.len();
-                remaining = &s[bound..];
-            } else {
-                bound = offset;
-                remaining = &s[..bound];
-            }
-        } else {
-            break;
-        }
-        remaining_pattern_count -= 1;
+    let n = count.unsigned_abs();
+    if n > s.len() as u64 {
+        return Ok(writer.write_ref(Some(s)));
     }
-
-    let result = if remaining_pattern_count > 0 {
-        s
-    } else if count > 0 {
-        &s[..bound - delim.len()]
+    let n = n as usize;
+    let result = if count > 0 {
+        memmem::find_iter(s, delim).nth(n - 1).map(|i| &s[..i])
     } else {
-        &s[bound + delim.len()..]
+        let index = if delim.len() == 1 {
+            memmem::rfind_iter(s, delim).nth(n - 1)
+        } else {
+            // TiDB splits from the left even for a negative count. Searching
+            // backwards can pick a different delimiter when matches overlap.
+            let mut matches = memmem::find_iter(s, delim);
+            matches
+                .clone()
+                .count()
+                .checked_sub(n)
+                .and_then(|i| matches.nth(i))
+        };
+        index.map(|i| &s[i + delim.len()..])
     };
 
-    Ok(writer.write_ref(Some(result)))
+    Ok(writer.write_ref(Some(result.unwrap_or(s))))
 }
 
 #[rpn_fn]
@@ -3522,6 +3514,30 @@ mod tests {
     #[test]
     fn test_substring_index() {
         let test_cases = vec![
+            (
+                Some(b"aaab".to_vec()),
+                Some(b"aa".to_vec()),
+                Some(-1),
+                Some(b"ab".to_vec()),
+            ),
+            (
+                Some(b"aaaaab".to_vec()),
+                Some(b"aa".to_vec()),
+                Some(-2),
+                Some(b"aaab".to_vec()),
+            ),
+            (
+                Some("你你你好".as_bytes().to_vec()),
+                Some("你你".as_bytes().to_vec()),
+                Some(-1),
+                Some("你好".as_bytes().to_vec()),
+            ),
+            (
+                Some(b"a.b.c".to_vec()),
+                Some(b".".to_vec()),
+                Some(i64::MIN),
+                Some(b"a.b.c".to_vec()),
+            ),
             (None, None, None, None),
             (Some(vec![]), None, None, None),
             (Some(vec![]), Some(vec![]), Some(1i64), Some(vec![])),
@@ -3593,7 +3609,7 @@ mod tests {
                 Some(b"jjjjj".to_vec()),
                 Some(b"jj".to_vec()),
                 Some(-1),
-                Some(vec![]),
+                Some(b"j".to_vec()),
             ),
             (
                 Some(b"kkkkk".to_vec()),
