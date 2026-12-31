@@ -58,7 +58,7 @@ impl MvccInfo {
                         write_info.set_has_gc_fence(true);
                         write_info.set_gc_fence(gc_fence.into_inner());
                     }
-                    if !matches!(
+                    if matches!(
                         write.last_change,
                         LastChange::NotExist | LastChange::Exist { .. }
                     ) {
@@ -492,4 +492,33 @@ storage_callback! {
 
 pub trait StorageCallbackType: Sized {
     fn callback(cb: Callback<Self>) -> StorageCallback;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mvcc_info_write_last_change() {
+        for (last_change, expected) in [
+            (LastChange::Unknown, (0, 0)),
+            (LastChange::NotExist, (0, 1)),
+            (LastChange::make_exist(12.into(), 3), (12, 3)),
+        ] {
+            let write = Write::new(WriteType::Lock, 20.into(), None).set_last_change(last_change);
+            let info = MvccInfo {
+                writes: vec![(21.into(), write)],
+                ..Default::default()
+            }
+            .into_proto();
+            let write = &info.get_writes()[0];
+            assert_eq!(
+                (
+                    write.get_last_change_ts(),
+                    write.get_versions_to_last_change()
+                ),
+                expected
+            );
+        }
+    }
 }
