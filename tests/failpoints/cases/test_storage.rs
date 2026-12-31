@@ -655,9 +655,6 @@ fn shared_pessimistic_locks_report_apply_failure(in_memory: bool) {
     acquire(Op::SharedPessimisticLock, 10, false, false)
         .unwrap()
         .unwrap();
-    // A competing X must persist the shrink-only change before reporting a
-    // conflict.
-    assert_apply_failed(Op::PessimisticLock, 20, false);
     assert_apply_failed(Op::PessimisticLock, 10, true);
     acquire(Op::PessimisticLock, 10, true, false)
         .unwrap()
@@ -2251,28 +2248,17 @@ fn test_shared_exclusive_lock_conflict() {
             .is_some()
     );
 
-    // Exclusive lock gets KeyIsLocked immediately at first time. It sets the shared
-    // lock shrink-only.
-    let exclusive_lock = acquire_lock(30, false);
-    let err = exclusive_lock
-        .recv_timeout(Duration::from_millis(100))
-        .unwrap()
-        .unwrap()
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        storage::Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(mvcc::Error(
-            box mvcc::ErrorInner::KeyIsLocked { .. },
-        )))))
-    ));
-
-    // Exclusive lock is blocked by shrink-only shared lock when re-acquiring.
+    // The first X conflict must queue without writing the shared wrapper.
+    fail::cfg("rockskv_write_modifies", "return()").unwrap();
     let exclusive_lock = acquire_lock(30, false);
     exclusive_lock
         .recv_timeout(Duration::from_millis(100))
         .unwrap_err();
 
-    // New shared lock is also blocked by shrink-only shared lock.
+    fail::remove("rockskv_write_modifies");
+    assert!(!load_shared_lock().is_shrink_only());
+
+    // The queued writer blocks new readers.
     let shared_lock = acquire_lock(40, true);
     shared_lock
         .recv_timeout(Duration::from_millis(100))
@@ -2410,23 +2396,7 @@ fn test_resolve_shared_locks() {
         acquire_lock(ts, true).recv().unwrap().unwrap();
     }
 
-    // Try to acquire exclusive lock first time, which turns shared locks into
-    // shrink-only and receives KeyIsLocked immediately.
-    let exclusive_lock = acquire_lock(30, false);
-    let err = exclusive_lock
-        .recv_timeout(Duration::from_millis(100))
-        .unwrap()
-        .unwrap()
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        storage::Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(mvcc::Error(
-            box mvcc::ErrorInner::KeyIsLocked { .. },
-        )))))
-    ));
-
-    // Try to acquire exclusive lock again, which will be blocked by shrink-only
-    // shared locks.
+    // The first exclusive request waits through the partial resolution.
     let exclusive_lock = acquire_lock(30, false);
     exclusive_lock.try_recv().unwrap_err();
 

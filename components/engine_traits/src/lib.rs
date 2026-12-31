@@ -277,6 +277,8 @@ mod file_system;
 pub use crate::file_system::*;
 mod flush;
 pub use flush::*;
+mod gc_ranges;
+pub use gc_ranges::{GcRangeGuard, GcRanges};
 mod import;
 pub use import::*;
 mod misc;

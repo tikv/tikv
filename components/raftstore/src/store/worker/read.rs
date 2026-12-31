@@ -41,7 +41,7 @@ use crate::{
         Callback, CasualMessage, CasualRouter, Peer, ProposalRouter, RaftCommand, ReadCallback,
         ReadResponse, RegionSnapshot, RequestInspector, RequestPolicy, TxnExt, cmd_resp,
         fsm::store::StoreMeta,
-        util::{self, LeaseState, RegionReadProgress, RemoteLease},
+        util::{self, LeaseReadError, LeaseState, RegionReadProgress, RemoteLease},
     },
 };
 
@@ -562,20 +562,19 @@ impl ReadDelegate {
         fail_point!("perform_read_local", |_| true);
 
         if let Some(ref lease) = self.leader_lease {
-            let term = lease.term();
-            if term == self.term {
-                if lease.inspect(Some(ts)) == LeaseState::Valid {
-                    fail_point!("after_pass_lease_check");
-                    return true;
-                } else {
-                    TLS_LOCAL_READ_METRICS
-                        .with(|m| m.borrow_mut().reject_reason.lease_expire.inc());
-                    debug!("rejected by lease expire"; "tag" => &self.tag);
+            let reason = if lease.term() != self.term {
+                RejectReason::term_mismatch
+            } else if let Some(reason) = lease.read_rejection(Some(ts)) {
+                match reason {
+                    LeaseReadError::PtpFenced => RejectReason::ptp_fence,
+                    LeaseReadError::Expired => RejectReason::lease_expire,
                 }
             } else {
-                TLS_LOCAL_READ_METRICS.with(|m| m.borrow_mut().reject_reason.term_mismatch.inc());
-                debug!("rejected by term mismatch"; "tag" => &self.tag);
-            }
+                fail_point!("after_pass_lease_check");
+                return true;
+            };
+            TLS_LOCAL_READ_METRICS.with(|m| m.borrow().reject_reason.get(reason).inc());
+            debug!("local read rejected"; "tag" => &self.tag, "reason" => reason.get_str());
         }
 
         false
@@ -1035,6 +1034,17 @@ where
             delegate.execute(ctx, req, &region, None, Some(local_read_ctx), &self.host);
         if let Some(snap) = response.snapshot.as_mut() {
             snap.bucket_meta = delegate.bucket_meta.clone();
+        }
+        // PTP may have fenced this grant during the read. A later quorum
+        // renewal publishes a new RemoteLease and advances last_valid_ts,
+        // forcing older batches to acquire a fresh snapshot.
+        if delegate
+            .leader_lease
+            .as_ref()
+            .is_some_and(RemoteLease::ptp_fenced)
+        {
+            TLS_LOCAL_READ_METRICS.with(|m| m.borrow().reject_reason.ptp_fence.inc());
+            return None;
         }
         // Try renew lease in advance
         delegate.maybe_renew_lease_advance(&self.router, snapshot_ts);

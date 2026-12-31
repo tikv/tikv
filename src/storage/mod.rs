@@ -12352,22 +12352,18 @@ mod tests {
             h.acquire_shared(&[&key], 10);
             h.acquire_shared(&[&key], 20);
             let head = resumable_head.then(|| {
-                let req = || {
-                    UpgradeTestHarness::only_if_exists(
-                        // Older start_ts wins the queue. Read past both rollback records.
-                        new_acquire_pessimistic_lock_command(
-                            vec![(key.clone(), false)],
-                            5,
-                            25,
-                            true,
-                            false,
-                        ),
+                let req = UpgradeTestHarness::only_if_exists(
+                    // Older start_ts wins the queue. Read past both rollback records.
+                    new_acquire_pessimistic_lock_command(
+                        vec![(key.clone(), false)],
+                        5,
+                        25,
                         true,
-                    )
-                };
-                // First attempt marks the wrapper shrink-only.
-                UpgradeTestHarness::assert_locked(h.exec(req()));
-                h.spawn_waiting(req()).1
+                        false,
+                    ),
+                    true,
+                );
+                h.spawn_waiting(req).1
             });
             let (_, upgrade) =
                 h.spawn_waiting(UpgradeTestHarness::req(&[&key], None, 10, false, true));
@@ -12631,15 +12627,12 @@ mod tests {
         let k2 = Key::from_raw(b"upgrade-unlock-resumable-only-if-exists");
         h.acquire_shared(&[&k2], 10);
         h.acquire_shared(&[&k2], 20);
-        let resumable_req = || {
-            UpgradeTestHarness::only_if_exists(
-                UpgradeTestHarness::req(&[&k2], None, 5, false, false),
-                true,
-            )
-            .lock_wait_timeout(wait_10s)
-        };
-        UpgradeTestHarness::assert_locked(h.exec(resumable_req()));
-        let (_, res_rx) = h.spawn_waiting(resumable_req());
+        let resumable_req = UpgradeTestHarness::only_if_exists(
+            UpgradeTestHarness::req(&[&k2], None, 5, false, false),
+            true,
+        )
+        .lock_wait_timeout(wait_10s);
+        let (_, res_rx) = h.spawn_waiting(resumable_req);
         let (_, up_rx) = h.spawn_waiting(
             UpgradeTestHarness::req(&[&k2], None, 10, false, true).lock_wait_timeout(wait_10s),
         );

@@ -97,7 +97,7 @@ pub struct ClientSuite {
 }
 
 impl SecurityConfig {
-    /// Validates ca, cert and private key.
+    /// Validates TLS file paths and peer name allowlists.
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
         check_key_file("ca key", &self.ca_path)?;
         check_key_file("cert key", &self.cert_path)?;
@@ -107,6 +107,12 @@ impl SecurityConfig {
             && (self.ca_path.is_empty() || self.cert_path.is_empty() || self.key_path.is_empty())
         {
             return Err("ca, cert and private key should be all configured.".into());
+        }
+        if self.cert_allowed_cn.contains("") {
+            return Err("cert-allowed-cn must not contain an empty string".into());
+        }
+        if self.cert_allowed_san.contains("") {
+            return Err("cert-allowed-san must not contain an empty string".into());
         }
         Ok(())
     }
@@ -303,9 +309,7 @@ impl ServerCredentialsFetcher for Fetcher {
     }
 }
 
-/// Check peer CN with cert-allowed-cn field.
-/// Return true when the match is successful (support wildcard pattern).
-/// Skip the check when the secure channel is not used.
+/// Checks the peer CN against cert-allowed-cn when using a secure channel.
 fn check_common_name(
     cert_allowed_cn: &HashSet<String>,
     ctx: &RpcContext<'_>,
@@ -354,14 +358,9 @@ fn check_subject_alternative_name(
     }
 }
 
-/// Check peer name with a set of allowed CN or SANs.
+/// Checks for an exact, case-sensitive match against a nonempty CN or SAN.
 pub fn match_peer_names(allowed_names: &HashSet<String>, name: &str) -> bool {
-    for cert_name in allowed_names {
-        if name.contains(cert_name) {
-            return true;
-        }
-    }
-    false
+    !name.is_empty() && allowed_names.contains(name)
 }
 
 #[cfg(test)]
@@ -371,6 +370,42 @@ mod tests {
     use tempfile::Builder;
 
     use super::*;
+
+    #[test]
+    fn test_match_peer_names() {
+        let mut allowed = HashSet::default();
+        for name in ["tidb", "tikv.example.com", "10.0.0.1"] {
+            allowed.insert(name.to_owned());
+            assert!(match_peer_names(&allowed, name));
+        }
+        for name in [
+            "tidb-backup-operator",
+            "evil-tikv.example.com.attacker.com",
+            "110.0.0.1",
+            "TiDB",
+        ] {
+            assert!(!match_peer_names(&allowed, name), "{name}");
+        }
+
+        allowed.insert(String::new());
+        assert!(!match_peer_names(&allowed, ""));
+        assert!(!match_peer_names(&allowed, "unlisted"));
+    }
+
+    #[test]
+    fn test_validate_peer_names() {
+        let mut cfg = SecurityConfig::default();
+        cfg.cert_allowed_cn.insert("tidb".to_owned());
+        cfg.cert_allowed_san.insert("tikv.example.com".to_owned());
+        cfg.validate().unwrap();
+
+        cfg.cert_allowed_cn.insert(String::new());
+        cfg.validate().unwrap_err();
+        cfg.cert_allowed_cn.remove("");
+
+        cfg.cert_allowed_san.insert(String::new());
+        cfg.validate().unwrap_err();
+    }
 
     #[test]
     fn test_security() {

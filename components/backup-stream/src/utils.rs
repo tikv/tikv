@@ -32,7 +32,6 @@ use tikv_util::{
         IoStat, ThreadInspector, ThreadInspectorImpl as OsInspector, self_thread_inspector,
     },
     time::Instant,
-    worker::Scheduler,
 };
 use tokio::{
     fs::File,
@@ -41,11 +40,7 @@ use tokio::{
 };
 use txn_types::{Key, Lock, LockType};
 
-use crate::{
-    Task,
-    errors::{Error, Result},
-    router::TaskSelector,
-};
+use crate::errors::{Error, Result};
 
 /// wrap a user key with encoded data key.
 pub fn wrap_key(v: Vec<u8>) -> Vec<u8> {
@@ -441,22 +436,6 @@ pub fn record_cf_stat(cf_name: &str, stat: &CfStatistics) {
             .seek_for_prev_tombstone
         ]
     );
-}
-
-/// a shortcut for handing the result return from `Router::on_events`, when any
-/// failure, send a fatal error to the `doom_messenger`.
-pub fn handle_on_event_result(doom_messenger: &Scheduler<Task>, result: Vec<(String, Result<()>)>) {
-    for (task, res) in result.into_iter() {
-        if let Err(err) = res {
-            try_send!(
-                doom_messenger,
-                Task::FatalError(
-                    TaskSelector::ByName(task),
-                    Box::new(err.context("failed to record event to local temporary files"))
-                )
-            );
-        }
-    }
 }
 
 /// tests whether the lock should be tracked or skipped.

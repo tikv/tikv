@@ -1008,6 +1008,7 @@ dependencies = [
  "chrono",
  "concurrency_manager",
  "crc64fast",
+ "crossbeam-utils",
  "dashmap",
  "derive_more 0.99.3",
  "encryption",
@@ -4486,7 +4487,7 @@ dependencies = [
 [[package]]
 name = "librocksdb_sys"
 version = "0.1.0"
-source = "git+https://github.com/tikv/rust-rocksdb.git#de6be1bf30e58e945f141f3cf1b3b4c2ca91d238"
+source = "git+https://github.com/tikv/rust-rocksdb.git#b30fadd5995e38ddd0145ff63671794d399ddf2f"
 dependencies = [
  "bindgen 0.65.1",
  "bzip2-sys",
@@ -4505,7 +4506,7 @@ dependencies = [
 [[package]]
 name = "libtitan_sys"
 version = "0.0.1"
-source = "git+https://github.com/tikv/rust-rocksdb.git#de6be1bf30e58e945f141f3cf1b3b4c2ca91d238"
+source = "git+https://github.com/tikv/rust-rocksdb.git#b30fadd5995e38ddd0145ff63671794d399ddf2f"
 dependencies = [
  "bzip2-sys",
  "cc",
@@ -6101,6 +6102,7 @@ dependencies = [
  "rand 0.8.5",
  "resource_control",
  "resource_metering",
+ "rustix",
  "serde",
  "serde_derive",
  "serde_with",
@@ -6695,7 +6697,7 @@ dependencies = [
 [[package]]
 name = "rocksdb"
 version = "0.3.0"
-source = "git+https://github.com/tikv/rust-rocksdb.git#de6be1bf30e58e945f141f3cf1b3b4c2ca91d238"
+source = "git+https://github.com/tikv/rust-rocksdb.git#b30fadd5995e38ddd0145ff63671794d399ddf2f"
 dependencies = [
  "libc 0.2.186",
  "librocksdb_sys",

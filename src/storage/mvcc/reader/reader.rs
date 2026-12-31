@@ -384,8 +384,9 @@ impl<S: EngineSnapshot> MvccReader<S> {
         let mut memory_iter = memory_locks.into_iter();
         let mut memory_pair = memory_iter.next();
         let mut storage_pair = next_pair_from_storage()?;
+        let mut lock_count = 0;
         let has_remain = loop {
-            let next_key = match (memory_pair.as_ref(), storage_pair.as_ref()) {
+            let mut next_key = match (memory_pair.as_ref(), storage_pair.as_ref()) {
                 (Some((memory_key, _)), Some((storage_key, _))) => {
                     if storage_key <= memory_key {
                         let next_key = storage_pair.take().unwrap();
@@ -412,10 +413,22 @@ impl<S: EngineSnapshot> MvccReader<S> {
             // The same key could exist in both memory and storage when there is ongoing
             // leader transfer, split or merge on this region. In this case, duplicated
             // keys should be ignored.
-            if locks.is_empty() || locks.last().unwrap().0 != next_key.0 {
-                locks.push(next_key);
+            if locks.last().is_some_and(|(key, _)| *key == next_key.0) {
+                continue;
             }
-            if limit > 0 && locks.len() >= limit {
+            match &mut next_key.1 {
+                Either::Left(_) => lock_count += 1,
+                Either::Right(shared) => {
+                    if limit > 0 && shared.len() > limit - lock_count {
+                        shared.truncate_to(limit - lock_count);
+                        locks.push(next_key);
+                        break true;
+                    }
+                    lock_count += shared.len();
+                }
+            }
+            locks.push(next_key);
+            if limit > 0 && lock_count >= limit {
                 break memory_pair.is_some() || storage_pair.is_some() || memory_has_remain;
             }
         };
@@ -1188,7 +1201,7 @@ pub mod tests {
                 false,
                 false,
                 false,
-                false,
+                |_| false,
             )
             .unwrap();
             self.write(txn.into_modifies());
@@ -2146,6 +2159,41 @@ pub mod tests {
         };
         retained_shared_ts.sort_unstable();
         assert_eq!(retained_shared_ts, vec![1, 2]);
+
+        // With a memory lock between the two keys, only one shared holder fits.
+        let mut snap = engine.snapshot();
+        let memory_key = Key::from_raw(b"memory");
+        let lock = PessimisticLock {
+            primary: b"p".to_vec().into_boxed_slice(),
+            start_ts: 10.into(),
+            ttl: 100,
+            for_update_ts: 15.into(),
+            min_commit_ts: TimeStamp::zero(),
+            last_change: LastChange::Unknown,
+            is_locked_with_conflict: false,
+        };
+        snap.txn_ext
+            .get_or_insert_default()
+            .pessimistic_locks
+            .write()
+            .insert(vec![(memory_key.clone(), lock)], usize::MAX, usize::MAX)
+            .unwrap();
+        let mut reader = MvccReader::new(snap, None, false);
+        let (locks, has_remain) = reader
+            .scan_locks(
+                None,
+                None,
+                |_, _| true,
+                3,
+                ScanLockReadTimeSource::resolve_lock,
+            )
+            .unwrap();
+        assert!(has_remain);
+        assert_eq!(locks.len(), 3);
+        assert_eq!(locks[1].0, memory_key);
+        assert!(
+            matches!(&locks[2].1, Either::Right(shared) if shared.len() == 1 && shared.contains_start_ts(1.into()))
+        );
     }
 
     #[test]

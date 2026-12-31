@@ -20,6 +20,8 @@ pub trait ImportExt {
         force_allow_write: bool,
     ) -> Result<()>;
 
+    fn gc_ranges(&self) -> &crate::GcRanges;
+
     fn acquire_ingest_latch(&self, range: Range<'_>) -> RangeLatchGuard<'_>;
 }
 

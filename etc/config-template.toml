@@ -474,6 +474,26 @@
 # retry-max-count = -1
 
 [raftstore]
+## Compare the guest monotonic clock with a Linux PTP clock.
+## Enabling this option with storage.engine = "raft-kv2" prevents TiKV from starting.
+## The local read lease is capped at the election timeout minus one Raft tick
+## and twice the fence threshold (2 x 50 ms by default).
+## Device I/O errors preserve valid leases. After a fence, a stable comparison
+## or an I/O error lets each Region acquire a new lease through a fresh quorum
+## round. VM pauses can go undetected during a device outage.
+# enable-ptp-lease-fence = false
+
+## Path to the Linux PTP clock device. Required for PTP lease fencing on raft-kv.
+# ptp-device-path = ""
+
+## Delay after each successful PTP read. Set a positive interval below
+## ptp-lease-fence-threshold (50ms by default). Changes require a restart.
+## Account for all readers sharing the device. AWS ENA allows 125 reads/s.
+## At 10ms, one sampler issues up to 100 reads/s. If the combined rate exceeds
+## the limit, ENA rejects reads and TiKV waits at least 1s before retrying.
+## See https://docs.kernel.org/networking/device_drivers/ethernet/amazon/ena.html#ptp-hardware-clock-phc
+# ptp-sample-interval = "1ms"
+
 ## Whether to enable Raft prevote.
 ## Prevote minimizes disruption when a partitioned node rejoins the cluster by using a two phase
 ## election.
@@ -1338,9 +1358,13 @@
 # ca-path = ""
 # cert-path = ""
 # key-path = ""
+
+## A nonempty CN list must include the peer certificate's common name.
+## A nonempty SAN list must include at least one of its subject alternative names.
+## Matching is exact and case-sensitive. Empty strings are invalid entries.
 # cert-allowed-cn = []
 # cert-allowed-san = []
-#
+
 ## Avoid outputing data (e.g. user keys) to info log. It currently does not avoid printing
 ## user data altogether, but greatly reduce those logs.
 ##
