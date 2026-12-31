@@ -796,16 +796,19 @@ pub fn instr(s: BytesRef, substr: BytesRef) -> Result<Option<Int>> {
 #[rpn_fn]
 #[inline]
 pub fn instr_utf8(s: BytesRef, substr: BytesRef) -> Result<Option<Int>> {
-    let s = String::from_utf8_lossy(s);
-    let substr = String::from_utf8_lossy(substr);
-    let index = memmem::find(
-        s.to_lowercase().as_bytes(),
-        substr.to_lowercase().as_bytes(),
-    )
-    .map(|i| s[..i].chars().count())
-    .map(|i| 1 + i as i64)
-    .or(Some(0));
-    Ok(index)
+    // Use the same one-character mapping as LOWER. Byte widths can change,
+    // so count characters in the string we actually search.
+    let lower = |bytes: &[u8]| -> String {
+        let text = String::from_utf8_lossy(bytes);
+        if text.is_ascii() {
+            return text.to_ascii_lowercase();
+        }
+        text.chars()
+            .filter_map(encoding::unicode_to_lower)
+            .collect()
+    };
+    let index = find_str(&lower(s), &lower(substr));
+    Ok(Some(index.map_or(0, |i| 1 + i as i64)))
 }
 
 #[rpn_fn]
@@ -3920,6 +3923,11 @@ mod tests {
     #[test]
     fn test_instr_utf8() {
         let cases: Vec<(&str, &str, i64)> = vec![
+            ("a", "Ka", 2),
+            ("a", "Ⱥa", 2),
+            ("字", "K中㊗字", 4),
+            ("a", "İa", 2),
+            ("KA", "İka", 2),
             ("a", "abcdefg", 1),
             ("0", "abcdefg", 0),
             ("c", "abcdefg", 3),
