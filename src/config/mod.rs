@@ -2546,7 +2546,7 @@ impl UnifiedReadPoolConfig {
         if self.max_tasks_per_worker <= 1 {
             return Err("readpool.unified.max-tasks-per-worker should be > 1".into());
         }
-        if self.cpu_threshold < 0.0 || self.cpu_threshold > 1.0 {
+        if !(0.0..=1.0).contains(&self.cpu_threshold) {
             return Err("readpool.unified.cpu-threshold should be between 0.0 and 1.0".into());
         }
         Ok(())
@@ -2575,6 +2575,20 @@ impl Default for UnifiedReadPoolConfig {
 #[cfg(test)]
 mod unified_read_pool_tests {
     use super::*;
+
+    #[test]
+    fn test_cpu_threshold_range() {
+        let mut cfg = UnifiedReadPoolConfig::default();
+        for threshold in [0.0, 0.5, 1.0] {
+            cfg.cpu_threshold = threshold;
+            cfg.validate().unwrap();
+        }
+        for threshold in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY, -0.1, 1.1] {
+            cfg.cpu_threshold = threshold;
+            let err = cfg.validate().unwrap_err();
+            assert!(err.to_string().contains("readpool.unified.cpu-threshold"));
+        }
+    }
 
     #[test]
     fn test_validate() {
