@@ -1505,7 +1505,7 @@ impl<T> Tracker<T> {
     }
 }
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// TomlLine use to parse one line content of a toml file
 #[derive(Debug)]
@@ -1514,6 +1514,8 @@ enum TomlLine {
     Table(String),
     // the `Keys` from "`Keys` = value"
     KvPair(String),
+    // the `Keys` from "# `Keys` = value"
+    CommentedKvPair(String),
     // Comment, empty line, etc.
     Unknown,
 }
@@ -1524,12 +1526,17 @@ impl TomlLine {
     }
 
     // parse kv pair from format of "`Keys` = value"
-    fn parse_kv(s: &str) -> TomlLine {
-        let mut v: Vec<_> = s.split('=').map(|s| s.trim().to_owned()).rev().collect();
-        if v.is_empty() || v.len() > 2 || TomlLine::parse_key(v[v.len() - 1].as_str()).is_none() {
+    fn parse_kv(s: &str, allow_extra_eq: bool) -> TomlLine {
+        let Some((key, val)) = s.split_once('=') else {
+            return TomlLine::Unknown;
+        };
+        if !allow_extra_eq && val.contains('=') {
             return TomlLine::Unknown;
         }
-        TomlLine::KvPair(v.pop().unwrap())
+        match TomlLine::parse_key(key.trim()) {
+            Some(k) => TomlLine::KvPair(k),
+            None => TomlLine::Unknown,
+        }
     }
 
     fn parse(s: &str) -> TomlLine {
@@ -1542,8 +1549,13 @@ impl TomlLine {
             };
         }
         // remove one prefix of '#' if exist
-        let kv = s.strip_prefix('#').unwrap_or(s);
-        TomlLine::parse_kv(kv)
+        if let Some(kv) = s.strip_prefix('#') {
+            return match TomlLine::parse_kv(kv, false) {
+                TomlLine::KvPair(k) => TomlLine::CommentedKvPair(k),
+                _ => TomlLine::Unknown,
+            };
+        }
+        TomlLine::parse_kv(s, true)
     }
 
     // Parse `Keys`, only bare keys and dotted keys are supportted
@@ -1602,6 +1614,24 @@ impl TomlWriter {
     }
 
     pub fn write_change(&mut self, src: String, mut change: HashMap<String, String>) {
+        // Track pending keys that have an active assignment so commented-out
+        // occurrences are not uncommented into duplicate keys.
+        let mut active_keys = HashSet::new();
+        if !change.is_empty() {
+            let mut table = self.current_table.clone();
+            for line in src.lines() {
+                match TomlLine::parse(line) {
+                    TomlLine::Table(keys) => table = keys,
+                    TomlLine::KvPair(keys) => {
+                        let full_key = TomlLine::concat_key(&table, &keys);
+                        if change.contains_key(&full_key) {
+                            active_keys.insert(full_key);
+                        }
+                    }
+                    TomlLine::CommentedKvPair(_) | TomlLine::Unknown => {}
+                }
+            }
+        }
         for line in src.lines() {
             match TomlLine::parse(line) {
                 TomlLine::Table(keys) => {
@@ -1609,7 +1639,12 @@ impl TomlWriter {
                     self.write(line.as_bytes());
                     self.current_table = keys;
                 }
-                TomlLine::KvPair(keys) => {
+                TomlLine::CommentedKvPair(ref keys)
+                    if active_keys.contains(&TomlLine::concat_key(&self.current_table, keys)) =>
+                {
+                    self.write(line.as_bytes());
+                }
+                TomlLine::KvPair(keys) | TomlLine::CommentedKvPair(keys) => {
                     match change.remove(&TomlLine::concat_key(&self.current_table, &keys)) {
                         None => self.write(line.as_bytes()),
                         Some(chg) => self.write(TomlLine::encode_kv(&keys, &chg).as_bytes()),
@@ -2709,6 +2744,94 @@ yyy = 100
 
 "#;
         assert_eq!(expect.as_bytes(), t.finish().as_slice());
+    }
+
+    #[test]
+    fn test_toml_writer_prefers_active_key_over_comment() {
+        let cfg = r#"# log-level = "debug"
+log-level = "info"
+# quota.dotted-limit = 1
+
+[quota]
+# background-iops-limit = 10
+background-iops-limit = 100
+dotted-limit = 2
+active-first = 10
+# active-first = 20
+# multi-comment = 1
+# multi-comment = 2
+multi-comment = 3
+# comment-only = 1
+# comment-only = 2
+"#;
+        let mut m = HashMap::new();
+        m.insert("log-level".to_owned(), "\"warn\"".to_owned());
+        m.insert("quota.background-iops-limit".to_owned(), "200".to_owned());
+        m.insert("quota.dotted-limit".to_owned(), "20".to_owned());
+        m.insert("quota.active-first".to_owned(), "100".to_owned());
+        m.insert("quota.multi-comment".to_owned(), "30".to_owned());
+        m.insert("quota.comment-only".to_owned(), "99".to_owned());
+
+        let mut t = TomlWriter::new();
+        t.write_change(cfg.to_owned(), m);
+        let out = String::from_utf8(t.finish()).unwrap();
+        let expect = r#"# log-level = "debug"
+log-level = "warn"
+# quota.dotted-limit = 1
+
+[quota]
+# background-iops-limit = 10
+background-iops-limit = 200
+dotted-limit = 20
+active-first = 100
+# active-first = 20
+# multi-comment = 1
+# multi-comment = 2
+multi-comment = 30
+comment-only = 99
+# comment-only = 2
+"#;
+        assert_eq!(expect, out);
+        let parsed: toml::Value = toml::from_str(&out).unwrap();
+        assert_eq!(parsed["log-level"].as_str(), Some("warn"));
+        assert_eq!(
+            parsed["quota"]["background-iops-limit"].as_integer(),
+            Some(200)
+        );
+        assert_eq!(parsed["quota"]["dotted-limit"].as_integer(), Some(20));
+        assert_eq!(parsed["quota"]["active-first"].as_integer(), Some(100));
+        assert_eq!(parsed["quota"]["multi-comment"].as_integer(), Some(30));
+        assert_eq!(parsed["quota"]["comment-only"].as_integer(), Some(99));
+    }
+
+    #[test]
+    fn test_toml_writer_handles_extra_equals() {
+        let cfg = r#"[quota]
+# background-iops-limit = 10
+background-iops-limit = 100 # default = 0
+# prose-key = a = b
+"#;
+        let mut m = HashMap::new();
+        m.insert("quota.background-iops-limit".to_owned(), "200".to_owned());
+        m.insert("quota.prose-key".to_owned(), "42".to_owned());
+
+        let mut t = TomlWriter::new();
+        t.write_change(cfg.to_owned(), m);
+        let out = String::from_utf8(t.finish()).unwrap();
+        let expect = r#"[quota]
+# background-iops-limit = 10
+background-iops-limit = 200
+# prose-key = a = b
+prose-key = 42
+
+"#;
+        assert_eq!(expect, out);
+        let parsed: toml::Value = toml::from_str(&out).unwrap();
+        assert_eq!(
+            parsed["quota"]["background-iops-limit"].as_integer(),
+            Some(200)
+        );
+        assert_eq!(parsed["quota"]["prose-key"].as_integer(), Some(42));
     }
 
     #[test]
