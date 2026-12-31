@@ -87,6 +87,11 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
         // EXTRA_PHYSICAL_TABLE_ID_COL_ID (-3) must be requested in this order in
         // columns_info! since current implementation looks for them backwards for -3,
         // -2, -1.
+        //
+        // Note 7: A column can be missing in the restored data of an index value, if it
+        // was added to the index without rewriting the existing entries. Like in a
+        // table scan, `default_val` of the column info is used then. Without a
+        // `default_val`, a missing column is an error.
         let physical_table_id_column_cnt = columns_info.last().map_or(0, |ci| {
             (ci.get_column_id() == table::EXTRA_PHYSICAL_TABLE_ID_COL_ID) as usize
         });
@@ -131,6 +136,11 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
             .map(|ci| ci.get_column_id())
             .collect();
 
+        let columns_default_value = columns_info[..columns_id_without_handle.len()]
+            .iter()
+            .map(|ci| ci.get_default_val().to_vec())
+            .collect();
+
         let columns_id_for_common_handle = columns_info[columns_id_without_handle.len()
             ..columns_info.len() - pid_column_cnt - physical_table_id_column_cnt]
             .iter()
@@ -141,6 +151,7 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
             context: EvalContext::new(config),
             schema,
             columns_id_without_handle,
+            columns_default_value,
             columns_id_for_common_handle,
             decode_handle_strategy,
             pid_column_cnt,
@@ -237,6 +248,12 @@ struct IndexScanExecutorImpl {
 
     /// ID of interested columns (exclude PK handle column).
     columns_id_without_handle: Vec<i64>,
+
+    /// The default value of each column in `columns_id_without_handle`, encoded
+    /// as a datum. It fills the output when the restored data in the index
+    /// value does not have the column. An empty value means that the column
+    /// must exist.
+    columns_default_value: Vec<Vec<u8>>,
 
     columns_id_for_common_handle: Vec<i64>,
 
@@ -493,6 +510,12 @@ impl IndexScanExecutorImpl {
                     .write_v2_as_datum(&row.values()[start..offset], &self.schema[idx])?;
             } else if row.search_in_null_ids(*col_id) {
                 columns[idx].mut_raw().push(datum::DATUM_DATA_NULL);
+            } else if let Some(default_value) = self
+                .columns_default_value
+                .get(idx)
+                .filter(|default_value| !default_value.is_empty())
+            {
+                columns[idx].mut_raw().push(default_value);
             } else {
                 return Err(other_err!("Unexpected missing column {}", col_id));
             }
@@ -2254,6 +2277,123 @@ mod tests {
     }
 
     #[test]
+    fn test_missing_column_default_value() {
+        const TABLE_ID: i64 = 3;
+        const INDEX_ID: i64 = 42;
+        let mut ctx = EvalContext::default();
+
+        // The index has the key column 1. The columns 2, 3 and 4 are only in the value.
+        // The first entry was written before the columns 3 and 4 were added.
+        let mut build_kv = |key: i64, handle: i64, cols: Vec<Column>| {
+            let datums =
+                datum::encode_key(&mut ctx, &[Datum::I64(key), Datum::I64(handle)]).unwrap();
+            let mut value = vec![8];
+            value.write_row(&mut ctx, cols).unwrap();
+            value.write_u64(handle as u64).unwrap();
+            (
+                table::encode_index_seek_key(TABLE_ID, INDEX_ID, &datums),
+                value,
+            )
+        };
+        let store = FixtureStorage::from(vec![
+            build_kv(10, 1, vec![Column::new(1, 10), Column::new(2, 20)]),
+            build_kv(
+                11,
+                2,
+                vec![
+                    Column::new(1, 11),
+                    Column::new(2, 21),
+                    Column::new(3, 31),
+                    Column::new(4, 41),
+                ],
+            ),
+            build_kv(
+                12,
+                3,
+                vec![
+                    Column::new(1, 12),
+                    Column::new(2, 22),
+                    Column::new(3, None::<i64>),
+                    Column::new(4, 42),
+                ],
+            ),
+        ]);
+
+        let build_columns = |default_value_3: Vec<u8>, default_value_4: Vec<u8>| {
+            let mut columns: Vec<_> = (1..=5)
+                .map(|id| {
+                    let mut ci = ColumnInfo::default();
+                    ci.as_mut_accessor().set_tp(FieldTypeTp::LongLong);
+                    ci.set_column_id(id);
+                    ci
+                })
+                .collect();
+            columns[2].set_default_val(default_value_3);
+            columns[3].set_default_val(default_value_4);
+            columns[4].set_pk_handle(true);
+            columns
+        };
+        let scan = |columns: Vec<ColumnInfo>| {
+            let mut range = KeyRange::default();
+            range.set_start(table::encode_index_seek_key(TABLE_ID, INDEX_ID, &[]));
+            range.set_end(range.get_start().to_vec());
+            convert_to_prefix_next(range.mut_end());
+            let mut executor = BatchIndexScanExecutor::<_, ApiV1>::new(
+                store.clone(),
+                Arc::new(EvalConfig::default()),
+                columns,
+                vec![range],
+                0,
+                false,
+                false,
+                false,
+                false,
+            )
+            .unwrap();
+            block_on(executor.next_batch(10))
+        };
+
+        // The default value only fills a missing column. An explicit NULL is kept.
+        let default_value = datum::encode_value(&mut EvalContext::default(), &[Datum::I64(30)]);
+        let mut result = scan(build_columns(
+            default_value.unwrap(),
+            datum::DATUM_DATA_NULL.to_vec(),
+        ));
+        assert!(result.is_drained.as_ref().unwrap().stop());
+        assert_eq!(result.physical_columns.rows_len(), 3);
+        let expected = [
+            [Some(10), Some(11), Some(12)],
+            [Some(20), Some(21), Some(22)],
+            [Some(30), Some(31), None],
+            [None, Some(41), Some(42)],
+            [Some(1), Some(2), Some(3)],
+        ];
+        for (i, expected) in expected.iter().enumerate() {
+            result.physical_columns[i]
+                .ensure_all_decoded_for_test(
+                    &mut EvalContext::default(),
+                    &FieldTypeTp::LongLong.into(),
+                )
+                .unwrap();
+            assert_eq!(
+                result.physical_columns[i].decoded().to_int_vec(),
+                expected,
+                "column {}",
+                i
+            );
+        }
+
+        // Without a default value, a missing column is still an error.
+        let result = scan(build_columns(vec![], datum::DATUM_DATA_NULL.to_vec()));
+        let err = result.is_drained.unwrap_err();
+        assert!(
+            err.to_string().contains("Unexpected missing column 3"),
+            "{}",
+            err
+        );
+    }
+
+    #[test]
     fn test_int_handle_char_index() {
         use tidb_query_datatype::builder::FieldTypeBuilder;
 
@@ -2267,6 +2407,7 @@ mod tests {
             context: Default::default(),
             schema: vec![FieldTypeTp::Long.into(), FieldTypeTp::LongLong.into()],
             columns_id_without_handle: vec![1],
+            columns_default_value: vec![],
             columns_id_for_common_handle: vec![],
             decode_handle_strategy: DecodeHandleStrategy::DecodeIntHandle,
             pid_column_cnt: 0,
@@ -2320,6 +2461,7 @@ mod tests {
                 FieldTypeTp::LongLong.into(),
             ],
             columns_id_without_handle: vec![2],
+            columns_default_value: vec![],
             columns_id_for_common_handle: vec![],
             decode_handle_strategy: DecodeHandleStrategy::DecodeIntHandle,
             pid_column_cnt: 0,
@@ -2373,6 +2515,7 @@ mod tests {
                 FieldTypeTp::LongLong.into(),
             ],
             columns_id_without_handle: vec![3],
+            columns_default_value: vec![],
             columns_id_for_common_handle: vec![],
             decode_handle_strategy: DecodeHandleStrategy::DecodeIntHandle,
             pid_column_cnt: 0,
@@ -2434,6 +2577,7 @@ mod tests {
                 FieldTypeTp::LongLong.into(),
             ],
             columns_id_without_handle: vec![1, 2, 3],
+            columns_default_value: vec![],
             columns_id_for_common_handle: vec![],
             decode_handle_strategy: DecodeHandleStrategy::DecodeIntHandle,
             pid_column_cnt: 0,
@@ -2517,6 +2661,7 @@ mod tests {
             context: Default::default(),
             schema: vec![FieldTypeTp::Long.into(), FieldTypeTp::LongLong.into()],
             columns_id_without_handle: vec![1],
+            columns_default_value: vec![],
             columns_id_for_common_handle: vec![],
             decode_handle_strategy: DecodeHandleStrategy::DecodeIntHandle,
             pid_column_cnt: 0,
@@ -2570,6 +2715,7 @@ mod tests {
                 FieldTypeTp::LongLong.into(),
             ],
             columns_id_without_handle: vec![2],
+            columns_default_value: vec![],
             columns_id_for_common_handle: vec![],
             decode_handle_strategy: DecodeHandleStrategy::DecodeIntHandle,
             pid_column_cnt: 0,
@@ -2628,6 +2774,7 @@ mod tests {
                 FieldTypeTp::LongLong.into(),
             ],
             columns_id_without_handle: vec![3],
+            columns_default_value: vec![],
             columns_id_for_common_handle: vec![],
             decode_handle_strategy: DecodeHandleStrategy::DecodeIntHandle,
             pid_column_cnt: 0,
@@ -2691,6 +2838,7 @@ mod tests {
                 FieldTypeTp::LongLong.into(),
             ],
             columns_id_without_handle: vec![1, 2, 3],
+            columns_default_value: vec![],
             columns_id_for_common_handle: vec![],
             decode_handle_strategy: DecodeHandleStrategy::DecodeIntHandle,
             pid_column_cnt: 0,
@@ -2817,6 +2965,7 @@ mod tests {
                     .into(),
             ],
             columns_id_without_handle: vec![1],
+            columns_default_value: vec![],
             columns_id_for_common_handle: vec![1, 2, 3, 4, 5],
             decode_handle_strategy: DecodeHandleStrategy::DecodeCommonHandle,
             pid_column_cnt: 0,
@@ -2937,6 +3086,7 @@ mod tests {
                     .into(),
             ],
             columns_id_without_handle: vec![2],
+            columns_default_value: vec![],
             columns_id_for_common_handle: vec![1, 2, 3, 4, 5],
             decode_handle_strategy: DecodeHandleStrategy::DecodeCommonHandle,
             pid_column_cnt: 0,
@@ -3056,6 +3206,7 @@ mod tests {
                     .into(),
             ],
             columns_id_without_handle: vec![3],
+            columns_default_value: vec![],
             columns_id_for_common_handle: vec![1, 2, 3, 4, 5],
             decode_handle_strategy: DecodeHandleStrategy::DecodeCommonHandle,
             pid_column_cnt: 0,
@@ -3175,6 +3326,7 @@ mod tests {
                     .into(),
             ],
             columns_id_without_handle: vec![4],
+            columns_default_value: vec![],
             columns_id_for_common_handle: vec![1, 2, 3, 4, 5],
             decode_handle_strategy: DecodeHandleStrategy::DecodeCommonHandle,
             pid_column_cnt: 0,
@@ -3294,6 +3446,7 @@ mod tests {
                     .into(),
             ],
             columns_id_without_handle: vec![5],
+            columns_default_value: vec![],
             columns_id_for_common_handle: vec![1, 2, 3, 4, 5],
             decode_handle_strategy: DecodeHandleStrategy::DecodeCommonHandle,
             pid_column_cnt: 0,
@@ -3426,6 +3579,7 @@ mod tests {
                     .into(),
             ],
             columns_id_without_handle: vec![1, 2, 3, 4, 5],
+            columns_default_value: vec![],
             columns_id_for_common_handle: vec![1, 2, 3, 4, 5],
             decode_handle_strategy: DecodeHandleStrategy::DecodeCommonHandle,
             pid_column_cnt: 0,
@@ -3581,6 +3735,7 @@ mod tests {
                 FieldTypeTp::Long.into(),
             ],
             columns_id_without_handle: vec![2, 3],
+            columns_default_value: vec![],
             columns_id_for_common_handle: vec![1, 3, 4],
             decode_handle_strategy: DecodeHandleStrategy::DecodeCommonHandle,
             pid_column_cnt: 0,
@@ -3651,6 +3806,7 @@ mod tests {
                 FieldTypeTp::Long.into(),
             ],
             columns_id_without_handle: vec![1],
+            columns_default_value: vec![],
             columns_id_for_common_handle: vec![],
             decode_handle_strategy: DecodeHandleStrategy::DecodeIntHandle,
             pid_column_cnt: 0,
@@ -3708,6 +3864,7 @@ mod tests {
                     .into(),
             ],
             columns_id_without_handle: vec![2],
+            columns_default_value: vec![],
             columns_id_for_common_handle: vec![1],
             decode_handle_strategy: DecodeHandleStrategy::DecodeCommonHandle,
             pid_column_cnt: 0,
@@ -3774,6 +3931,7 @@ mod tests {
             context: Default::default(),
             schema: vec![],
             columns_id_without_handle: vec![],
+            columns_default_value: vec![],
             columns_id_for_common_handle: vec![],
             decode_handle_strategy: DecodeHandleStrategy::DecodeIntHandle,
             pid_column_cnt: 0,
