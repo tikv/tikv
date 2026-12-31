@@ -263,22 +263,7 @@ impl<S: Snapshot> BackwardKvScanner<S> {
                 } else if last_checked_commit_ts > ts {
                     // Meet an unwanted version, use `last_version` as the return as well.
                     is_done = true;
-                    if self.met_newer_ts_data == NewerTsCheckState::NotMetYet {
-                        self.met_newer_ts_data = NewerTsCheckState::Met;
-                    }
-                    if self.cfg.isolation_level == IsolationLevel::RcCheckTs {
-                        // TODO: the more write recent version with `LOCK` or `ROLLBACK` write type
-                        //       could be skipped.
-                        return Err(WriteConflict {
-                            start_ts: self.cfg.ts,
-                            conflict_start_ts: Default::default(),
-                            conflict_commit_ts: last_checked_commit_ts,
-                            key: current_key.into(),
-                            primary: vec![],
-                            reason: WriteConflictReason::RcCheckTs,
-                        }
-                        .into());
-                    }
+                    self.handle_newer_version(last_checked_commit_ts)?;
                 }
             }
             if is_done {
@@ -299,16 +284,22 @@ impl<S: Snapshot> BackwardKvScanner<S> {
             }
         }
 
+        // RcCheckTs must check every key even when newer data tracking is disabled
+        // or a previous key has already set the flag.
+        let check_newer_ts = self.met_newer_ts_data == NewerTsCheckState::NotMetYet
+            || self.cfg.isolation_level == IsolationLevel::RcCheckTs;
+
         // At this time, we must have current commit_ts <= ts. If commit_ts == ts,
         // we don't need to seek any more and we can just utilize `last_version`.
         if last_checked_commit_ts == ts {
-            if self.met_newer_ts_data == NewerTsCheckState::NotMetYet {
+            if check_newer_ts {
                 // move cursor backward again to check whether there are larger ts.
                 self.write_cursor.prev(&mut self.statistics.write);
                 if self.write_cursor.valid()? {
                     let current_key = self.write_cursor.key(&mut self.statistics.write);
                     if Key::is_user_key_eq(current_key, user_key.as_encoded().as_slice()) {
-                        self.met_newer_ts_data = NewerTsCheckState::Met;
+                        let key_ts = Key::decode_ts_from(current_key)?;
+                        self.handle_newer_version(key_ts)?;
                     } else {
                         *met_prev_user_key = true;
                     }
@@ -321,17 +312,14 @@ impl<S: Snapshot> BackwardKvScanner<S> {
         // After several `prev()`, we still not get the latest version for the specified
         // ts, use seek to locate the latest version.
 
-        // Check whether newer version exists.
-        let mut use_near_seek = false;
         let mut seek_key = user_key.clone();
 
-        if self.met_newer_ts_data == NewerTsCheckState::NotMetYet {
+        if check_newer_ts {
             seek_key = seek_key.append_ts(TimeStamp::max());
             self.write_cursor
                 .internal_seek(&seek_key, &mut self.statistics.write)?;
             assert!(self.write_cursor.valid()?);
             seek_key = seek_key.truncate_ts()?;
-            use_near_seek = true;
 
             let current_key = self.write_cursor.key(&mut self.statistics.write);
             debug_assert!(Key::is_user_key_eq(
@@ -340,14 +328,14 @@ impl<S: Snapshot> BackwardKvScanner<S> {
             ));
             let key_ts = Key::decode_ts_from(current_key)?;
             if key_ts > ts {
-                self.met_newer_ts_data = NewerTsCheckState::Met
+                self.handle_newer_version(key_ts)?;
             }
         }
 
         // `user_key` must have reserved space here, so its clone `seek_key` has
         // reserved space too. Thus no reallocation happens in `append_ts`.
         seek_key = seek_key.append_ts(ts);
-        if use_near_seek {
+        if check_newer_ts {
             self.write_cursor
                 .near_seek(&seek_key, &mut self.statistics.write)?;
         } else {
@@ -399,6 +387,28 @@ impl<S: Snapshot> BackwardKvScanner<S> {
                 }
             }
         }
+    }
+
+    /// The write cursor is on a version newer than the read timestamp.
+    #[inline]
+    fn handle_newer_version(&mut self, commit_ts: TimeStamp) -> Result<()> {
+        debug_assert!(commit_ts > self.cfg.ts);
+        if self.met_newer_ts_data == NewerTsCheckState::NotMetYet {
+            self.met_newer_ts_data = NewerTsCheckState::Met;
+        }
+        if self.cfg.isolation_level == IsolationLevel::RcCheckTs {
+            // TODO: Newer Lock and Rollback writes could be skipped.
+            return Err(WriteConflict {
+                start_ts: self.cfg.ts,
+                conflict_start_ts: Default::default(),
+                conflict_commit_ts: commit_ts,
+                key: self.write_cursor.key(&mut self.statistics.write).into(),
+                primary: vec![],
+                reason: WriteConflictReason::RcCheckTs,
+            }
+            .into());
+        }
+        Ok(())
     }
 
     /// Handle last version. Last version may be PUT or DELETE. If it is a PUT,
@@ -1484,6 +1494,59 @@ mod tests {
             .map(|result| result.unwrap())
             .collect();
         assert_eq!(result, expected_result);
+    }
+
+    #[test]
+    fn test_rc_read_check_ts_after_reverse_seek_bound() {
+        use crate::storage::txn::ErrorInner::Mvcc;
+
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"k";
+        for ts in 1..=REVERSE_SEEK_BOUND {
+            must_prewrite_put(&mut engine, key, b"old", key, ts);
+            must_commit(&mut engine, key, ts, ts);
+        }
+        let latest = REVERSE_SEEK_BOUND + 2;
+        must_prewrite_put(&mut engine, key, b"new", key, latest);
+        must_commit(&mut engine, key, latest, latest);
+
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let scan = |ts: u64, check_newer| {
+            ScannerBuilder::new(snapshot.clone(), ts.into())
+                .desc(true)
+                .isolation_level(IsolationLevel::RcCheckTs)
+                .check_has_newer_ts_data(check_newer)
+                .build()
+                .unwrap()
+        };
+
+        // The last version checked by prev() is either exactly at the read
+        // timestamp or below it, in which case the scanner switches to seek.
+        for ts in [REVERSE_SEEK_BOUND, REVERSE_SEEK_BOUND + 1] {
+            for (check_newer, state) in [
+                (false, NewerTsCheckState::Unknown),
+                (true, NewerTsCheckState::Met),
+            ] {
+                let mut scanner = scan(ts, check_newer);
+                let err = scanner.next().unwrap_err();
+                assert!(matches!(
+                    *err.0,
+                    Mvcc(Error(box WriteConflict {
+                        start_ts,
+                        conflict_commit_ts,
+                        reason: WriteConflictReason::RcCheckTs,
+                        ..
+                    })) if start_ts == ts.into() && conflict_commit_ts == latest.into()
+                ));
+                assert_eq!(scanner.met_newer_ts_data(), state);
+            }
+        }
+
+        // A retry at the new commit timestamp must see the fresh value.
+        assert_eq!(
+            scan(latest, false).next().unwrap(),
+            Some((Key::from_raw(key), b"new".to_vec()))
+        );
     }
 
     #[test]
