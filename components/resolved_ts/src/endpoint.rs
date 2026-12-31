@@ -362,12 +362,13 @@ impl ObserveRegion {
                 }
             }
             ScanEntries::None => {
-                // Update the `tracked_index` to the snapshot's `apply_index`
-                self.resolver.update_tracked_index(apply_index);
                 let mut resolver_status =
                     std::mem::replace(&mut self.resolver_status, ResolverStatus::Ready);
                 let (pending_tracked_index, pending_locks) =
                     resolver_status.drain_pending_locks(self.meta.id);
+                // One-phase commits and SST ingests advance the index without queuing locks.
+                self.resolver
+                    .update_tracked_index(apply_index.max(pending_tracked_index));
                 for lock in pending_locks {
                     match lock {
                         PendingLock::Track {
@@ -1404,5 +1405,73 @@ where
 
     fn get_interval(&self) -> Duration {
         Duration::from_millis(METRICS_FLUSH_INTERVAL)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending_region() -> ObserveRegion {
+        let mut meta = Region::default();
+        meta.set_id(1);
+        let progress = Arc::new(RegionReadProgress::new(&meta, 1, 1, 1));
+        let (tx, _rx) = channel();
+        ObserveRegion::new(
+            meta,
+            progress,
+            Arc::new(MemoryQuota::new(1024)),
+            tx,
+            Arc::new(TxnStatusCache::new_for_test()),
+        )
+    }
+
+    #[test]
+    fn test_scan_completion_tracks_pending_rows_without_locks() {
+        for row in [
+            ChangeRow::IngestSsT,
+            ChangeRow::OnePc {
+                key: Key::from_raw(b"k"),
+                write_type: txn_types::WriteType::Put,
+                commit_ts: 9.into(),
+                value: None,
+            },
+        ] {
+            let mut region = pending_region();
+            region
+                .track_change_log(&[ChangeLog::Rows {
+                    index: 12,
+                    rows: vec![row],
+                }])
+                .unwrap();
+            assert_eq!(region.resolver.tracked_index(), 0);
+            region.track_scan_locks(ScanEntries::None, 10).unwrap();
+            assert_eq!(region.resolver.tracked_index(), 12);
+            assert!(region.resolver.locks().is_empty());
+        }
+    }
+
+    #[test]
+    fn test_scan_completion_tracks_snapshot_and_pending_locks() {
+        let mut region = pending_region();
+        region.track_scan_locks(ScanEntries::None, 10).unwrap();
+        assert_eq!(region.resolver.tracked_index(), 10);
+
+        let mut region = pending_region();
+        region
+            .track_change_log(&[ChangeLog::Rows {
+                index: 12,
+                rows: vec![ChangeRow::Prewrite {
+                    key: Key::from_raw(b"k"),
+                    start_ts: 8.into(),
+                    lock_type: txn_types::LockType::Put,
+                    value: None,
+                    generation: 0,
+                }],
+            }])
+            .unwrap();
+        region.track_scan_locks(ScanEntries::None, 10).unwrap();
+        assert_eq!(region.resolver.tracked_index(), 12);
+        assert!(region.resolver.locks().contains_key(&8.into()));
     }
 }
