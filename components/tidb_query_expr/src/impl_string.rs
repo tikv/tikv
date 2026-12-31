@@ -519,21 +519,22 @@ pub fn insert_utf8(
 ) -> Result<BytesGuard> {
     let s = str::from_utf8(s_utf8)?;
     let newstr = str::from_utf8(newstr_utf8)?;
-    let pos = *pos;
-    let len = *len;
-    let upos: usize = pos as usize;
-    let slen = s.chars().count();
-    let mut ulen: usize = len as usize;
-    if pos < 1 || upos > slen {
+    if *pos < 1 {
         return Ok(writer.write_ref(Some(s_utf8)));
     }
-    if ulen > slen - upos + 1 || len < 0 {
-        ulen = slen - upos + 1;
+    let start = get_utf8_byte_index(s, (*pos - 1) as usize);
+    if start == s.len() {
+        return Ok(writer.write_ref(Some(s_utf8)));
     }
+    let end = if *len < 0 {
+        s.len()
+    } else {
+        start + get_utf8_byte_index(&s[start..], *len as usize)
+    };
     let mut pw = writer.begin();
-    pw.partial_write(&s.as_bytes()[0..upos - 1]);
+    pw.partial_write(&s_utf8[..start]);
     pw.partial_write(newstr.as_bytes());
-    pw.partial_write(&s.as_bytes()[upos + ulen - 1..]);
+    pw.partial_write(&s_utf8[end..]);
     Ok(pw.finish())
 }
 
@@ -2658,6 +2659,18 @@ mod tests {
     #[test]
     fn test_insert_utf8() {
         let cases = vec![
+            (
+                "你好世界".as_bytes(),
+                2,
+                1,
+                "🍎".as_bytes(),
+                "你🍎世界".as_bytes(),
+            ),
+            ("a😀b".as_bytes(), 2, 1, "é".as_bytes(), "aéb".as_bytes()),
+            ("😀b".as_bytes(), 2, 0, b"X", "😀Xb".as_bytes()),
+            ("你好".as_bytes(), 2, -1, b"X", "你X".as_bytes()),
+            ("你好".as_bytes(), 2, i64::MAX, b"X", "你X".as_bytes()),
+            ("你好".as_bytes(), 3, 1, b"X", "你好".as_bytes()),
             (
                 "hello, world!".as_bytes(),
                 1,
