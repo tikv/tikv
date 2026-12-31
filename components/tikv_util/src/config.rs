@@ -1526,12 +1526,17 @@ impl TomlLine {
     }
 
     // parse kv pair from format of "`Keys` = value"
-    fn parse_kv(s: &str) -> TomlLine {
-        let mut v: Vec<_> = s.split('=').map(|s| s.trim().to_owned()).rev().collect();
-        if v.is_empty() || v.len() > 2 || TomlLine::parse_key(v[v.len() - 1].as_str()).is_none() {
+    fn parse_kv(s: &str, allow_extra_eq: bool) -> TomlLine {
+        let Some((key, val)) = s.split_once('=') else {
+            return TomlLine::Unknown;
+        };
+        if !allow_extra_eq && val.contains('=') {
             return TomlLine::Unknown;
         }
-        TomlLine::KvPair(v.pop().unwrap())
+        match TomlLine::parse_key(key.trim()) {
+            Some(k) => TomlLine::KvPair(k),
+            None => TomlLine::Unknown,
+        }
     }
 
     fn parse(s: &str) -> TomlLine {
@@ -1545,12 +1550,12 @@ impl TomlLine {
         }
         // remove one prefix of '#' if exist
         if let Some(kv) = s.strip_prefix('#') {
-            return match TomlLine::parse_kv(kv) {
+            return match TomlLine::parse_kv(kv, false) {
                 TomlLine::KvPair(k) => TomlLine::CommentedKvPair(k),
                 _ => TomlLine::Unknown,
             };
         }
-        TomlLine::parse_kv(s)
+        TomlLine::parse_kv(s, true)
     }
 
     // Parse `Keys`, only bare keys and dotted keys are supportted
@@ -2797,6 +2802,36 @@ comment-only = 99
         assert_eq!(parsed["quota"]["active-first"].as_integer(), Some(100));
         assert_eq!(parsed["quota"]["multi-comment"].as_integer(), Some(30));
         assert_eq!(parsed["quota"]["comment-only"].as_integer(), Some(99));
+    }
+
+    #[test]
+    fn test_toml_writer_handles_extra_equals() {
+        let cfg = r#"[quota]
+# background-iops-limit = 10
+background-iops-limit = 100 # default = 0
+# prose-key = a = b
+"#;
+        let mut m = HashMap::new();
+        m.insert("quota.background-iops-limit".to_owned(), "200".to_owned());
+        m.insert("quota.prose-key".to_owned(), "42".to_owned());
+
+        let mut t = TomlWriter::new();
+        t.write_change(cfg.to_owned(), m);
+        let out = String::from_utf8(t.finish()).unwrap();
+        let expect = r#"[quota]
+# background-iops-limit = 10
+background-iops-limit = 200
+# prose-key = a = b
+prose-key = 42
+
+"#;
+        assert_eq!(expect, out);
+        let parsed: toml::Value = toml::from_str(&out).unwrap();
+        assert_eq!(
+            parsed["quota"]["background-iops-limit"].as_integer(),
+            Some(200)
+        );
+        assert_eq!(parsed["quota"]["prose-key"].as_integer(), Some(42));
     }
 
     #[test]
