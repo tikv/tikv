@@ -168,7 +168,9 @@ impl CompactedEvent for RocksCompactedEvent {
         {
             influenced_regions.push((region_id, end_key.clone()));
         }
-        if let Some((end_key, region_id)) = ranges.range((Included(self.end_key), Unbounded)).next()
+        // `end_key` is a key in the files while a Region ends before its end key, so
+        // a Region that ends at `end_key` does not contain it.
+        if let Some((end_key, region_id)) = ranges.range((Excluded(self.end_key), Unbounded)).next()
         {
             influenced_regions.push((region_id, end_key.clone()));
         }
@@ -178,14 +180,17 @@ impl CompactedEvent for RocksCompactedEvent {
         let mut region_declined_bytes = vec![];
         let mut last_end_key: Vec<u8> = vec![];
         for (region_id, end_key) in influenced_regions {
-            let mut old_size = 0;
-            for prop in &self.input_props {
-                old_size += prop.get_approximate_size_in_range(&last_end_key, &end_key);
-            }
-            let mut new_size = 0;
-            for prop in &self.output_props {
-                new_size += prop.get_approximate_size_in_range(&last_end_key, &end_key);
-            }
+            let size_in_region = |props: &[RangeProperties]| -> u64 {
+                props
+                    .iter()
+                    .map(|prop| {
+                        prop.get_approximate_size_before(&end_key)
+                            - prop.get_approximate_size_before(&last_end_key)
+                    })
+                    .sum()
+            };
+            let old_size = size_in_region(&self.input_props);
+            let new_size = size_in_region(&self.output_props);
             last_end_key = end_key;
 
             // Filter some trivial declines for better performance.

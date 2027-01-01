@@ -473,6 +473,20 @@ where
     }
 }
 
+/// Converts the inclusive range of encoded keys `[start_key, end_key]` into
+/// Region boundaries, or returns `None` if it contains no data key.
+///
+/// A file may also hold local keys, such as the store ident in the default CF,
+/// so either end can be outside the data range. Such an end becomes an empty
+/// key, which means unbounded.
+fn origin_key_range<'a>(start_key: &'a [u8], end_key: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+    if end_key < keys::DATA_MIN_KEY || start_key >= keys::DATA_MAX_KEY {
+        return None;
+    }
+    let strip = |key: &'a [u8]| key.strip_prefix(keys::DATA_PREFIX_KEY).unwrap_or_default();
+    Some((strip(start_key), strip(end_key)))
+}
+
 pub struct Runner<EK: KvEngine, S> {
     // We can't just use `TabletRegistry` here, otherwise v1 may create many
     // invalid records and cause other problems.
@@ -1305,13 +1319,16 @@ impl<EK: KvEngine, S: StoreHandle> Runner<EK, S> {
         let mut region_declined_bytes = {
             // Get the target regions and convert the corresponding ranges into
             // the target format. Then, calculate the influenced ranges.
+            //
+            // The event carries encoded keys while the provider is indexed by
+            // Region boundaries, so the prefix must be stripped for the lookup.
+            // `calc_ranges_declined_bytes` still works on encoded keys.
             let (start_key, end_key) = event.get_key_range();
-            if let Ok(regions) = self
-                .region_info_provider
-                .as_ref()
-                .unwrap()
-                .get_regions_in_range(&start_key, &end_key)
-            {
+            let regions = origin_key_range(&start_key, &end_key).and_then(|(start, end)| {
+                let provider = self.region_info_provider.as_ref().unwrap();
+                provider.get_regions_in_range(start, end).ok()
+            });
+            if let Some(regions) = regions {
                 let mut ranges = BTreeMap::<Vec<u8>, u64>::new();
                 regions.iter().for_each(|r| {
                     ranges.insert(keys::enc_end_key(r), r.id);
@@ -1416,15 +1433,15 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
+    use std::sync::{Mutex, mpsc};
 
     use engine_test::{
         ctor::{CfOptions, DbOptions},
         kv::KvTestEngine,
     };
     use engine_traits::{
-        ALL_CFS, CompactExt, ManualCompactionOptions, MiscExt, Range, RangePropertiesExt,
-        SyncMutable,
+        ALL_CFS, CF_DEFAULT, CompactExt, ManualCompactionOptions, MiscExt, Range,
+        RangePropertiesExt, SyncMutable,
     };
     use tempfile::TempDir;
     use tikv_util::config::ReadableSize;
@@ -1433,7 +1450,7 @@ mod tests {
     use crate::{
         coprocessor::{
             BoxSplitCheckObserver, Coprocessor, ObserverContext, SplitCheckObserver,
-            dispatcher::SchedTask,
+            dispatcher::SchedTask, region_info_accessor::MockRegionInfoProvider,
         },
         store::{SplitValidator, peer::SplitCheckTrigger},
     };
@@ -1516,6 +1533,147 @@ mod tests {
             was_skippable && !splitable.contains(&true)
         );
         (size.unwrap(), keys.unwrap())
+    }
+
+    #[test]
+    fn test_compaction_finished_notifies_compacted_regions() {
+        use engine_rocks::{
+            CompactedEventSender, CompactionListener, RangePropertiesCollectorFactory,
+            RocksCfOptions, RocksCompactedEvent, RocksDbOptions, util::new_engine_opt,
+        };
+
+        struct Sender(Mutex<mpsc::Sender<RocksCompactedEvent>>);
+
+        impl CompactedEventSender for Sender {
+            fn send(&self, event: RocksCompactedEvent) {
+                self.0.lock().unwrap().send(event).unwrap();
+            }
+        }
+
+        let (event_tx, event_rx) = mpsc::channel();
+        let mut db_opt = RocksDbOptions::default();
+        db_opt.add_event_listener(CompactionListener::new(
+            Arc::new(Sender(Mutex::new(event_tx))),
+            None,
+        ));
+        let mut cf_opt = RocksCfOptions::default();
+        cf_opt.set_disable_auto_compactions(true);
+        cf_opt.add_table_properties_collector_factory(
+            "tikv.range-properties-collector",
+            RangePropertiesCollectorFactory {
+                prop_size_index_distance: 1024,
+                prop_keys_index_distance: 1,
+            },
+        );
+        let path = TempDir::new().unwrap();
+        let engine = new_engine_opt(
+            path.path().to_str().unwrap(),
+            db_opt,
+            vec![(CF_DEFAULT, cf_opt)],
+        )
+        .unwrap();
+
+        // Like table and index keys, these boundaries sort before the data
+        // prefix 'z'.
+        let boundaries: [&[u8]; 5] = [b"", b"t1", b"t2", b"t3", b""];
+        let regions = boundaries
+            .windows(2)
+            .zip(1..)
+            .map(|(range, id)| {
+                let mut region = Region::default();
+                region.set_id(id);
+                region.set_start_key(range[0].to_vec());
+                region.set_end_key(range[1].to_vec());
+                region.mut_peers().push(Default::default());
+                region
+            })
+            .collect();
+        let (tx, rx) = mpsc::sync_channel(100);
+        let runner = Runner::new(
+            engine.clone(),
+            tx.clone(),
+            CoprocessorHost::new(tx, Config::default()),
+            Some(Arc::new(MockRegionInfoProvider::new(regions))),
+        );
+
+        // Compacts all files and returns the Regions notified about it.
+        let compact = || {
+            engine.flush_cf(CF_DEFAULT, true).unwrap();
+            engine
+                .compact_range_cf(
+                    CF_DEFAULT,
+                    None,
+                    None,
+                    ManualCompactionOptions::new(true, 1, true),
+                )
+                .unwrap();
+            for event in event_rx.try_iter() {
+                runner.on_compaction_finished(event, 16 * 1024);
+            }
+            rx.try_iter()
+                .map(|task| match task {
+                    SchedTask::UpdateCompactionDeclinedBytes { region_id, bytes } => {
+                        // Each Region only accounts for its own data.
+                        assert!(
+                            (64 * 1024..96 * 1024).contains(&bytes),
+                            "region {region_id} declined {bytes}, expected about 64 KiB"
+                        );
+                        region_id
+                    }
+                    task => panic!("unexpected compaction result: {task:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        // Random, so that compression does not shrink it.
+        let value = |len: usize| (0..len).map(|_| rand::random()).collect::<Vec<u8>>();
+        // Writes and then deletes 64 KiB per prefix.
+        let reclaim = |prefixes: &[&str]| {
+            for delete in [false, true] {
+                for prefix in prefixes {
+                    for i in 0..64 {
+                        let key = keys::data_key(format!("{prefix}{i:04}").as_bytes());
+                        if delete {
+                            engine.delete(&key).unwrap();
+                        } else {
+                            engine.put(&key, &value(1024)).unwrap();
+                        }
+                    }
+                }
+                engine.flush_cf(CF_DEFAULT, true).unwrap();
+            }
+            compact()
+        };
+
+        assert_eq!(reclaim(&["t1", "t2"]), [2, 3]);
+        assert_eq!(reclaim(&["a", "t3"]), [1, 4]);
+
+        // A local key in the same file must not hide the data keys after it.
+        engine.put(keys::STORE_IDENT_KEY, b"ident").unwrap();
+        assert_eq!(reclaim(&["t2"]), [3]);
+
+        // The last compacted key is the start key of a Region.
+        let start_key = keys::data_key(b"t2");
+        engine.put(&keys::data_key(b"a"), b"v").unwrap();
+        engine.put(&start_key, &value(64 * 1024)).unwrap();
+        engine.flush_cf(CF_DEFAULT, true).unwrap();
+        engine.delete(&start_key).unwrap();
+        assert_eq!(compact(), [3]);
+    }
+
+    #[test]
+    fn test_origin_key_range() {
+        let range = |start: &'static [u8], end: &'static [u8]| origin_key_range(start, end);
+        let empty: &[u8] = b"";
+
+        assert_eq!(range(b"zt1", b"zt2"), Some((&b"t1"[..], &b"t2"[..])));
+        assert_eq!(range(b"zt1", b"zt1"), Some((&b"t1"[..], &b"t1"[..])));
+        // Ends outside the data range are unbounded.
+        assert_eq!(range(b"\x01\x01", b"zt2"), Some((empty, &b"t2"[..])));
+        assert_eq!(range(b"zt1", b"{"), Some((&b"t1"[..], empty)));
+        assert_eq!(range(b"\x01\x01", b"{"), Some((empty, empty)));
+        // No data key at all.
+        assert_eq!(range(b"\x01\x01", b"\x01\x02"), None);
+        assert_eq!(range(b"{", b"{a"), None);
     }
 
     #[test]

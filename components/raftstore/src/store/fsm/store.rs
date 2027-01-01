@@ -4037,9 +4037,11 @@ mod tests {
         region_ranges.insert(b"a".to_vec(), 1);
         region_ranges.insert(b"b".to_vec(), 2);
         region_ranges.insert(b"c".to_vec(), 3);
+        region_ranges.insert(b"d".to_vec(), 4);
 
+        // Each Region contains its start key, but not its end key.
         let declined_bytes = event.calc_ranges_declined_bytes(&region_ranges, 1024);
-        let expected_declined_bytes = vec![(2, 8192), (3, 4096)];
+        let expected_declined_bytes = vec![(2, 4096), (3, 4096), (4, 4096)];
         assert_eq!(declined_bytes, expected_declined_bytes);
     }
 }
