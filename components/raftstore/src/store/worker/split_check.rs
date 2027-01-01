@@ -1596,24 +1596,9 @@ mod tests {
             Some(Arc::new(MockRegionInfoProvider::new(regions))),
         );
 
-        // Writes and then deletes `count` values per prefix, and returns the
-        // Regions notified about the compaction that reclaims them.
-        let compact = |prefixes: &[&str], count: usize| {
-            for delete in [false, true] {
-                for prefix in prefixes {
-                    for i in 0..count {
-                        let key = keys::data_key(format!("{prefix}{i:04}").as_bytes());
-                        if delete {
-                            engine.delete(&key).unwrap();
-                        } else {
-                            // Random, so that compression does not shrink it.
-                            let value: Vec<u8> = (0..1024).map(|_| rand::random()).collect();
-                            engine.put(&key, &value).unwrap();
-                        }
-                    }
-                }
-                engine.flush_cf(CF_DEFAULT, true).unwrap();
-            }
+        // Compacts all files and returns the Regions notified about it.
+        let compact = || {
+            engine.flush_cf(CF_DEFAULT, true).unwrap();
             engine
                 .compact_range_cf(
                     CF_DEFAULT,
@@ -1629,10 +1614,9 @@ mod tests {
                 .map(|task| match task {
                     SchedTask::UpdateCompactionDeclinedBytes { region_id, bytes } => {
                         // Each Region only accounts for its own data.
-                        let expected = count as u64 * 1024;
                         assert!(
-                            (expected..expected * 3 / 2).contains(&bytes),
-                            "region {region_id} declined {bytes}, expected about {expected}"
+                            (64 * 1024..96 * 1024).contains(&bytes),
+                            "region {region_id} declined {bytes}, expected about 64 KiB"
                         );
                         region_id
                     }
@@ -1640,13 +1624,40 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
+        // Random, so that compression does not shrink it.
+        let value = |len: usize| (0..len).map(|_| rand::random()).collect::<Vec<u8>>();
+        // Writes and then deletes 64 KiB per prefix.
+        let reclaim = |prefixes: &[&str]| {
+            for delete in [false, true] {
+                for prefix in prefixes {
+                    for i in 0..64 {
+                        let key = keys::data_key(format!("{prefix}{i:04}").as_bytes());
+                        if delete {
+                            engine.delete(&key).unwrap();
+                        } else {
+                            engine.put(&key, &value(1024)).unwrap();
+                        }
+                    }
+                }
+                engine.flush_cf(CF_DEFAULT, true).unwrap();
+            }
+            compact()
+        };
 
-        assert_eq!(compact(&["t1", "t2"], 64), [2, 3]);
-        assert_eq!(compact(&["a", "t3"], 64), [1, 4]);
+        assert_eq!(reclaim(&["t1", "t2"]), [2, 3]);
+        assert_eq!(reclaim(&["a", "t3"]), [1, 4]);
 
         // A local key in the same file must not hide the data keys after it.
         engine.put(keys::STORE_IDENT_KEY, b"ident").unwrap();
-        assert_eq!(compact(&["t2"], 64), [3]);
+        assert_eq!(reclaim(&["t2"]), [3]);
+
+        // The last compacted key is the start key of a Region.
+        let start_key = keys::data_key(b"t2");
+        engine.put(&keys::data_key(b"a"), b"v").unwrap();
+        engine.put(&start_key, &value(64 * 1024)).unwrap();
+        engine.flush_cf(CF_DEFAULT, true).unwrap();
+        engine.delete(&start_key).unwrap();
+        assert_eq!(compact(), [3]);
     }
 
     #[test]

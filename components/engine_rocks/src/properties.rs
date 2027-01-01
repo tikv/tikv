@@ -221,6 +221,13 @@ impl RangeProperties {
         self.get_approximate_distance_in_range(start, end).0
     }
 
+    /// Returns the approximate size of the keys before `key`, which is itself
+    /// not included.
+    pub fn get_approximate_size_before(&self, key: &[u8]) -> u64 {
+        let idx = self.offsets.partition_point(|(k, _)| k.as_slice() < key);
+        idx.checked_sub(1).map_or(0, |i| self.offsets[i].1.size)
+    }
+
     pub fn get_approximate_keys_in_range(&self, start: &[u8], end: &[u8]) -> u64 {
         self.get_approximate_distance_in_range(start, end).1
     }
