@@ -914,6 +914,9 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         let execution_bytes = std::mem::size_of_val(&execution);
         let memory_quota = self.inner.memory_quota.clone();
         memory_quota.alloc_force(execution_bytes);
+        // The future takes more than 10 KB. Every wrapper below moves it, and an
+        // async function holds it twice, so they only get a pointer to it.
+        let execution = Box::pin(execution);
         // NB: Prefer FutureExt::map to async block, because an async block
         // doubles memory usage.
         // See https://github.com/rust-lang/rust/issues/59087
