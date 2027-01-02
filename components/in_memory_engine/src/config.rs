@@ -56,7 +56,7 @@ pub struct InMemoryEngineConfig {
     // When memory usage reaches this amount, no further load will be
     // performed.
     // Default value: `evict_threshold` - min(RegionSplitSize(256MB) * 2 + MAX_WRITE_BYTES_SEC *
-    // MAX_EVICT_REGION_DUR_SECS，`evict_threshold` * 0.15)
+    // MAX_EVICT_REGION_DUR_SECS, `capacity` * 0.15, `evict_threshold` * 0.5)
     pub stop_load_threshold: Option<ReadableSize>,
     /// Determines the oldest timestamp (approximately, now - gc_run_interval)
     /// of the read request the in memory engine can serve.
@@ -153,7 +153,13 @@ impl InMemoryEngineConfig {
                 self.capacity.unwrap().0 * 15 / 100,
                 region_split_size.0 * 2 + MAX_RESERVED_DURATION_FOR_WRITE * MAX_WRITE_KV_SPEED,
             );
-            self.stop_load_threshold = Some(ReadableSize(self.evict_threshold.unwrap().0 - delta));
+            // `delta` is derived from `capacity`, so it can exceed a small explicit
+            // `evict_threshold`. Reserve at most half of `evict_threshold` to avoid
+            // underflow. Clamping the result to 0 is not an option because it would
+            // stop all loads.
+            let evict_threshold = self.evict_threshold.unwrap().0;
+            let delta = std::cmp::min(delta, evict_threshold / 2);
+            self.stop_load_threshold = Some(ReadableSize(evict_threshold - delta));
         } else if self.stop_load_threshold.unwrap() > self.evict_threshold.unwrap() {
             return Err(format!(
                 "stop-load-threshold {:?} is larger to evict-threshold {:?}",
@@ -253,6 +259,39 @@ mod tests {
     const SMALL_ENOUGH_BLOCK_CACHE_CAPACITY: u64 = MIN_CAPACITY.div_ceil(2);
     const LARGE_ENOUGH_BLOCK_CACHE_CAPACITY: u64 =
         (MIN_CAPACITY + 1) * (1.0 / DEFAULT_CAPACITY_FROM_BLOCK_CACHE_RATIO) as u64;
+
+    #[test]
+    fn test_default_stop_load_threshold_with_small_evict_threshold() {
+        #[track_caller]
+        fn check(evict_threshold: ReadableSize, expected: ReadableSize) {
+            let mut cfg = InMemoryEngineConfig::default();
+            cfg.enable = true;
+            cfg.capacity = Some(ReadableSize::gb(2));
+            cfg.evict_threshold = Some(evict_threshold);
+            let mut block_cache_capacity = 0;
+            cfg.validate(&mut block_cache_capacity, DEFAULT_REGION_SPLIT_SIZE)
+                .unwrap();
+            assert_eq!(cfg.stop_load_threshold, Some(expected));
+
+            // Every online config update validates the adjusted config again. It
+            // must be accepted and left unchanged.
+            let adjusted = cfg.clone();
+            cfg.validate(&mut block_cache_capacity, DEFAULT_REGION_SPLIT_SIZE)
+                .unwrap();
+            assert_eq!(cfg, adjusted);
+        }
+
+        // 15% of the capacity is about 307MB, which is larger than
+        // evict_threshold.
+        check(ReadableSize::mb(256), ReadableSize::mb(128));
+        // evict_threshold is only slightly larger than 15% of the capacity.
+        check(ReadableSize::mb(310), ReadableSize::mb(155));
+        // A large enough evict_threshold still reserves 15% of the capacity.
+        check(
+            ReadableSize::gb(1),
+            ReadableSize::gb(1) - ReadableSize::gb(2) * 15 / 100,
+        );
+    }
 
     #[test]
     fn test_validate() {
