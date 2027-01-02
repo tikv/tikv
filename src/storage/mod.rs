@@ -895,9 +895,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     .get(CMD)
                     .observe(requests.len() as f64);
                 let command_duration = Instant::now();
-                let read_id = Some(ThreadReadId::new());
                 let mut statistics = Statistics::default();
-                let mut req_snaps = vec![];
+                let mut prepared_reqs = Vec::with_capacity(requests.len());
 
                 for ((mut req, id), tracker) in requests.into_iter().zip(ids).zip(trackers) {
                     set_tls_tracker_token(tracker);
@@ -928,7 +927,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     let access_locks = TsSet::vec_from_u64s(ctx.take_committed_locks());
                     let region_id = ctx.get_region_id();
 
-                    let snap_ctx = match prepare_snap_ctx(
+                    let key_ranges = match prepare_snap_ctx(
                         &ctx,
                         iter::once(&key),
                         start_ts,
@@ -937,14 +936,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         CMD,
                         deadline,
                     ) {
-                        Ok(mut snap_ctx) => {
-                            snap_ctx.read_id = if ctx.get_stale_read() {
-                                None
-                            } else {
-                                read_id.clone()
-                            };
-                            snap_ctx
-                        }
+                        Ok(snap_ctx) => snap_ctx.key_ranges,
                         Err(e) => {
                             consumer.consume(
                                 id,
@@ -958,6 +950,59 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         }
                     };
 
+                    prepared_reqs.push((
+                        ctx,
+                        key_ranges,
+                        key,
+                        start_ts,
+                        isolation_level,
+                        fill_cache,
+                        bypass_locks,
+                        access_locks,
+                        need_commit_ts,
+                        region_id,
+                        id,
+                        source,
+                        tracker,
+                        deadline,
+                    ));
+                }
+
+                // Allocate the shared ThreadReadId only after every request's max_ts update
+                // and in-memory lock check have completed, so SnapCache never reuses a
+                // snapshot captured before a later request's concurrency fence.
+                let read_id = Some(ThreadReadId::new());
+                let mut req_snaps = Vec::with_capacity(prepared_reqs.len());
+                for (
+                    ctx,
+                    key_ranges,
+                    key,
+                    start_ts,
+                    isolation_level,
+                    fill_cache,
+                    bypass_locks,
+                    access_locks,
+                    need_commit_ts,
+                    region_id,
+                    id,
+                    source,
+                    tracker,
+                    deadline,
+                ) in prepared_reqs
+                {
+                    set_tls_tracker_token(tracker);
+                    let snap_ctx = SnapContext {
+                        pb_ctx: &ctx,
+                        read_id: if ctx.get_stale_read() {
+                            None
+                        } else {
+                            read_id.clone()
+                        },
+                        start_ts: Some(start_ts),
+                        key_ranges,
+                        deadline: Some(deadline),
+                        ..Default::default()
+                    };
                     let snap = Self::with_tls_engine(|engine| Self::snapshot(engine, snap_ctx));
                     req_snaps.push((
                         TlsTrackedFuture::new(snap),
@@ -5663,6 +5708,186 @@ mod tests {
                 Some(b"aa".to_vec()),
                 Some(b"bb".to_vec()),
             ]
+        );
+    }
+
+    #[test]
+    fn test_batch_get_command_snapshot_captured_after_all_prepare_fences() {
+        use std::sync::Mutex as StdMutex;
+
+        use crate::storage::mvcc::Write as MvccWrite;
+
+        #[derive(Clone)]
+        struct FenceOrderingEngine {
+            inner: RocksEngine,
+            cm_holder: Arc<StdMutex<Option<ConcurrencyManager>>>,
+            observed_read_ids: Arc<StdMutex<Vec<Option<ThreadReadId>>>>,
+            observed_max_ts_at_first_snap: Arc<StdMutex<Option<TimeStamp>>>,
+            cached_snap: Arc<StdMutex<Option<<RocksEngine as Engine>::Snap>>>,
+            interleaved_write_done: Arc<AtomicBool>,
+        }
+
+        impl Engine for FenceOrderingEngine {
+            type Snap = <RocksEngine as Engine>::Snap;
+            type Local = <RocksEngine as Engine>::Local;
+
+            fn kv_engine(&self) -> Option<Self::Local> {
+                self.inner.kv_engine()
+            }
+
+            fn modify_on_kv_engine(
+                &self,
+                region_modifies: HashMap<u64, Vec<Modify>>,
+            ) -> tikv_kv::Result<()> {
+                self.inner.modify_on_kv_engine(region_modifies)
+            }
+
+            type SnapshotRes =
+                std::pin::Pin<Box<dyn Future<Output = tikv_kv::Result<Self::Snap>> + Send>>;
+            fn async_snapshot(&mut self, ctx: SnapContext<'_>) -> Self::SnapshotRes {
+                let mut ids = self.observed_read_ids.lock().unwrap();
+                let is_first = ids.is_empty();
+                if is_first {
+                    let cur_max = self.cm_holder.lock().unwrap().as_ref().unwrap().max_ts();
+                    *self.observed_max_ts_at_first_snap.lock().unwrap() = Some(cur_max);
+                    // Simulate an in-flight 1PC write at ts=15 finishing apply right before
+                    // the batch snapshot is acquired (after all prepare_snap_ctx calls).
+                    if !self.interleaved_write_done.swap(true, Ordering::SeqCst) {
+                        let write =
+                            MvccWrite::new(WriteType::Put, 15.into(), Some(b"v15".to_vec()));
+                        let modify = Modify::Put(
+                            CF_WRITE,
+                            Key::from_raw(b"k2").append_ts(15.into()),
+                            write.as_ref().to_bytes(),
+                        );
+                        let mut m = HashMap::default();
+                        m.insert(0, vec![modify]);
+                        self.inner.modify_on_kv_engine(m).unwrap();
+                    }
+                }
+                let req_read_id = ctx.read_id.clone();
+                let first_read_id = ids.first().cloned().flatten();
+                ids.push(req_read_id.clone());
+                drop(ids);
+
+                let cached_snap = self.cached_snap.clone();
+                let reuse_cached = !is_first
+                    && req_read_id.is_some()
+                    && req_read_id == first_read_id
+                    && cached_snap.lock().unwrap().is_some();
+                let fut = if reuse_cached {
+                    None
+                } else {
+                    Some(self.inner.async_snapshot(ctx))
+                };
+                Box::pin(async move {
+                    if let Some(f) = fut {
+                        let snap = f.await?;
+                        if is_first && req_read_id.is_some() {
+                            *cached_snap.lock().unwrap() = Some(snap.clone());
+                        }
+                        Ok(snap)
+                    } else {
+                        Ok(cached_snap.lock().unwrap().as_ref().unwrap().clone())
+                    }
+                })
+            }
+
+            type IMSnap = Self::Snap;
+            type IMSnapshotRes = Self::SnapshotRes;
+            fn async_in_memory_snapshot(&mut self, ctx: SnapContext<'_>) -> Self::IMSnapshotRes {
+                self.async_snapshot(ctx)
+            }
+
+            type WriteRes = <RocksEngine as Engine>::WriteRes;
+            fn async_write(
+                &self,
+                ctx: &Context,
+                batch: WriteData,
+                subscribed: u8,
+                on_applied: Option<OnAppliedCb>,
+            ) -> Self::WriteRes {
+                self.inner.async_write(ctx, batch, subscribed, on_applied)
+            }
+        }
+
+        let base_engine = TestEngineBuilder::new().build().unwrap();
+        {
+            let write = MvccWrite::new(WriteType::Put, 5.into(), Some(b"v5".to_vec()));
+            let modify = Modify::Put(
+                CF_WRITE,
+                Key::from_raw(b"k1").append_ts(5.into()),
+                write.as_ref().to_bytes(),
+            );
+            let mut m = HashMap::default();
+            m.insert(0, vec![modify]);
+            base_engine.modify_on_kv_engine(m).unwrap();
+        }
+
+        let cm_holder = Arc::new(StdMutex::new(None));
+        let observed_ids = Arc::new(StdMutex::new(Vec::new()));
+        let observed_max_ts = Arc::new(StdMutex::new(None));
+        let wrapper = FenceOrderingEngine {
+            inner: base_engine,
+            cm_holder: cm_holder.clone(),
+            observed_read_ids: observed_ids.clone(),
+            observed_max_ts_at_first_snap: observed_max_ts.clone(),
+            cached_snap: Arc::new(StdMutex::new(None)),
+            interleaved_write_done: Arc::new(AtomicBool::new(false)),
+        };
+        let storage =
+            TestStorageBuilderApiV1::from_engine_and_lock_mgr(wrapper, MockLockManager::new())
+                .build()
+                .unwrap();
+        *cm_holder.lock().unwrap() = Some(storage.get_concurrency_manager());
+
+        let mut stale_req = create_get_request(b"k1", 8);
+        stale_req.mut_context().set_stale_read(true);
+
+        let consumer = GetConsumer::new();
+        block_on(storage.batch_get_command(
+            vec![
+                create_get_request(b"k1", 10),
+                stale_req,
+                create_get_request(b"k2", 20),
+            ],
+            vec![1, 2, 3],
+            vec![INVALID_TRACKER_TOKEN; 3],
+            consumer.clone(),
+            Instant::now(),
+        ))
+        .unwrap();
+
+        assert_eq!(
+            *observed_max_ts.lock().unwrap(),
+            Some(TimeStamp::from(20)),
+            "first snapshot must be acquired only after all batch prepare_snap_ctx calls update max_ts"
+        );
+
+        let vals: Vec<Option<Vec<u8>>> = consumer
+            .take_values()
+            .into_iter()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            vals,
+            vec![
+                Some(b"v5".to_vec()),
+                Some(b"v5".to_vec()),
+                Some(b"v15".to_vec()),
+            ]
+        );
+
+        let ids = observed_ids.lock().unwrap();
+        assert_eq!(ids.len(), 3);
+        assert!(ids[0].is_some());
+        assert!(
+            ids[1].is_none(),
+            "stale_read request must not carry shared ThreadReadId"
+        );
+        assert_eq!(
+            ids[0], ids[2],
+            "non-stale requests in batch must share ThreadReadId"
         );
     }
 
