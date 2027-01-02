@@ -83,8 +83,11 @@ impl Tracker {
                 .wf_send_proposal_nanos
                 .saturating_sub(self.metrics.wf_send_to_queue_nanos),
         );
+        // A response may be built before all Raft waterfall timestamps are recorded.
         detail.set_persist_log_nanos(
-            self.metrics.wf_persist_log_nanos - self.metrics.wf_send_to_queue_nanos,
+            self.metrics
+                .wf_persist_log_nanos
+                .saturating_sub(self.metrics.wf_send_to_queue_nanos),
         );
         detail.set_raft_db_write_leader_wait_nanos(
             self.metrics.store_mutex_lock_nanos + self.metrics.store_thread_wait_nanos,
@@ -95,7 +98,9 @@ impl Tracker {
         // And note that the time before flushing the raft message to the RPC channel is
         // also counted in this value (to be improved in the future).
         detail.set_commit_log_nanos(
-            self.metrics.wf_commit_log_nanos - self.metrics.wf_batch_wait_nanos,
+            self.metrics
+                .wf_commit_log_nanos
+                .saturating_sub(self.metrics.wf_batch_wait_nanos),
         );
         detail.set_apply_batch_wait_nanos(self.metrics.apply_wait_nanos);
         // When async_prewrite_apply is set, the `apply_time_nanos` could be less than
@@ -285,6 +290,32 @@ mod tests {
             request_type: RequestType::default(),
             cid: 0,
             is_external_req: false,
+        }
+    }
+
+    #[test]
+    fn test_write_detail_handles_partial_waterfall_metrics() {
+        let mut tracker = Tracker::new(new_req_info());
+        tracker.metrics.wf_batch_wait_nanos = 10;
+        tracker.metrics.wf_send_to_queue_nanos = 30;
+        tracker.metrics.wf_send_proposal_nanos = 40;
+
+        // One stage can be missing while another has a usable observation.
+        for (persist, commit, persist_duration, commit_duration) in [
+            (0, 60, 0, 50),
+            (50, 0, 20, 0),
+            (29, 9, 0, 0),
+            (30, 10, 0, 0),
+            (50, 60, 20, 50),
+        ] {
+            tracker.metrics.wf_persist_log_nanos = persist;
+            tracker.metrics.wf_commit_log_nanos = commit;
+            let mut detail = pb::WriteDetail::default();
+            tracker.write_write_detail(&mut detail);
+            assert_eq!(detail.get_persist_log_nanos(), persist_duration);
+            assert_eq!(detail.get_commit_log_nanos(), commit_duration);
+            assert_eq!(detail.get_propose_send_wait_nanos(), 10);
+            assert_eq!(detail.get_store_batch_wait_nanos(), 10);
         }
     }
 

@@ -184,6 +184,9 @@ High-risk service contracts:
 ## Observability And Operational Signals
 
 - gRPC service metrics and request-duration tracking
+- transaction RPCs populate `WriteDetail` in `components/tracker/src/lib.rs`.
+  A zero persist or commit duration can mean that the ending Raft waterfall
+  timestamp was missing or earlier than the starting timestamp.
 - raft transport rejection and memory-pressure signals
 - raft address-resolution success, failure, tombstone, and not-found counters;
   retryable not-found warnings are emitted immediately and then rate limited
